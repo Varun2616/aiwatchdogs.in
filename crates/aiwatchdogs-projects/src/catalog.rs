@@ -1007,6 +1007,9 @@ fn is_valid_project_header(h: &ProjectHeader) -> bool {
     if h.task_count > 0 && !meth.is_some_and(|m| KNOWN_METHODOLOGIES.contains(&m)) {
         return false;
     }
+    if meth.is_some_and(|m| !KNOWN_METHODOLOGIES.contains(&m)) {
+        return false;
+    }
     let is_website = h.slug == GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG && meth == Some("W1");
     if (h.slug == GOV_IN_PUBLIC_INFORMATION_PROJECT_SLUG || meth == Some("W1")) && !is_website {
         return false;
@@ -1100,11 +1103,7 @@ fn parse_header_from_bytes(path: &Path, raw_bytes: &[u8]) -> Option<ProjectHeade
     let methodology_code = match raw.methodology_code {
         FieldState::Missing | FieldState::Null => None,
         FieldState::Value(Value::String(s)) if s.is_empty() => None,
-        FieldState::Value(Value::String(s))
-            if task_count == 0 || KNOWN_METHODOLOGIES.contains(&s.as_str()) =>
-        {
-            Some(s)
-        }
+        FieldState::Value(Value::String(s)) if KNOWN_METHODOLOGIES.contains(&s.as_str()) => Some(s),
         FieldState::Value(_) => return None,
     };
     if task_count > 0

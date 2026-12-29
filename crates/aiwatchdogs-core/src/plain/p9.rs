@@ -583,11 +583,17 @@ fn days_opt(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-fn count_str(raw: &str) -> String {
+fn count_str(raw: &str) -> Option<String> {
     let cleaned = raw.replace(',', "");
-    match cleaned.trim().parse::<f64>() {
-        Ok(n) if n.is_finite() => fmt_num_f64(n, 0),
-        _ => String::new(),
+    let n = cleaned.trim().parse::<f64>().ok()?;
+    if !n.is_finite() || !(0.0..1e15).contains(&n) {
+        return None;
+    }
+    let formatted = fmt_num_f64(n, 0);
+    if formatted.is_empty() {
+        None
+    } else {
+        Some(formatted)
     }
 }
 
@@ -1195,7 +1201,7 @@ fn special(
     if !inst.is_empty() {
         if let Some(caps) = VACANT_RE
             .get_or_init(|| {
-                Regex::new(r"\(([\d,]+) Vacant of ([\d,]+) Sanctioned Posts\)").expect("valid")
+                Regex::new(r"\((\d[\d,]*) Vacant of (\d[\d,]*) Sanctioned Posts\)").expect("valid")
             })
             .captures(stage)
         {
@@ -1207,8 +1213,8 @@ fn special(
             } else {
                 ""
             };
-            let n = count_str(caps.get(1)?.as_str());
-            let total = count_str(caps.get(2)?.as_str());
+            let n = count_str(caps.get(1)?.as_str())?;
+            let total = count_str(caps.get(2)?.as_str())?;
             return Some((
                 format!("{inst} had {n} of {total} {sort}posts vacant{in_period}"),
                 format!(
@@ -1220,13 +1226,13 @@ fn special(
         static BOTH_RE: OnceLock<Regex> = OnceLock::new();
         if let Some(caps) = BOTH_RE
             .get_or_init(|| {
-                Regex::new(r"\(([\d,]+) Faculty & ([\d,]+) Non-Faculty Still Vacant\)")
+                Regex::new(r"\((\d[\d,]*) Faculty & (\d[\d,]*) Non-Faculty Still Vacant\)")
                     .expect("valid")
             })
             .captures(stage)
         {
-            let fac = count_str(caps.get(1)?.as_str());
-            let non = count_str(caps.get(2)?.as_str());
+            let fac = count_str(caps.get(1)?.as_str())?;
+            let non = count_str(caps.get(2)?.as_str())?;
             return Some((
                 format!("{inst} had {fac} faculty and {non} non-faculty posts vacant{in_period}"),
                 format!(
@@ -1238,14 +1244,14 @@ fn special(
         static JUMP_RE: OnceLock<Regex> = OnceLock::new();
         if let Some(caps) = JUMP_RE
             .get_or_init(|| {
-                Regex::new(r"\(([\d,]+) Vacant: ([\d,]+) Faculty & ([\d,]+) Non-Faculty\)")
+                Regex::new(r"\((\d[\d,]*) Vacant: (\d[\d,]*) Faculty & (\d[\d,]*) Non-Faculty\)")
                     .expect("valid")
             })
             .captures(stage)
         {
-            let n = count_str(caps.get(1)?.as_str());
-            let fac = count_str(caps.get(2)?.as_str());
-            let non = count_str(caps.get(3)?.as_str());
+            let n = count_str(caps.get(1)?.as_str())?;
+            let fac = count_str(caps.get(2)?.as_str())?;
+            let non = count_str(caps.get(3)?.as_str())?;
             return Some((
                 format!("{inst} had {n} posts vacant{in_period}"),
                 format!(
@@ -1256,10 +1262,12 @@ fn special(
 
         static PEND_RE: OnceLock<Regex> = OnceLock::new();
         if let Some(caps) = PEND_RE
-            .get_or_init(|| Regex::new(r"\(([\d,]+) Posts? Pending Advertisements").expect("valid"))
+            .get_or_init(|| {
+                Regex::new(r"\((\d[\d,]*) Posts? Pending Advertisements").expect("valid")
+            })
             .captures(stage)
         {
-            let c = count_str(caps.get(1)?.as_str());
+            let c = count_str(caps.get(1)?.as_str())?;
             let posts = plural(&c, "post", "posts");
             let vposts = plural(&c, "vacant post", "vacant posts");
             return Some((
@@ -1279,10 +1287,10 @@ fn special(
     static APAAR_RE: OnceLock<Regex> = OnceLock::new();
     if !region.is_empty() && exam.contains("APAAR") {
         if let Some(caps) = APAAR_RE
-            .get_or_init(|| Regex::new(r"\(([\d,]+) Secondary Pending\)").expect("valid"))
+            .get_or_init(|| Regex::new(r"\((\d[\d,]*) Secondary Pending\)").expect("valid"))
             .captures(stage)
         {
-            let n = count_str(caps.get(1)?.as_str());
+            let n = count_str(caps.get(1)?.as_str())?;
             let students = plural(&n, "student", "students");
             let st_word = if n == "1" { "student" } else { "students" };
             let mut head =
@@ -1310,17 +1318,19 @@ fn special(
         if let (Some(seats), Some(rn)) = (
             SEATS_RE
                 .get_or_init(|| {
-                    Regex::new(r"Addition of ([\d,]+) PG Seats? \(([\d,]+) Govt, ([\d,]+) Pvt\)")
-                        .expect("valid")
+                    Regex::new(
+                        r"Addition of (\d[\d,]*) PG Seats? \((\d[\d,]*) Govt, (\d[\d,]*) Pvt\)",
+                    )
+                    .expect("valid")
                 })
                 .captures(stage),
             NEET_RE
                 .get_or_init(|| Regex::new(r"\A(NEET-PG \d{4}-\d{2})\b").expect("valid"))
                 .captures(exam),
         ) {
-            let n = count_str(seats.get(1)?.as_str());
-            let govt = count_str(seats.get(2)?.as_str());
-            let pvt = count_str(seats.get(3)?.as_str());
+            let n = count_str(seats.get(1)?.as_str())?;
+            let govt = count_str(seats.get(2)?.as_str())?;
+            let pvt = count_str(seats.get(3)?.as_str())?;
             let rname = rn.get(1)?.as_str();
             return Some((
                 format!(
@@ -1340,7 +1350,7 @@ fn special(
     if let (Some(reg), Some(cuet)) = (
         REG_RE
             .get_or_init(|| {
-                Regex::new(r"\((\d{1,2} [A-Z][a-z]+ \d{4}) Notice\) — ([\d,]+) Registered")
+                Regex::new(r"\((\d{1,2} [A-Z][a-z]+ \d{4}) Notice\) — (\d[\d,]*) Registered")
                     .expect("valid")
             })
             .captures(stage),
@@ -1351,7 +1361,7 @@ fn special(
             })
             .captures(exam),
     ) {
-        let n = count_str(reg.get(2)?.as_str());
+        let n = count_str(reg.get(2)?.as_str())?;
         let people = plural(&n, "candidate", "candidates");
         let cname = cuet.get(1)?.as_str();
         let cplace = cuet.get(2)?.as_str();
@@ -1376,7 +1386,7 @@ fn special(
         CENTRES_RE
             .get_or_init(|| {
                 Regex::new(
-                    r"Zero In-Jurisdiction CBT Centres Despite ([\d,]+) Registered Candidates?",
+                    r"Zero In-Jurisdiction CBT Centres Despite (\d[\d,]*) Registered Candidates?",
                 )
                 .expect("valid")
             })
@@ -1388,7 +1398,7 @@ fn special(
             })
             .captures(exam),
     ) {
-        let n = count_str(centres.get(1)?.as_str());
+        let n = count_str(centres.get(1)?.as_str())?;
         let people = plural(&n, "registered candidate", "registered candidates");
         let iname = imu.get(1)?.as_str();
         let iplace = imu.get(2)?.as_str();
@@ -1868,6 +1878,14 @@ pub fn render(finding: &Value) -> (String, String) {
         days,
         templated,
     ));
+    verb_forms.push(verb_headline(
+        "",
+        &generic_core,
+        false,
+        &dtype,
+        days,
+        templated,
+    ));
 
     let mut candidates = Vec::new();
     if noun.is_none() && !stage.is_empty() {
@@ -1998,7 +2016,7 @@ pub fn render(finding: &Value) -> (String, String) {
         }
     }
     if headline.is_empty() {
-        return (String::new(), String::new());
+        headline = "Public examination schedule notice".to_string();
     }
     if !scan_forbidden_terms(&brief).is_empty() || caution_re().is_match(&brief) {
         brief = template_brief(m, &dtype, days, &authority, corrigendum);

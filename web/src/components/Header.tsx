@@ -172,7 +172,17 @@ export function Header({ onOpenJoin, agentsActive = null, connection }: HeaderPr
         inert={!mobileOpen}
         className={`mobile-nav-drawer ${mobileOpen ? 'open' : ''}`}
       >
-        <div className="mobile-nav-section-label kicker">Explore</div>
+        <div className="mobile-nav-drawer-head">
+          <div className="mobile-nav-section-label kicker">Explore</div>
+          <button
+            type="button"
+            className="mobile-nav-close-btn"
+            aria-label="Close navigation menu"
+            onClick={closeMobile}
+          >
+            <X size={18} aria-hidden="true" />
+          </button>
+        </div>
         <div className="mobile-nav-list">
           <Link
             to="/"

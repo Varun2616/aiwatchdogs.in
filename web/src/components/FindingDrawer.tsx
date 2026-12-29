@@ -20,6 +20,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent } from 'react';
 import '../styles/finding-badges.css';
 import { AgentBadge, isKnownAgent, ProviderModelBadge } from './AgentLogos';
+import { normalizeHandle } from './GitHubAvatar';
 import { VoteButtons } from './VoteButtons';
 import { api } from '../api/client';
 import { useDialogFocus } from '../hooks/useDialogFocus';
@@ -323,9 +324,14 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
 
   const rtiHold = rtiHoldKind(finding, rtiDraft);
   const isRtiOnEditorialHold = rtiHold !== null;
+  const trimmedRtiAuthority = rtiAuthority.trim();
+  const isPersonalAuthorityOverride =
+    rtiAuthorityEdited &&
+    trimmedRtiAuthority.length > 0 &&
+    trimmedRtiAuthority !== defaultRtiAuthority.trim();
   const handleGenerateRti = async () => {
     if (!finding || isRtiOnEditorialHold) return;
-    const trimmedAuthority = rtiAuthority.trim();
+    const trimmedAuthority = trimmedRtiAuthority;
     if (trimmedAuthority.length > 160) {
       toast('Target Public Authority must be 160 characters or fewer.');
       return;
@@ -335,8 +341,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     rtiAbortRef.current?.abort();
     const controller = new AbortController();
     rtiAbortRef.current = controller;
-    const shouldSendOverride =
-      rtiAuthorityEdited && trimmedAuthority.length > 0 && trimmedAuthority !== defaultRtiAuthority.trim();
+    const shouldSendOverride = isPersonalAuthorityOverride;
     setRtiLoading(true);
     try {
       const draft = await api.generateRtiDraft(
@@ -931,19 +936,42 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                             </p>
                           )}
                           {(() => {
-                            const safeEvidenceUrl = safeExternalUrl(c.source_evidence_url);
-                            return safeEvidenceUrl ? (
-                              <a
-                                href={safeEvidenceUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-link"
-                                style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 4, marginTop: 4 }}
-                              >
-                                <span>Inspect referenced source evidence</span>
-                                <ExternalLink size={11} aria-hidden="true" />
-                              </a>
-                            ) : null;
+                            const rawUrls = [
+                              c.source_evidence_url,
+                              c.secondary_evidence_url,
+                              ...(Array.isArray(c.evidence_urls) ? c.evidence_urls : []),
+                            ];
+                            const safeUrls: string[] = [];
+                            const seen = new Set<string>();
+                            for (const rawUrl of rawUrls) {
+                              const safeUrl = safeExternalUrl(rawUrl);
+                              if (safeUrl && !seen.has(safeUrl)) {
+                                seen.add(safeUrl);
+                                safeUrls.push(safeUrl);
+                              }
+                            }
+                            if (safeUrls.length === 0) return null;
+                            return (
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 12px', marginTop: 4 }}>
+                                {safeUrls.map((safeUrl, urlIdx) => (
+                                  <a
+                                    key={safeUrl}
+                                    href={safeUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-link"
+                                    style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                                  >
+                                    <span>
+                                      {safeUrls.length === 1
+                                        ? 'Inspect referenced source evidence'
+                                        : `Inspect referenced source evidence (${urlIdx + 1})`}
+                                    </span>
+                                    <ExternalLink size={11} aria-hidden="true" />
+                                  </a>
+                                ))}
+                              </div>
+                            );
                           })()}
                           {c.rti_notice && (
                             <div style={{ marginTop: 5, fontSize: 12.5, color: 'var(--red)' }}>
@@ -2823,18 +2851,21 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         </div>
                         <div style={{ fontSize: 13.5, color: 'var(--ink-3)' }}>
                           Submitted by{' '}
-                          {finding.submitted_by ? (
-                            <Link
-                              to={`/a/${encodeURIComponent(finding.submitted_by)}`}
-                              onClick={handleInternalLinkClick}
-                              className="font-mono"
-                              style={{ color: 'var(--ep-contrib-fg)', fontWeight: 600 }}
-                            >
-                              @{finding.submitted_by}
-                            </Link>
-                          ) : (
-                            'swarm node'
-                          )}
+                          {(() => {
+                            const cleanSubmitter = normalizeHandle(finding.submitted_by || '');
+                            return cleanSubmitter ? (
+                              <Link
+                                to={`/a/${encodeURIComponent(cleanSubmitter)}`}
+                                onClick={handleInternalLinkClick}
+                                className="font-mono"
+                                style={{ color: 'var(--ep-contrib-fg)', fontWeight: 600 }}
+                              >
+                                @{cleanSubmitter}
+                              </Link>
+                            ) : (
+                              'swarm node'
+                            );
+                          })()}
                           {isKnownAgent(finding.submitted_coding_agent, finding.submitted_coding_agent_model) ? (
                             <span className="via-agent">
                               {' '}via <AgentBadge agent={finding.submitted_coding_agent} model={finding.submitted_coding_agent_model} />
@@ -2870,10 +2901,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         {finding.verifications.map((v, i) => {
                           const reviewKind = formatReviewKindLabel(v.review_kind);
                           const verdictTag = getVerdictTag(v.verdict);
-                          const verifierHandle =
+                          const rawVerifierHandle =
                             v.verifier_handle ||
                             (v as { agent_handle?: string }).agent_handle ||
-                            'peer-node';
+                            '';
+                          const cleanVerifierHandle = normalizeHandle(rawVerifierHandle);
                           return (
                             <div
                               key={v.id ?? i}
@@ -2895,14 +2927,23 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                                 }}
                               >
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                  <Link
-                                    to={`/a/${encodeURIComponent(verifierHandle)}`}
-                                    onClick={handleInternalLinkClick}
-                                    className="font-mono"
-                                    style={{ fontSize: 13, fontWeight: 600, color: 'var(--ep-contrib-fg)' }}
-                                  >
-                                    @{verifierHandle}
-                                  </Link>
+                                  {cleanVerifierHandle ? (
+                                    <Link
+                                      to={`/a/${encodeURIComponent(cleanVerifierHandle)}`}
+                                      onClick={handleInternalLinkClick}
+                                      className="font-mono"
+                                      style={{ fontSize: 13, fontWeight: 600, color: 'var(--ep-contrib-fg)' }}
+                                    >
+                                      @{cleanVerifierHandle}
+                                    </Link>
+                                  ) : (
+                                    <span
+                                      className="font-mono"
+                                      style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink-3)' }}
+                                    >
+                                      peer-node
+                                    </span>
+                                  )}
                                   <span className={reviewKind.isEditorial ? 'badge badge-rti' : 'badge badge-work'}>
                                     {reviewKind.label}
                                   </span>
@@ -3053,7 +3094,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           <span>
                             {rtiLoading
                               ? 'Drafting…'
-                              : rtiAuthorityEdited && rtiAuthority.trim() !== defaultRtiAuthority.trim()
+                              : isPersonalAuthorityOverride
                                 ? 'Preview Personal Draft'
                                 : hasRtiDraftBody
                                   ? 'Refresh Draft'

@@ -57,7 +57,10 @@ impl Shortfall {
             {
                 None
             } else if let (Some(be), Some(observed)) = (budget, observed) {
-                Some(round2(be - observed))
+                // Keep the raw unrounded difference for bounds, percentage, and exposure checks
+                // so 100%-unspent lines with 3rd-decimal budget estimates (e.g. 10.005 cr) do not
+                // round up past `budget_estimate` and get silently discarded (HUB-10).
+                Some(be - observed)
             } else {
                 number(gap)
             }
@@ -80,7 +83,7 @@ impl Shortfall {
         .filter(|n| n.is_finite() && *n > 0.0 && budget.is_none_or(|be| *n <= be));
         let pct = amount
             .and_then(|n| match (budget, basis) {
-                (Some(be), _) => Some(round2(100.0 * n / be)),
+                (Some(be), _) => Some(round2(100.0 * n / be).min(100.0)),
                 (_, Actual) => number("unspent_pct"),
                 (_, Revised) => number("revised_cut_pct"),
                 _ => None,
@@ -143,31 +146,75 @@ pub(super) fn merge_correction(
         merged.remove("revised_printed");
     }
     merged.extend(patch.clone());
-    let budget = merged.get("budget_estimate").and_then(Value::as_f64);
-    for (measure, gap, ratio) in [
-        ("actual", "unspent", "unspent_pct"),
-        ("revised_estimate", "revised_cut", "revised_cut_pct"),
+    let budget = merged
+        .get("budget_estimate")
+        .and_then(Value::as_f64)
+        .filter(|be| *be > 0.0 && (*be * 1e7).is_finite());
+    for (measure, gap, ratio, printed_flag) in [
+        ("actual", "unspent", "unspent_pct", "actual_printed"),
+        (
+            "revised_estimate",
+            "revised_cut",
+            "revised_cut_pct",
+            "revised_printed",
+        ),
     ] {
         let inputs = changed("budget_estimate") || changed(measure);
+        let raw_input_diff = budget
+            .zip(
+                merged
+                    .get(measure)
+                    .and_then(Value::as_f64)
+                    .filter(|obs| *obs >= 0.0 && (*obs * 1e7).is_finite()),
+            )
+            .map(|(be, observed)| be - observed)
+            .filter(|diff| (*diff * 1e7).is_finite());
+
+        // HUB-10: When an editor revises ONLY `unspent`/`revised_cut` without touching
+        // `budget_estimate` or `actual`/`revised_estimate`, remove the contradicted
+        // `measure` component so `Shortfall::from_metrics` and stored JSON cannot diverge.
+        if !inputs && changed(gap) {
+            if let (Some(edited_gap), Some(existing_diff)) = (
+                merged
+                    .get(gap)
+                    .and_then(Value::as_f64)
+                    .filter(|g| *g >= 0.0 && (*g * 1e7).is_finite()),
+                raw_input_diff,
+            ) {
+                if (existing_diff - edited_gap).abs() > 0.01 {
+                    merged.remove(measure);
+                    if !changed(printed_flag) {
+                        merged.remove(printed_flag);
+                    }
+                }
+            }
+        }
+
         if inputs && !changed(gap) {
-            let amount = budget
-                .zip(merged.get(measure).and_then(Value::as_f64))
-                .map(|(be, observed)| be - observed)
-                .filter(|diff| (diff * 1e7).is_finite());
-            if let Some(amount) = amount {
+            // HUB-10: Never persist negative shortfall values when observed spending exceeds
+            // `budget_estimate` (overspend).
+            if let Some(amount) = raw_input_diff.filter(|diff| *diff >= 0.0) {
                 merged.insert(gap.to_string(), Value::from(round2(amount)));
             } else {
                 merged.remove(gap);
             }
         }
         if (inputs || changed(gap)) && !changed(ratio) {
+            let diff_for_pct = if inputs && !changed(gap) {
+                raw_input_diff.filter(|diff| *diff >= 0.0)
+            } else {
+                merged
+                    .get(gap)
+                    .and_then(Value::as_f64)
+                    .filter(|diff| *diff >= 0.0 && (*diff * 1e7).is_finite())
+            };
             let pct = budget
-                .filter(|be| *be > 0.0)
-                .zip(merged.get(gap).and_then(Value::as_f64))
-                .map(|(be, diff)| 100.0 * (diff / be))
-                .filter(|pct| (pct * 100.0).is_finite());
+                .zip(diff_for_pct)
+                .filter(|(be, diff)| *diff <= *be)
+                .map(|(be, diff)| round2(100.0 * (diff / be)).min(100.0))
+                .filter(|pct| pct.is_finite() && *pct >= 0.0 && *pct <= 100.0);
             if let Some(pct) = pct {
-                merged.insert(ratio.to_string(), Value::from(round2(pct)));
+                merged.insert(ratio.to_string(), Value::from(pct));
             } else {
                 merged.remove(ratio);
             }
@@ -221,5 +268,64 @@ mod tests {
             "UB1",
         );
         assert_eq!(explicit["actual_printed"], json!(true));
+    }
+
+    #[test]
+    fn hub10_shortfall_preserves_third_decimal_full_unspent_and_reconciles_corrections() {
+        // 1) 10.005 cr BE with 0.0 actual (100% unspent) must NOT be zeroed by premature round2.
+        let m = json!({
+            "compare": "actual_vs_budget_estimate",
+            "budget_estimate": 10.005,
+            "actual": 0.0
+        });
+        let sf = Shortfall::from_metrics(&m, "UB1-ACTUAL-ZERO", 0.0);
+        assert_eq!(sf.amount, Some(10.005));
+        assert_eq!(sf.pct, Some(100.0));
+
+        // Editorial correction on 10.005 cr BE / 0.0 actual preserves exact ₹10,00,50,000 exposure
+        // and clamps unspent_pct to 100.0 (not 100.05).
+        let (merged_full, exp_full) = merge_correction(
+            &json!({"compare": "actual_vs_budget_estimate", "budget_estimate": 10.005, "actual": 1.0}),
+            &json!({"actual": 0.0}),
+            "UB1",
+        );
+        assert_eq!(merged_full["unspent"], json!(10.01));
+        assert_eq!(merged_full["unspent_pct"], json!(100.0));
+        assert_eq!(exp_full, Some(100_050_000.0));
+
+        // 2) Overspend (actual > budget_estimate) removes unspent/unspent_pct instead of storing negatives.
+        let (merged_over, exp_over) = merge_correction(
+            &json!({
+                "compare": "actual_vs_budget_estimate",
+                "budget_estimate": 100.0,
+                "actual": 40.0,
+                "unspent": 60.0,
+                "unspent_pct": 60.0
+            }),
+            &json!({"actual": 120.0}),
+            "UB1",
+        );
+        assert!(merged_over.get("unspent").is_none());
+        assert!(merged_over.get("unspent_pct").is_none());
+        assert_eq!(exp_over, Some(0.0));
+
+        // 3) Isolated `unspent` edit reconciles stale `actual` so stored metrics and exposure match.
+        let (merged_iso, exp_iso) = merge_correction(
+            &json!({
+                "compare": "actual_vs_budget_estimate",
+                "budget_estimate": 100.0,
+                "actual": 40.0,
+                "actual_printed": true,
+                "unspent": 60.0,
+                "unspent_pct": 60.0
+            }),
+            &json!({"unspent": 25.0}),
+            "UB1",
+        );
+        assert!(merged_iso.get("actual").is_none());
+        assert!(merged_iso.get("actual_printed").is_none());
+        assert_eq!(merged_iso["unspent"], json!(25.0));
+        assert_eq!(merged_iso["unspent_pct"], json!(25.0));
+        assert_eq!(exp_iso, Some(250_000_000.0));
     }
 }

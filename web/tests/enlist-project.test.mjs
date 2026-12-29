@@ -78,11 +78,10 @@ test('ListProjectRow matches project-index-card proportions and sits at the top 
     'ListProjectRow must render at the top before the projects list on /projects',
   );
 
-  // The homepage lists projects in its compact Projects timeline card (newest first);
-  // the enlist row lives on /projects.
+  // Projects live on /projects (with the enlist row at the top), not in a homepage Projects section.
   const homeSrc = fs.readFileSync(path.join(webDir, 'src/pages/HomePage.tsx'), 'utf8');
-  assert.match(homeSrc, /sortProjectsDescending/);
-  assert.match(homeSrc, /id="projects-card"/);
+  assert.doesNotMatch(homeSrc, /id="projects-card"/);
+  assert.doesNotMatch(homeSrc, /What is being audited/);
   assert.doesNotMatch(homeSrc, /<ul className="tracks">/);
 
   // Agent-facing files (/join.txt, /llms.txt, /enlist.txt, the API catalogue) live on How it works;

@@ -3,13 +3,14 @@
 //! static `web/dist` + HTML-escaped OG metadata SPA serving.
 
 use crate::agent_access::{
-    build_link_header, estimate_markdown_tokens, handle_mcp_post, is_mcp_http_enabled,
-    markdown_response, markdown_response_with_cdn_policy, prefers_markdown,
+    build_link_header, canonicalize_public_handle_param, estimate_markdown_tokens,
+    handle_mcp_post_value, is_mcp_http_enabled, markdown_response,
+    markdown_response_with_cdn_policy, mcp_parse_error_response, prefers_markdown,
     query_requests_markdown, render_back_md, render_brief_md_cached, render_changelog_md,
-    render_contributor_md_cached, render_finding_detail_md_cached, render_findings_md,
-    render_graveyard_md, render_how_it_works_md, render_index_md_cached, render_leaderboard_md,
-    render_live_md_cached, render_markdown_for_path_cached, render_mcp_discovery,
-    render_mcp_markdown, render_project_detail_md, render_projects_md_cached, render_releases_md,
+    render_contributor_md, render_finding_detail_md, render_findings_md, render_graveyard_md,
+    render_how_it_works_md, render_index_md_cached, render_leaderboard_md, render_live_md_cached,
+    render_markdown_for_path_cached, render_mcp_discovery, render_mcp_markdown,
+    render_project_detail_md, render_projects_md_cached, render_releases_md,
     resolve_spa_markdown_path, MCP_MAX_BATCH_SIZE,
 };
 use crate::cache::{
@@ -1136,6 +1137,8 @@ fn default_1000() -> usize {
 
 async fn api_releases(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Query(q): Query<ReleasesQuery>,
 ) -> Result<Response, HubError> {
     let lim = q.limit.clamp(1, 200);
@@ -1181,6 +1184,12 @@ async fn api_releases(
             .get_or_compute("/api/releases", &key, compute)
             .await?
     } else {
+        // HUB-04: Enforce per-IP rate limit on cache-bypassing deep-offset / non-cacheable release queries.
+        let ip = state.extract_client_ip(&headers, peer);
+        let rate_ip = state.rate_key_ip(&ip);
+        state
+            .ro_mcp_limiter
+            .check(&format!("releases_uncached:{rate_ip}"), 30, 60, 1)?;
         compute().await?
     };
     Ok(json_with_cache(StatusCode::OK, data, PUBLIC_READ_CACHE))
@@ -1730,8 +1739,16 @@ async fn api_mission_detail(
 
 async fn api_website_observations(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Path((slug, task_id)): Path<(String, String)>,
 ) -> Result<Response, HubError> {
+    // HUB-04: Enforce per-IP rate limit on uncached observation detail lookups.
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .ro_mcp_limiter
+        .check(&format!("mission_readings:{rate_ip}"), 60, 60, 1)?;
     let val = state.desk.website_observations(&slug, &task_id).await?;
     Ok(json_with_cache(StatusCode::OK, val, OBSERVATIONS_CACHE))
 }
@@ -1746,9 +1763,17 @@ struct ReadingsPageQuery {
 
 async fn api_mission_readings(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Path(slug): Path<String>,
     Query(q): Query<ReadingsPageQuery>,
 ) -> Result<Response, HubError> {
+    // HUB-04: Enforce per-IP rate limit on uncached mission readings queries.
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .ro_mcp_limiter
+        .check(&format!("mission_readings:{rate_ip}"), 60, 60, 1)?;
     let val = state
         .desk
         .list_mission_readings(&slug, q.offset.min(10_000), q.limit.clamp(1, 100))
@@ -1758,8 +1783,16 @@ async fn api_mission_readings(
 
 async fn api_mission_reading_detail(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Path((slug, task_id)): Path<(String, String)>,
 ) -> Result<Response, HubError> {
+    // HUB-04: Enforce per-IP rate limit on uncached reading extraction lookups.
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .ro_mcp_limiter
+        .check(&format!("mission_readings:{rate_ip}"), 60, 60, 1)?;
     let val = state
         .desk
         .mission_reading_extraction(&slug, &task_id)
@@ -1781,11 +1814,18 @@ async fn api_mission_matrix(
         return Err(HubError::not_found(format!("Project '{slug}' not found.")));
     }
     let canon_slug = state.desk.resolve_slug(clean_slug);
+    let desk_c = state.desk.clone();
+    let slug_c = canon_slug.clone();
+    // HUB-27: Decouple W1 matrix reads from global write_generation invalidation via TTL-only SWR.
     let val = state
         .read_cache
-        .get_or_compute("/api/missions/{slug}/matrix", &canon_slug, || {
-            state.desk.get_website_matrix(&canon_slug)
-        })
+        .get_or_compute_swr(
+            "/api/missions/{slug}/matrix",
+            &canon_slug,
+            DETAIL_SWR_FRESH_TTL,
+            DETAIL_SWR_STALE_TTL,
+            move || async move { desk_c.get_website_matrix(&slug_c).await },
+        )
         .await?;
     Ok(json_with_cache(StatusCode::OK, val, MATRIX_CACHE))
 }
@@ -1997,6 +2037,8 @@ struct ProjectLeaderboardQuery {
 
 async fn api_project_leaderboard(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Path(slug): Path<String>,
     Query(q): Query<ProjectLeaderboardQuery>,
 ) -> Result<Response, HubError> {
@@ -2018,28 +2060,35 @@ async fn api_project_leaderboard(
             )));
         }
     };
-    let canon_slug = state.desk.resolve_slug(&slug);
-    let val = if is_cacheable_query_token(Some(&slug), 96) {
-        let key = format!("{canon_slug}:{eff_win}:{lim}");
-        let desk_c = state.desk.clone();
-        let slug_c = canon_slug.clone();
-        let win_c = eff_win.to_string();
-        state
-            .read_cache
-            .get_or_compute_swr(
-                "/api/missions/:slug/leaderboard",
-                &key,
-                PUBLIC_SWR_FRESH_TTL,
-                PUBLIC_SWR_STALE_TTL,
-                move || async move { desk_c.get_project_leaderboard(&slug_c, &win_c, lim).await },
-            )
-            .await?
-    } else {
-        state
-            .desk
-            .get_project_leaderboard(&canon_slug, eff_win, lim)
-            .await?
-    };
+    let trimmed_slug = slug.trim();
+    if trimmed_slug.is_empty() || !is_cacheable_query_token(Some(trimmed_slug), 96) {
+        return Err(HubError::not_found(format!("Project '{slug}' not found.")));
+    }
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .ro_mcp_limiter
+        .check(&format!("project_leaderboard:{rate_ip}"), 120, 60, 1)?;
+    // HUB-03: Cache once per `(canon_slug, eff_win)` at limit=100 and truncate in memory
+    // so varying `limit=1..=100` cannot multiply cache cardinality by 100x.
+    let canon_slug = state.desk.resolve_slug(&trimmed_slug.to_ascii_lowercase());
+    let key = format!("{canon_slug}:{eff_win}");
+    let desk_c = state.desk.clone();
+    let slug_c = canon_slug.clone();
+    let win_c = eff_win.to_string();
+    let mut val = state
+        .read_cache
+        .get_or_compute_swr(
+            "/api/missions/:slug/leaderboard",
+            &key,
+            PUBLIC_SWR_FRESH_TTL,
+            PUBLIC_SWR_STALE_TTL,
+            move || async move { desk_c.get_project_leaderboard(&slug_c, &win_c, 100).await },
+        )
+        .await?;
+    if let Some(arr) = val.get_mut("contributors").and_then(Value::as_array_mut) {
+        arr.truncate(lim);
+    }
     Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
 }
 
@@ -2189,6 +2238,8 @@ struct CalendarQuery {
 
 async fn api_findings_calendar(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Query(q): Query<CalendarQuery>,
 ) -> Result<Response, HubError> {
     // HC-21: Validate real calendar year/month (01..=12), rejecting bogus values like "9999-99".
@@ -2220,6 +2271,12 @@ async fn api_findings_calendar(
             })
             .await?
     } else {
+        // HUB-04: Enforce per-IP rate limit on cache-bypassing non-canonical mission tokens.
+        let ip = state.extract_client_ip(&headers, peer);
+        let rate_ip = state.rate_key_ip(&ip);
+        state
+            .ro_mcp_limiter
+            .check(&format!("calendar_uncached:{rate_ip}"), 30, 60, 1)?;
         state
             .desk
             .findings_calendar(&q.month, clean_mission)
@@ -2230,25 +2287,31 @@ async fn api_findings_calendar(
 
 /// Ensure any finding or RTI draft under editorial hold carries explicit hold flags,
 /// non-empty notice/warning fields, and a prominent `[EDITORIAL HOLD — DO NOT FILE]` banner
-/// directly inside `rti_draft.body_text` so copy/download/API clients never omit the hold notice.
+/// while withholding unredacted pre-revision/pre-quarantine draft prose (HUB-05 defense-in-depth).
 pub(crate) fn annotate_editorial_hold_rti(finding_val: &mut Value) {
     let finding_held = is_finding_under_editorial_hold(finding_val);
+    let rti_held = finding_val
+        .get("rti_draft")
+        .and_then(Value::as_object)
+        .and_then(|rti| rti.get("status"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|st| matches!(st.as_str(), "editorial_hold" | "quarantined"));
+    let is_held = finding_held || rti_held;
+    if !is_held {
+        return;
+    }
+
+    if let Some(obj) = finding_val.as_object_mut() {
+        obj.insert("has_rti_draft".into(), json!(false));
+    }
+
     let Some(rti) = finding_val
         .get_mut("rti_draft")
         .and_then(Value::as_object_mut)
     else {
         return;
     };
-    let rti_status = rti
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let is_held = finding_held || matches!(rti_status.as_str(), "editorial_hold" | "quarantined");
-    if !is_held {
-        return;
-    }
 
     let existing_notice = rti
         .get("editorial_notice")
@@ -2266,29 +2329,45 @@ pub(crate) fn annotate_editorial_hold_rti(finding_val: &mut Value) {
     rti.insert("editorial_notice".into(), json!(effective_notice));
     rti.insert("editorial_warning".into(), json!(effective_notice));
 
-    if let Some(body) = rti.get("body_text").and_then(Value::as_str) {
-        let updated = apply_editorial_hold_notice(body, existing_notice.as_deref());
-        let wc = updated.split_whitespace().count();
-        rti.insert("body_text".into(), json!(updated));
-        rti.insert("word_count".into(), json!(wc));
-    }
+    // HUB-05 defense-in-depth: Never leak unredacted pre-correction/pre-quarantine `body_text`,
+    // `subject`, or `requested_records` while an editorial hold or quarantine is active.
+    let hold_banner_only = apply_editorial_hold_notice("", existing_notice.as_deref());
+    rti.insert(
+        "subject".into(),
+        json!("RTI draft withheld pending editorial review"),
+    );
+    rti.insert("requested_records".into(), json!([]));
+    rti.insert("body_text".into(), json!(hold_banner_only));
+    rti.insert("word_count".into(), json!(0));
 }
 
 async fn api_finding_detail(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Path(finding_id): Path<String>,
 ) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
     let val = if is_cacheable_query_token(Some(&finding_id), 96) {
         let fid = finding_id.clone();
         state
             .read_cache
             .get_or_compute("/api/findings/:id", &fid, || async {
+                // HUB-04: Rate-limit cache-miss DB lookups (throttles nonexistent random ID floods
+                // while keeping warm cached finding detail hits unthrottled).
+                state
+                    .ro_mcp_limiter
+                    .check(&format!("finding_detail_miss:{rate_ip}"), 60, 60, 1)?;
                 let mut v = state.desk.get_finding_detail(&finding_id).await?;
                 annotate_editorial_hold_rti(&mut v);
                 Ok::<Value, HubError>(v)
             })
             .await?
     } else {
+        state
+            .ro_mcp_limiter
+            .check(&format!("finding_detail_uncached:{rate_ip}"), 30, 60, 1)?;
         let mut v = state.desk.get_finding_detail(&finding_id).await?;
         annotate_editorial_hold_rti(&mut v);
         v
@@ -2336,6 +2415,8 @@ struct GraveyardQuery {
 
 async fn api_graveyard(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Query(q): Query<GraveyardQuery>,
 ) -> Result<Response, HubError> {
     let lim = q.limit.clamp(1, 100);
@@ -2364,6 +2445,12 @@ async fn api_graveyard(
             })
             .await?
     } else {
+        // HUB-04: Enforce per-IP rate limit on cache-bypassing deep-offset / non-cacheable graveyard queries.
+        let ip = state.extract_client_ip(&headers, peer);
+        let rate_ip = state.rate_key_ip(&ip);
+        state
+            .ro_mcp_limiter
+            .check(&format!("graveyard_uncached:{rate_ip}"), 30, 60, 1)?;
         state
             .desk
             .list_graveyard(q.cause.as_deref(), q.project.as_deref(), lim, off)
@@ -2450,19 +2537,29 @@ async fn api_contributors(
 
 async fn api_contributor_profile(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Path(handle): Path<String>,
 ) -> Result<Response, HubError> {
-    let val = if is_cacheable_query_token(Some(&handle), 64) {
-        let key = handle.trim().to_ascii_lowercase();
-        state
-            .read_cache
-            .get_or_compute("/api/contributors/:handle", &key, || {
-                state.desk.get_contributor_profile(&handle)
-            })
-            .await?
-    } else {
-        state.desk.get_contributor_profile(&handle).await?
+    // HUB-04: Strip at most one optional leading '@', reject '@@...' and invalid handle syntax
+    // with 404 before DB access, and always canonicalize before ReadCache lookup.
+    let Some(canon) = canonicalize_public_handle_param(&handle) else {
+        return Err(HubError::not_found(format!(
+            "Contributor '{}' not found.",
+            handle.trim()
+        )));
     };
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    state
+        .ro_mcp_limiter
+        .check(&format!("contributor_profile:{rate_ip}"), 120, 60, 1)?;
+    let val = state
+        .read_cache
+        .get_or_compute("/api/contributors/:handle", &canon, || {
+            state.desk.get_contributor_profile(&canon)
+        })
+        .await?;
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
 }
 
@@ -2758,6 +2855,12 @@ async fn api_ledger(
             .get_or_compute("/api/ledger", &key, || state.desk.get_ledger(lim, q.offset))
             .await?
     } else {
+        // HUB-04: Enforce per-IP rate limit on cache-bypassing deep-offset treasury ledger queries.
+        let ip = state.extract_client_ip(&headers, peer);
+        let rate_ip = state.rate_key_ip(&ip);
+        state
+            .ro_mcp_limiter
+            .check(&format!("ledger_uncached:{rate_ip}"), 30, 60, 1)?;
         state.desk.get_ledger(lim, q.offset).await?
     };
     Ok(json_with_cache(StatusCode::OK, val, DETAIL_READ_CACHE))
@@ -3176,6 +3279,7 @@ async fn api_agents_revoke(
         .desk
         .revoke_agent_token(extract_agent_token(&headers))
         .await?;
+    state.invalidate_agent_status_caches();
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
 
@@ -3218,6 +3322,7 @@ async fn api_agents_disconnect(
             req.release_leases,
         )
         .await?;
+    state.invalidate_agent_status_caches();
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
 
@@ -3596,6 +3701,7 @@ async fn api_desk_submit(
     }
     let idem = extract_idempotency_key_header(&headers)?;
     let res = state.desk.submit_task(&body, tok, idem).await?;
+    state.invalidate_editorial_caches_if_submit_withheld(&res);
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
 
@@ -3695,6 +3801,9 @@ async fn api_admin_finding_correction(
             },
         )
         .await?;
+    // HUB-02: Evict all ReadCache (including TTL_ONLY_ROUTES SWR slots) and spa_meta_cache
+    // immediately so quarantined/retracted/corrected findings cannot linger in cache.
+    state.invalidate_editorial_caches();
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
 
@@ -3718,6 +3827,7 @@ async fn api_admin_reset_agent_token(
         ));
     }
     let res = state.desk.admin_reset_agent_token(&handle).await?;
+    state.invalidate_agent_status_caches();
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
 
@@ -3833,6 +3943,10 @@ async fn sitemap_xml(
                          AND COALESCE(f.is_demo_sample, 0) = 0 \
                          AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
                          AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') \
+                         AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN (\
+                           SELECT tq.id FROM tasks tq \
+                           WHERE (tq.status = 'retired' OR tq.status = 'quarantined') AND tq.id IS NOT NULL\
+                         )) \
                          ORDER BY f.created_at DESC, f.id DESC LIMIT 500",
                         &[],
                     )
@@ -3948,33 +4062,39 @@ async fn mcp_post(
     if !is_mcp_http_enabled() {
         return Ok(mcp_disabled_response());
     }
-    let mut batch_cost: usize = 1;
-    let trimmed = raw_body
-        .iter()
-        .copied()
-        .skip_while(|b| b.is_ascii_whitespace());
-    if trimmed.take(1).next() == Some(b'[') {
-        if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&raw_body) {
-            if !arr.is_empty() {
-                batch_cost = arr.len().clamp(1, MCP_MAX_BATCH_SIZE);
-            }
-        }
-    }
 
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
     let bucket = format!("mcp:{rate_ip}");
-    // VB-M16: Always charge full JSON-RPC batch cost in-process AND persist to DB when writable.
-    state
-        .ro_mcp_limiter
-        .check(&bucket, 60, 60, batch_cost as i64)?;
+
+    // HUB-18: Enforce the 1-unit base rate limit BEFORE parsing JSON so throttled callers
+    // cannot burn JSON deserialization CPU on rejected 256 KiB payloads, then parse ONCE.
+    state.ro_mcp_limiter.check(&bucket, 60, 60, 1)?;
     if !state.db.is_read_only() {
-        let checks: Vec<(&str, i64)> = (0..batch_cost).map(|_| (bucket.as_str(), 60)).collect();
-        state.desk.check_rate_limits(&checks, 60).await?;
+        state.desk.check_rate_limit(&bucket, 60, 60).await?;
+    }
+
+    let parsed: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(_) => return Ok(mcp_parse_error_response()),
+    };
+
+    let batch_cost: usize = match &parsed {
+        Value::Array(arr) if !arr.is_empty() => arr.len().clamp(1, MCP_MAX_BATCH_SIZE),
+        _ => 1,
+    };
+    if batch_cost > 1 {
+        let extra = batch_cost - 1;
+        // VB-M16: Charge remaining JSON-RPC batch units in-process AND in DB when writable.
+        state.ro_mcp_limiter.check(&bucket, 60, 60, extra as i64)?;
+        if !state.db.is_read_only() {
+            let checks: Vec<(&str, i64)> = (0..extra).map(|_| (bucket.as_str(), 60)).collect();
+            state.desk.check_rate_limits(&checks, 60).await?;
+        }
     }
 
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    Ok(handle_mcp_post(&state.desk, &state.read_cache, &base, &raw_body).await)
+    Ok(handle_mcp_post_value(&state.desk, &state.read_cache, &base, parsed).await)
 }
 
 // Explicit `.md` routes (all DB-backed static Markdown pages cached in ReadCache — VB-M16)
@@ -4333,7 +4453,7 @@ async fn inject_spa_route_metadata(
         entity_found = false;
         let raw_slug = rest.trim_matches('/');
         if !raw_slug.is_empty() && raw_slug.len() <= 128 && !raw_slug.contains('/') {
-            let resolved_slug = state.desk.resolve_slug(raw_slug);
+            let resolved_slug = state.desk.resolve_slug(&raw_slug.to_ascii_lowercase());
             let encoded_slug = utf8_percent_encode(&resolved_slug, URL_SEG_ENCODE).to_string();
             canonical_url = format!("{origin}/projects/{encoded_slug}");
             md_href = format!("/projects/{encoded_slug}.md");
@@ -4451,8 +4571,7 @@ async fn inject_spa_route_metadata(
     } else if let Some(rest) = norm_path.strip_prefix("a/") {
         entity_found = false;
         let raw_handle = rest.trim_matches('/');
-        if !raw_handle.is_empty() && raw_handle.len() <= 128 && !raw_handle.contains('/') {
-            let norm_h = raw_handle.trim_start_matches('@').to_ascii_lowercase();
+        if let Some(norm_h) = canonicalize_public_handle_param(raw_handle) {
             let read = state.db.read().await;
             if let Ok(Some(row)) = read
                 .query_opt(
@@ -4797,6 +4916,129 @@ fn is_known_spa_route(norm_path: &str) -> bool {
     false
 }
 
+fn is_dynamic_md_route(norm_path: &str) -> bool {
+    for prefix in ["projects/", "missions/", "findings/", "a/"] {
+        if let Some(rest) = norm_path.strip_prefix(prefix) {
+            if let Some(stem) = rest.strip_suffix(".md") {
+                if !stem.is_empty() && stem.len() <= 128 && !stem.contains('/') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// HUB-39 / REV-H04: Attach CORS headers for allowlisted origins on dynamic `.md` and
+/// content-negotiated Markdown responses served via `spa_fallback` (achieving parity with static
+/// `.md` routes on `api_and_public` without adding `Vary: Origin` to browser SPA HTML or static
+/// assets). Unconditionally merges `Origin` into `Vary` BEFORE early returns so non-CORS CDN
+/// fetches cannot prime edge caches without `Vary: Origin` and break subsequent browser fetches.
+fn apply_allowed_cors_headers(req_headers: &HeaderMap, resp: &mut Response) {
+    let h = resp.headers_mut();
+    let vary_val = match h.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        Some(existing) if existing.to_ascii_lowercase().contains("origin") => None,
+        Some(existing) if !existing.trim().is_empty() => Some(format!("{existing}, Origin")),
+        _ => Some("Origin".to_string()),
+    };
+    if let Some(v) = vary_val {
+        if let Ok(hv) = HeaderValue::from_str(&v) {
+            h.insert(header::VARY, hv);
+        }
+    }
+    let Some(origin) = header_str(req_headers, "origin") else {
+        return;
+    };
+    if !is_allowed_cors_origin(origin) {
+        return;
+    }
+    let Ok(origin_hv) = HeaderValue::from_str(origin) else {
+        return;
+    };
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_hv);
+    h.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("x-markdown-tokens, mcp-protocol-version, link, retry-after"),
+    );
+}
+
+fn dynamic_md_cors_preflight(req_headers: &HeaderMap) -> Response {
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::VARY,
+        HeaderValue::from_static(
+            "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        ),
+    );
+    if let Some(origin) = header_str(req_headers, "origin") {
+        if is_allowed_cors_origin(origin) {
+            if let Ok(origin_hv) = HeaderValue::from_str(origin) {
+                h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_hv);
+                h.insert(
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static("GET, HEAD, OPTIONS"),
+                );
+                h.insert(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_static("content-type, accept, authorization"),
+                );
+                h.insert(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static(
+                        "x-markdown-tokens, mcp-protocol-version, link, retry-after",
+                    ),
+                );
+            }
+        }
+    }
+    (StatusCode::OK, h, Body::empty()).into_response()
+}
+
+/// HUB-39: Canonicalize a known SPA route path before keying `spa_meta_cache` so mixed-case
+/// project slugs (`/projects/Foo` vs `/projects/foo`, `/missions/foo`) and `@`-prefixed handles
+/// (`/a/@Alice` vs `/a/alice`) share one cache entry, while `@@handle` or invalid tokens skip
+/// DB/cache completely. Returns `(canonical_path, is_dynamic_entity)`.
+fn canonicalize_spa_route_key(state: &HubState, norm_path: &str) -> Option<(String, bool)> {
+    if let Some(rest) = norm_path
+        .strip_prefix("projects/")
+        .or_else(|| norm_path.strip_prefix("missions/"))
+    {
+        let raw_slug = rest.trim_matches('/');
+        if raw_slug.is_empty()
+            || raw_slug.len() > 128
+            || !raw_slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        let canon = state.desk.resolve_slug(&raw_slug.to_ascii_lowercase());
+        return Some((format!("projects/{canon}"), true));
+    }
+    if let Some(rest) = norm_path.strip_prefix("a/") {
+        let raw_handle = rest.trim_matches('/');
+        return canonicalize_public_handle_param(raw_handle).map(|h| (format!("a/{h}"), true));
+    }
+    if let Some(rest) = norm_path.strip_prefix("findings/") {
+        let fid = rest.trim_matches('/');
+        if fid.is_empty()
+            || fid.len() > 128
+            || !fid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        {
+            return None;
+        }
+        return Some((format!("findings/{fid}"), true));
+    }
+    Some((norm_path.to_string(), false))
+}
+
+enum SpaMetaMiss {
+    NotFound(String),
+    RateLimited(HubError),
+}
+
 async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
@@ -4833,6 +5075,12 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         )
             .into_response();
     }
+    // HUB-39 / REV-H04: Support CORS preflight on dynamic `.md` and `?_fmt=md` routes matching static `.md` routes.
+    if method == Method::OPTIONS
+        && (is_dynamic_md_route(norm_path) || query_requests_markdown(req.uri().query()))
+    {
+        return dynamic_md_cors_preflight(&headers);
+    }
     if !matches!(method, Method::GET | Method::HEAD) {
         return (
             StatusCode::METHOD_NOT_ALLOWED,
@@ -4850,65 +5098,137 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     }
 
     let base = state.resolve_public_url_with_peer(&headers, peer);
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
 
-    // Dynamic `.md` routes (Axum 0.7 matchit does not allow suffix params like `:slug.md`)
+    // Dynamic `.md` routes (Axum matchit does not allow suffix params like `:slug.md`).
+    // HUB-04 / HUB-39: Canonicalize keys, rate-limit cache misses, and attach CORS headers.
     if let Some(rest) = norm_path
         .strip_prefix("projects/")
         .or_else(|| norm_path.strip_prefix("missions/"))
     {
         if let Some(raw_slug) = rest.strip_suffix(".md") {
             if !raw_slug.is_empty() && raw_slug.len() <= 128 && !raw_slug.contains('/') {
-                let resolved = state.desk.resolve_slug(raw_slug);
-                let cache_key = format!("{base}|{resolved}");
-                let md = state
-                    .read_cache
-                    .get_or_compute("/projects/{slug}.md", &cache_key, || async {
-                        Ok::<Value, HubError>(Value::String(
-                            render_project_detail_md(&state.desk, &base, &resolved).await?,
-                        ))
-                    })
-                    .await;
-                return match md {
-                    Ok(val) => markdown_response(
-                        val.as_str().unwrap_or("").to_string(),
-                        &format!("/projects/{resolved}.md"),
-                    ),
-                    Err(e) => e.into_response(),
+                let mut resp = if !is_cacheable_query_token(Some(raw_slug), 128) {
+                    HubError::not_found(format!("Project '{raw_slug}' not found.")).into_response()
+                } else {
+                    let resolved = state.desk.resolve_slug(&raw_slug.to_ascii_lowercase());
+                    let cache_key = format!("{base}|{resolved}");
+                    let md = state
+                        .read_cache
+                        .get_or_compute("/projects/{slug}.md", &cache_key, || async {
+                            state.ro_mcp_limiter.check(
+                                &format!("dynamic_md_miss:{rate_ip}"),
+                                60,
+                                60,
+                                1,
+                            )?;
+                            Ok::<Value, HubError>(Value::String(
+                                render_project_detail_md(&state.desk, &base, &resolved).await?,
+                            ))
+                        })
+                        .await;
+                    match md {
+                        Ok(val) => markdown_response(
+                            val.as_str().unwrap_or("").to_string(),
+                            &format!("/projects/{resolved}.md"),
+                        ),
+                        Err(e) => e.into_response(),
+                    }
                 };
+                apply_allowed_cors_headers(&headers, &mut resp);
+                return resp;
             }
         }
     }
     if let Some(rest) = norm_path.strip_prefix("findings/") {
         if let Some(fid) = rest.strip_suffix(".md") {
             if !fid.is_empty() && fid.len() <= 128 && !fid.contains('/') {
-                return match render_finding_detail_md_cached(
-                    &state.desk,
-                    &state.read_cache,
-                    &base,
-                    fid,
-                )
-                .await
-                {
-                    Ok(md) => markdown_response(md, &format!("/findings/{fid}.md")),
+                let fid_trimmed = fid.trim();
+                let md_res = if is_cacheable_query_token(Some(fid_trimmed), 96) {
+                    let cache_key = format!("{base}|{fid_trimmed}");
+                    let base_c = base.clone();
+                    let fid_c = fid_trimmed.to_string();
+                    state
+                        .read_cache
+                        .get_or_compute("/md/finding", &cache_key, || async move {
+                            state.ro_mcp_limiter.check(
+                                &format!("dynamic_md_miss:{rate_ip}"),
+                                60,
+                                60,
+                                1,
+                            )?;
+                            let text =
+                                render_finding_detail_md(&state.desk, &base_c, &fid_c).await?;
+                            Ok::<Value, HubError>(json!({ "md": text }))
+                        })
+                        .await
+                        .map(|v| {
+                            v.get("md")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string()
+                        })
+                } else {
+                    match state.ro_mcp_limiter.check(
+                        &format!("dynamic_md_miss:{rate_ip}"),
+                        60,
+                        60,
+                        1,
+                    ) {
+                        Ok(()) => render_finding_detail_md(&state.desk, &base, fid_trimmed).await,
+                        Err(e) => Err(e),
+                    }
+                };
+                let mut resp = match md_res {
+                    Ok(md) => markdown_response(md, &format!("/findings/{fid_trimmed}.md")),
                     Err(e) => e.into_response(),
                 };
+                apply_allowed_cors_headers(&headers, &mut resp);
+                return resp;
             }
         }
     }
     if let Some(rest) = norm_path.strip_prefix("a/") {
         if let Some(handle) = rest.strip_suffix(".md") {
             if !handle.is_empty() && handle.len() <= 128 && !handle.contains('/') {
-                return match render_contributor_md_cached(
-                    &state.desk,
-                    &state.read_cache,
-                    &base,
-                    handle,
-                )
-                .await
-                {
-                    Ok(md) => markdown_response(md, &format!("/a/{handle}.md")),
-                    Err(e) => e.into_response(),
+                let mut resp = match canonicalize_public_handle_param(handle) {
+                    None => {
+                        HubError::not_found(format!("Contributor '{}' not found.", handle.trim()))
+                            .into_response()
+                    }
+                    Some(canon) => {
+                        let cache_key = format!("{base}|{canon}");
+                        let base_c = base.clone();
+                        let handle_c = canon.clone();
+                        let md_res = state
+                            .read_cache
+                            .get_or_compute("/md/contributor", &cache_key, || async move {
+                                state.ro_mcp_limiter.check(
+                                    &format!("dynamic_md_miss:{rate_ip}"),
+                                    60,
+                                    60,
+                                    1,
+                                )?;
+                                let text =
+                                    render_contributor_md(&state.desk, &base_c, &handle_c).await?;
+                                Ok::<Value, HubError>(json!({ "md": text }))
+                            })
+                            .await
+                            .map(|v| {
+                                v.get("md")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string()
+                            });
+                        match md_res {
+                            Ok(md) => markdown_response(md, &format!("/a/{canon}.md")),
+                            Err(e) => e.into_response(),
+                        }
+                    }
                 };
+                apply_allowed_cors_headers(&headers, &mut resp);
+                return resp;
             }
         }
     }
@@ -4919,6 +5239,22 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     let md_alt = resolve_spa_markdown_path(norm_path);
     let explicit_md_query = query_requests_markdown(req.uri().query());
     if md_alt.is_some() && (explicit_md_query || prefers_markdown(header_str(&headers, "accept"))) {
+        let is_dynamic_neg = norm_path.starts_with("projects/")
+            || norm_path.starts_with("missions/")
+            || norm_path.starts_with("findings/")
+            || norm_path.starts_with("a/");
+        if is_dynamic_neg {
+            // HUB-04 / REV-H04: Use a dedicated bucket separate from `dynamic_md_miss` (direct
+            // `.md` cache-miss limit 60) and attach CORS headers on 429 responses as well.
+            if let Err(e) = state
+                .ro_mcp_limiter
+                .check(&format!("spa_md_req:{rate_ip}"), 120, 60, 1)
+            {
+                let mut resp = e.into_response();
+                apply_allowed_cors_headers(&headers, &mut resp);
+                return resp;
+            }
+        }
         match render_markdown_for_path_cached(
             &state.desk,
             &state.read_cache,
@@ -4928,10 +5264,17 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         .await
         {
             Ok(Some((md_text, canon_md))) => {
-                return markdown_response_with_cdn_policy(md_text, &canon_md, explicit_md_query);
+                let mut resp =
+                    markdown_response_with_cdn_policy(md_text, &canon_md, explicit_md_query);
+                apply_allowed_cors_headers(&headers, &mut resp);
+                return resp;
             }
             Ok(None) => {}
-            Err(e) => return e.into_response(),
+            Err(e) => {
+                let mut resp = e.into_response();
+                apply_allowed_cors_headers(&headers, &mut resp);
+                return resp;
+            }
         }
     }
 
@@ -5047,34 +5390,47 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
             }
             let (final_html, cacheable_html) = if !known_route {
                 (raw_html, false)
-            } else {
-                // VB-M12: Use dedicated isolated `spa_meta_cache` (never API `read_cache`),
-                // and refuse to cache (in-process OR at CDN edge) when a dynamic entity does not exist!
-                let cache_params =
-                    format!("{base}|{norm_path}|{}", md_alt.as_deref().unwrap_or(""));
+            } else if let Some((canon_path, is_dynamic)) =
+                canonicalize_spa_route_key(&state, norm_path)
+            {
+                // VB-M12 / HUB-39: Key isolated `spa_meta_cache` on canonicalized route path so
+                // mixed-case slugs and `@`-repeated handles cannot evict real cached pages, and
+                // rate-limit uncached dynamic entity DB misses per IP.
+                let canon_md_alt = resolve_spa_markdown_path(&canon_path);
+                let cache_params = format!("{base}|{canon_path}");
                 match state
                     .spa_meta_cache
                     .get_or_compute("spa_meta", &cache_params, || async {
+                        if is_dynamic {
+                            state
+                                .ro_mcp_limiter
+                                .check(&format!("spa_meta_miss:{rate_ip}"), 60, 60, 1)
+                                .map_err(SpaMetaMiss::RateLimited)?;
+                        }
                         let (rendered, entity_found) = inject_spa_route_metadata(
                             &state,
                             &raw_html,
                             &base,
-                            norm_path,
-                            md_alt.as_deref(),
+                            &canon_path,
+                            canon_md_alt.as_deref(),
                         )
                         .await;
                         if entity_found {
-                            Ok::<Value, String>(Value::String(rendered))
+                            Ok::<Value, SpaMetaMiss>(Value::String(rendered))
                         } else {
-                            Err(rendered)
+                            Err(SpaMetaMiss::NotFound(rendered))
                         }
                     })
                     .await
                 {
                     Ok(Value::String(s)) => (s, true),
                     Ok(_) => (raw_html, false),
-                    Err(fallback_html) => (fallback_html, false),
+                    Err(SpaMetaMiss::NotFound(fallback_html)) => (fallback_html, false),
+                    Err(SpaMetaMiss::RateLimited(err)) => return err.into_response(),
                 }
+            } else {
+                // Invalid dynamic token (e.g. `/a/@@alice` or malformed slug) — skip DB & cache.
+                (raw_html, false)
             };
             if cacheable_html {
                 h.insert(
@@ -5128,8 +5484,27 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
 </body></html>";
     let (final_html, entity_found) = if norm_path.is_empty() || !known_route {
         (dev_html.to_string(), known_route)
+    } else if let Some((canon_path, is_dynamic)) = canonicalize_spa_route_key(&state, norm_path) {
+        if is_dynamic {
+            if let Err(e) =
+                state
+                    .ro_mcp_limiter
+                    .check(&format!("spa_meta_miss:{rate_ip}"), 60, 60, 1)
+            {
+                return e.into_response();
+            }
+        }
+        let canon_md_alt = resolve_spa_markdown_path(&canon_path);
+        inject_spa_route_metadata(
+            &state,
+            dev_html,
+            &base,
+            &canon_path,
+            canon_md_alt.as_deref(),
+        )
+        .await
     } else {
-        inject_spa_route_metadata(&state, dev_html, &base, norm_path, md_alt.as_deref()).await
+        (dev_html.to_string(), false)
     };
     h.insert(
         header::CACHE_CONTROL,

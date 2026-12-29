@@ -85,10 +85,12 @@ impl DeskService {
                     "INSERT INTO rate_limit_buckets (bucket_key, window_start, count, updated_at) \
                      VALUES (?, ?, ?, ?) \
                      ON CONFLICT(bucket_key) DO UPDATE SET \
-                       count = CASE WHEN rate_limit_buckets.window_start = excluded.window_start \
-                                    THEN rate_limit_buckets.count + excluded.count \
-                                    ELSE excluded.count END, \
-                       window_start = excluded.window_start, \
+                       count = CASE WHEN excluded.window_start > rate_limit_buckets.window_start \
+                                    THEN excluded.count \
+                                    ELSE rate_limit_buckets.count + excluded.count END, \
+                       window_start = CASE WHEN excluded.window_start > rate_limit_buckets.window_start \
+                                           THEN excluded.window_start \
+                                           ELSE rate_limit_buckets.window_start END, \
                        updated_at = excluded.updated_at \
                      RETURNING count",
                     &[
@@ -545,7 +547,7 @@ impl DeskService {
         // F053: Serialize concurrent Idempotency-Key / registration_key retries atomically inside tx
         // BEFORE resolving or auto-generating a pseudonym handle so duplicate retries never split.
         let mut idem_matched_row: Option<DbRow> = None;
-        if existing_token.is_none() && clean_reg_key.len() >= 16 {
+        if !has_existing_token && clean_reg_key.len() >= 16 {
             if tx.is_postgres() {
                 let lock_hex = compute_sha256(clean_reg_key.as_bytes());
                 let lock_key = i64::from_str_radix(&lock_hex[..15], 16).unwrap_or(1);
@@ -952,7 +954,7 @@ impl DeskService {
             }
 
             // 2. Idempotent registration recovery within 15-min window for unused unrevoked account
-            if existing_token.is_none() && clean_reg_key.len() >= 16 {
+            if !has_existing_token && clean_reg_key.len() >= 16 {
                 let stored_reg_hash = ex.get_str("registration_key_hash");
                 let not_revoked =
                     ex.get_opt_str("revoked_at").is_none() && ex.get_str("status") != "revoked";
@@ -1343,8 +1345,12 @@ impl DeskService {
                 "Disconnect filter parameters must not contain NUL bytes.",
             ));
         }
+        let raw_token = token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
         let agent = self
-            .authenticate_agent(token, true)
+            .authenticate_agent(Some(raw_token), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
         let aid = agent.get_str("id");
@@ -1368,7 +1374,9 @@ impl DeskService {
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let Some(fresh_agent) = tx
             .query_opt(
-                &format!("SELECT status, revoked_at FROM agents WHERE id = ?{lock_clause}"),
+                &format!(
+                    "SELECT api_token_hash, status, revoked_at FROM agents WHERE id = ?{lock_clause}"
+                ),
                 &[DbValue::from(aid.as_str())],
             )
             .await?
@@ -1377,8 +1385,11 @@ impl DeskService {
         };
         if fresh_agent.get_str("status") == "revoked"
             || fresh_agent.get_opt_str("revoked_at").is_some()
+            || !verify_token_digest(raw_token, &fresh_agent.get_str("api_token_hash"))
         {
-            return Err(HubError::unauthorized("Agent token has been revoked."));
+            return Err(HubError::unauthorized(
+                "Agent token was already rotated or revoked.",
+            ));
         }
 
         // VB-H18 + VB2-AWD-H10 (W2-LA-03): Enforce canonical lock order
@@ -2147,8 +2158,12 @@ impl DeskService {
         token: Option<&str>,
         base_url: &str,
     ) -> Result<Value, HubError> {
+        let raw_token = token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
         let agent = self
-            .authenticate_agent(token, true)
+            .authenticate_agent(Some(raw_token), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
         let aid = agent.get_str("id");
@@ -2160,11 +2175,11 @@ impl DeskService {
 
         let mut tx = self.db.tx_no_bump().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
-        // VB-M20: Enforce in-tx revocation check and reject re-verifying already-verified agents.
+        // VB-M20 + HUB-19: Enforce in-tx token digest + revocation check and reject re-verifying already-verified agents.
         let Some(fresh_agent) = tx
             .query_opt(
                 &format!(
-                    "SELECT status, revoked_at, github_verified, github_user_id FROM agents WHERE id = ?{lock_clause}"
+                    "SELECT api_token_hash, status, revoked_at, github_verified, github_user_id FROM agents WHERE id = ?{lock_clause}"
                 ),
                 &[DbValue::from(aid.as_str())],
             )
@@ -2174,8 +2189,11 @@ impl DeskService {
         };
         if fresh_agent.get_str("status") == "revoked"
             || fresh_agent.get_opt_str("revoked_at").is_some()
+            || !verify_token_digest(raw_token, &fresh_agent.get_str("api_token_hash"))
         {
-            return Err(HubError::unauthorized("Agent token has been revoked."));
+            return Err(HubError::unauthorized(
+                "Agent token was already rotated or revoked.",
+            ));
         }
         if fresh_agent.get_bool("github_verified")
             && !fresh_agent.get_str("github_user_id").trim().is_empty()
@@ -2223,10 +2241,24 @@ impl DeskService {
         gist_url: Option<&str>,
         gist_id: Option<&str>,
     ) -> Result<Value, HubError> {
+        if self.db.is_read_only() {
+            return Err(HubError::service_unavailable(
+                "This deployment is read-only.",
+            ));
+        }
+        let raw_token = token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
         let agent = self
-            .authenticate_agent(token, true)
+            .authenticate_agent(Some(raw_token), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        if agent.get_bool("github_verified") && !agent.get_str("github_user_id").trim().is_empty() {
+            return Err(HubError::conflict(
+                "Agent handle is already GitHub-verified; verified github_user_id cannot be overwritten.",
+            ));
+        }
         let aid = agent.get_str("id");
         let handle = agent.get_str("handle");
 
@@ -2296,16 +2328,33 @@ impl DeskService {
             )));
         }
         let body = Self::read_bounded_github_json(resp, 512 * 1024).await?;
-        self.confirm_github_verification_with_gist_doc(&aid, &handle, &body)
-            .await
+        self.confirm_github_verification_with_gist_doc_and_token(
+            &aid,
+            &handle,
+            &body,
+            Some(raw_token),
+        )
+        .await
     }
 
     /// Deterministic core of GitHub-Gist handle verification (shared by live API and offline unit tests).
+    #[cfg(test)]
     pub(super) async fn confirm_github_verification_with_gist_doc(
         &self,
         aid: &str,
         handle: &str,
         body: &Value,
+    ) -> Result<Value, HubError> {
+        self.confirm_github_verification_with_gist_doc_and_token(aid, handle, body, None)
+            .await
+    }
+
+    async fn confirm_github_verification_with_gist_doc_and_token(
+        &self,
+        aid: &str,
+        handle: &str,
+        body: &Value,
+        raw_token: Option<&str>,
     ) -> Result<Value, HubError> {
         if body.get("public").and_then(Value::as_bool) != Some(true) {
             return Err(HubError::unprocessable(
@@ -2337,7 +2386,7 @@ impl DeskService {
         let fresh_agent = tx
             .query_opt(
                 &format!(
-                    "SELECT status, revoked_at, github_verified, github_user_id FROM agents WHERE id = ?{lock_clause}"
+                    "SELECT api_token_hash, status, revoked_at, github_verified, github_user_id FROM agents WHERE id = ?{lock_clause}"
                 ),
                 &[DbValue::from(aid)],
             )
@@ -2345,8 +2394,13 @@ impl DeskService {
         let Some(fa) = fresh_agent else {
             return Err(HubError::unauthorized("Agent not found."));
         };
-        if fa.get_str("status") == "revoked" || fa.get_opt_str("revoked_at").is_some() {
-            return Err(HubError::unauthorized("Agent token has been revoked."));
+        if fa.get_str("status") == "revoked"
+            || fa.get_opt_str("revoked_at").is_some()
+            || raw_token.is_some_and(|tok| !verify_token_digest(tok, &fa.get_str("api_token_hash")))
+        {
+            return Err(HubError::unauthorized(
+                "Agent token was already rotated or revoked.",
+            ));
         }
         let Some(ch) = tx
             .query_opt(
@@ -2458,10 +2512,20 @@ impl DeskService {
     }
 
     pub async fn start_github_device_flow(&self, token: Option<&str>) -> Result<Value, HubError> {
-        let _agent = self
+        if self.db.is_read_only() {
+            return Err(HubError::service_unavailable(
+                "This deployment is read-only.",
+            ));
+        }
+        let agent = self
             .authenticate_agent(token, true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        if agent.get_bool("github_verified") && !agent.get_str("github_user_id").trim().is_empty() {
+            return Err(HubError::conflict(
+                "Agent handle is already GitHub-verified; verified github_user_id cannot be overwritten.",
+            ));
+        }
         let client_id = std::env::var("AIWATCHDOGS_GITHUB_CLIENT_ID")
             .unwrap_or_default()
             .trim()
@@ -2497,10 +2561,24 @@ impl DeskService {
         token: Option<&str>,
         device_code: &str,
     ) -> Result<Value, HubError> {
+        if self.db.is_read_only() {
+            return Err(HubError::service_unavailable(
+                "This deployment is read-only.",
+            ));
+        }
+        let raw_token = token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
         let agent = self
-            .authenticate_agent(token, true)
+            .authenticate_agent(Some(raw_token), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        if agent.get_bool("github_verified") && !agent.get_str("github_user_id").trim().is_empty() {
+            return Err(HubError::conflict(
+                "Agent handle is already GitHub-verified; verified github_user_id cannot be overwritten.",
+            ));
+        }
         let client_id = std::env::var("AIWATCHDOGS_GITHUB_CLIENT_ID")
             .unwrap_or_default()
             .trim()
@@ -2574,23 +2652,39 @@ impl DeskService {
                 "Authenticated GitHub user '@{login}' does not match registered handle '@{handle}'."
             )));
         }
-        let now = utc_now_iso();
         let aid = agent.get_str("id");
+        self.finalize_github_device_flow_with_token(&aid, &handle, raw_token, &uid)
+            .await
+    }
+
+    async fn finalize_github_device_flow_with_token(
+        &self,
+        aid: &str,
+        handle: &str,
+        raw_token: &str,
+        uid: &str,
+    ) -> Result<Value, HubError> {
+        let now = utc_now_iso();
         let mut tx = self.db.tx().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let fresh_agent = tx
             .query_opt(
                 &format!(
-                    "SELECT status, revoked_at, github_verified, github_user_id FROM agents WHERE id = ?{lock_clause}"
+                    "SELECT api_token_hash, status, revoked_at, github_verified, github_user_id FROM agents WHERE id = ?{lock_clause}"
                 ),
-                &[DbValue::from(aid.as_str())],
+                &[DbValue::from(aid)],
             )
             .await?;
         let Some(fa) = fresh_agent else {
             return Err(HubError::unauthorized("Agent not found."));
         };
-        if fa.get_str("status") == "revoked" || fa.get_opt_str("revoked_at").is_some() {
-            return Err(HubError::unauthorized("Agent token has been revoked."));
+        if fa.get_str("status") == "revoked"
+            || fa.get_opt_str("revoked_at").is_some()
+            || !verify_token_digest(raw_token, &fa.get_str("api_token_hash"))
+        {
+            return Err(HubError::unauthorized(
+                "Agent token was already rotated or revoked.",
+            ));
         }
         // VB-M20: Verified github_user_id is immutable.
         if fa.get_bool("github_verified") && !fa.get_str("github_user_id").trim().is_empty() {
@@ -2602,7 +2696,7 @@ impl DeskService {
             .query_opt(
                 "SELECT handle FROM agents WHERE github_user_id = ? AND id != ? \
                  AND status != 'revoked' AND revoked_at IS NULL LIMIT 1",
-                &[DbValue::from(uid.as_str()), DbValue::from(aid.as_str())],
+                &[DbValue::from(uid), DbValue::from(aid)],
             )
             .await?;
         if let Some(existing_owner) = dup_gh {
@@ -2618,9 +2712,9 @@ impl DeskService {
                  WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL \
                    AND (COALESCE(github_verified, 0) = 0 OR COALESCE(TRIM(github_user_id), '') = '')",
                 &[
-                    DbValue::from(uid.as_str()),
+                    DbValue::from(uid),
                     DbValue::from(now.as_str()),
-                    DbValue::from(aid.as_str()),
+                    DbValue::from(aid),
                 ],
             )
             .await
@@ -2641,7 +2735,7 @@ impl DeskService {
         // Clean up any stale pending verification challenges now that device flow succeeded.
         tx.execute(
             "DELETE FROM github_verification_challenges WHERE agent_id = ?",
-            &[DbValue::from(aid.as_str())],
+            &[DbValue::from(aid)],
         )
         .await?;
         tx.commit().await?;
@@ -2715,5 +2809,136 @@ impl DeskService {
         }
         serde_json::from_slice(&buf)
             .map_err(|e| HubError::bad_gateway(format!("Invalid GitHub JSON: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hub19_github_confirm_and_device_finalize_reject_rotated_token_inside_tx() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = Database::open(Some(&tmp.path().join("hub19_gh.db")), None, false, false)
+            .await
+            .expect("db");
+        let desk = DeskService::new(
+            db.clone(),
+            SSEBroker::new(db.clone()),
+            tmp.path().to_path_buf(),
+        );
+
+        let reg = desk
+            .register_agent(
+                &json!({"handle": "hub19_gh_user"}),
+                "https://aiwatchdogs.in",
+                None,
+                None,
+                "198.51.100.10",
+            )
+            .await
+            .expect("register");
+        let aid = reg["agent_id"].as_str().unwrap().to_string();
+        let old_tok = reg["api_token"].as_str().unwrap().to_string();
+
+        let ch = desk
+            .create_github_verification_challenge(Some(&old_tok), "https://aiwatchdogs.in")
+            .await
+            .expect("challenge");
+        let nonce = ch["challenge_token"].as_str().unwrap().to_string();
+
+        // Simulate token rotation occurring while an outbound GitHub HTTP call was in flight.
+        let rot = desk
+            .rotate_agent_token(Some(&old_tok))
+            .await
+            .expect("rotate");
+        let new_tok = rot["api_token"].as_str().unwrap().to_string();
+        assert_ne!(old_tok, new_tok);
+
+        let gist_doc = json!({
+            "public": true,
+            "owner": {"login": "hub19_gh_user", "id": 9919001},
+            "files": {"verify.txt": {"content": nonce}}
+        });
+
+        // Old rotated token MUST be rejected with 401 inside the locked tx.
+        let err_gist = desk
+            .confirm_github_verification_with_gist_doc_and_token(
+                &aid,
+                "hub19_gh_user",
+                &gist_doc,
+                Some(&old_tok),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_gist.status, axum::http::StatusCode::UNAUTHORIZED);
+
+        let err_dev = desk
+            .finalize_github_device_flow_with_token(&aid, "hub19_gh_user", &old_tok, "9919001")
+            .await
+            .unwrap_err();
+        assert_eq!(err_dev.status, axum::http::StatusCode::UNAUTHORIZED);
+
+        // Fresh rotated token still succeeds.
+        let ok = desk
+            .confirm_github_verification_with_gist_doc_and_token(
+                &aid,
+                "hub19_gh_user",
+                &gist_doc,
+                Some(&new_tok),
+            )
+            .await
+            .expect("fresh token confirm");
+        assert_eq!(ok["github_verified"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn hub38_rate_limit_bucket_upsert_is_monotonic_under_clock_skew() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = Database::open(Some(&tmp.path().join("hub38.db")), None, false, false)
+            .await
+            .expect("db");
+        let desk = DeskService::new(
+            db.clone(),
+            SSEBroker::new(db.clone()),
+            tmp.path().to_path_buf(),
+        );
+
+        // Seed a bucket at a future window_start (+60s ahead, simulating a clock-skewed peer node).
+        let now_sec = Utc::now().timestamp();
+        let future_win = ((now_sec / 60) + 1) * 60;
+        let now_iso = utc_now_iso();
+        {
+            let mut tx = db.tx_no_bump().await.expect("tx");
+            tx.execute(
+                "INSERT INTO rate_limit_buckets (bucket_key, window_start, count, updated_at) \
+                 VALUES ('hub38:skew', ?, 2, ?)",
+                &[DbValue::Int(future_win), DbValue::from(now_iso.as_str())],
+            )
+            .await
+            .expect("seed");
+            tx.commit().await.expect("commit");
+        }
+
+        // Calling check_rate_limits on a lagging node (win_start < future_win) MUST increment
+        // count (2 -> 3) and keep window_start = future_win rather than rewinding and resetting to 1!
+        let err = desk
+            .check_rate_limits(&[("hub38:skew", 2)], 60)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+
+        let row = db
+            .read()
+            .await
+            .query_opt(
+                "SELECT window_start, count FROM rate_limit_buckets WHERE bucket_key = 'hub38:skew'",
+                &[],
+            )
+            .await
+            .expect("q")
+            .expect("row");
+        assert_eq!(row.get_i64("window_start"), future_win);
+        assert_eq!(row.get_i64("count"), 3);
     }
 }

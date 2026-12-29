@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: "Commit SHA on main to announce (defaults to current main tip)"
+        description: "Commit SHA on main to announce (full 40-char SHA recommended; short SHAs are resolved; defaults to current main tip)"
         required: false
         type: string
         default: ""
@@ -78,6 +78,17 @@ jobs:
             echo "Invalid commit SHA '${SHA}'; aborting." >&2
             exit 1
           fi
+          # POST /repos/{owner}/{repo}/statuses/{sha} requires a full 40-char commit SHA.
+          # Resolve any abbreviated SHA before querying statuses or posting to Discord so we never
+          # fail HTTP 422 after announcing.
+          if [ "${#SHA}" -lt 40 ]; then
+            SHA=$(gh api "repos/${REPO}/commits/${SHA}" --jq '.sha')
+            if ! [[ "${SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "Failed to resolve canonical 40-char SHA (got '${SHA}'); aborting." >&2
+              exit 1
+            fi
+          fi
+          SHA="${SHA,,}"
           # Paginate commit statuses completely and confirm via the Statuses API that the LATEST
           # authoritative `deploy/vps` status from `github-actions[bot]` is `success`.
           # Legacy `Vercel` statuses are NEVER accepted as fallback so in-progress or failed VPS

@@ -3911,7 +3911,22 @@ async fn m5_f019_f040_f020_f048_f049_f050_f125_f126_visuals_filters_and_mix() {
         &pdir,
         "p1-vis-proj",
         "P1",
-        vec![sample_task("p1-t1", "P1 Check", 5000, json!({}))],
+        vec![sample_task(
+            "p1-t1",
+            "P1 Check",
+            5000,
+            json!({
+                "context": {
+                    "budget_lines": [{
+                        "key": "total_police",
+                        "page": 1,
+                        "pattern": "Total",
+                        "unit": "crore",
+                        "values": {"be": 0}
+                    }]
+                }
+            }),
+        )],
     );
     desk.sync_projects_from_dir(&pdir).await.expect("sync");
 
@@ -9278,10 +9293,18 @@ async fn audit_fix_03_and_04_reverification_and_unquarantine_lift_rti_draft_hold
     let rti2 = desk
         .create_or_get_rti_draft(&fid2, None, Some(false))
         .await
-        .expect("placeholder editorial_hold must be deleted and regenerated on quorum");
-    assert_ne!(rti2["rti_draft"]["id"], json!("rti-placeholder-hold"));
+        .expect("placeholder editorial_hold must be regenerated in-place on quorum");
+    assert_eq!(rti2["rti_draft"]["id"], json!("rti-placeholder-hold"));
     assert_eq!(rti2["rti_draft"]["status"], json!("draft"));
+    assert_eq!(rti2["rti_draft"]["version"], json!(2));
     assert!(rti2["rti_draft"]["word_count"].as_i64().unwrap_or(0) > 0);
+    assert!(
+        !rti2["rti_draft"]["body_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[EDITORIAL HOLD"),
+        "regenerated placeholder RTI must replace [EDITORIAL HOLD] body"
+    );
 }
 
 #[tokio::test]

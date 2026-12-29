@@ -115,7 +115,6 @@ struct LoadedVisualCorpus {
     task_by_id: HashMap<String, usize>,
     active_findings: Vec<FindingRecord>,
     cleared_findings: Vec<FindingRecord>,
-    by_task_id: HashMap<String, usize>,
     cleared_by_task_id: HashMap<String, usize>,
     verified: i64,
     peer_review: i64,
@@ -920,7 +919,6 @@ async fn load_visual_corpus(
 
     let mut active_findings = Vec::new();
     let mut cleared_findings = Vec::new();
-    let mut by_task_id = HashMap::new();
     let mut cleared_by_task_id = HashMap::new();
     let mut verified = 0i64;
     let mut peer_review = 0i64;
@@ -980,11 +978,6 @@ async fn load_visual_corpus(
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
-    for (idx, f) in active_findings.iter().enumerate() {
-        if !f.task_id.is_empty() {
-            by_task_id.entry(f.task_id.clone()).or_insert(idx);
-        }
-    }
 
     let cleared_tasks = cleared_by_task_id.len() as i64 + unlinked_clearances;
     let mission_unevaluable = mission
@@ -1011,7 +1004,6 @@ async fn load_visual_corpus(
         task_by_id,
         active_findings,
         cleared_findings,
-        by_task_id,
         cleared_by_task_id,
         verified,
         peer_review,
@@ -1885,8 +1877,10 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
         flagged_inr: f64,
         winners: HashSet<String>,
         sb_rate: Option<f64>,
+        sb_rate_verified: bool,
     }
 
+    let reviewed = reviewed_findings_by_task(c);
     let mut portals = HashSet::new();
     let mut by_cohort: BTreeMap<String, CohortAgg> = BTreeMap::new();
     let mut by_year: BTreeMap<String, YearAgg> = BTreeMap::new();
@@ -1976,10 +1970,10 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
         }
 
         if anchor_case.is_none() && jbool(spec, "is_anchor_case") {
-            let f_opt = c
-                .by_task_id
-                .get(&t.id)
-                .and_then(|&idx| c.active_findings.get(idx));
+            let f_opt = reviewed
+                .get(t.id.as_str())
+                .copied()
+                .filter(|_| !c.cleared_by_task_id.contains_key(&t.id));
             anchor_case = Some(json!({
                 "task_id": t.id,
                 "case_key": jopt_str(spec, "case_key"),
@@ -1991,9 +1985,9 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
                 "fiscal_year": jopt_str(spec, "fiscal_year"),
                 "audit_mode": mode,
                 "summary": f_opt.map(|f| f.summary.as_str()),
-                "source_url": jopt_str(&t.payload, "retrieval_url"),
-                "secondary_url": jopt_str(&t.payload, "secondary_url"),
-                "portal_url": jopt_str(&t.payload, "source_landing_page"),
+                "source_url": sanitize_visual_url(jopt_str(&t.payload, "retrieval_url")),
+                "secondary_url": sanitize_visual_url(jopt_str(&t.payload, "secondary_url")),
+                "portal_url": sanitize_visual_url(jopt_str(&t.payload, "source_landing_page")),
                 "source_sha256": jopt_str(&t.payload, "expected_sha256"),
             }));
         }
@@ -2074,33 +2068,43 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
         if let Some(a) = by_auth.get_mut(&akey) {
             a.leads += 1;
             a.flagged_inr += f.exposure_inr;
-            if is_verified_finding_status(&f.status) {
+            let f_ver = is_verified_finding_status(&f.status);
+            if f_ver {
                 a.verified += 1;
             }
             if !wkey.is_empty() {
                 a.winners.insert(wkey.clone());
             }
-            if a.sb_rate.is_none() {
-                a.sb_rate = jopt_f64(&f.metrics, "authority_single_bid_rate_pct");
+            if let Some(raw_rate) = jopt_f64(&f.metrics, "authority_single_bid_rate_pct") {
+                let clamped_rate = clamp_f64_nonneg(raw_rate, 100.0);
+                if a.sb_rate.is_none() || (f_ver && !a.sb_rate_verified) {
+                    a.sb_rate = Some(clamped_rate);
+                    a.sb_rate_verified = f_ver;
+                }
             }
         }
+        let total_wins_opt =
+            jopt_i64(&f.metrics, "winner_total_wins").map(|v| v.clamp(0, 10_000_000));
+        let sb_wins_opt =
+            jopt_i64(&f.metrics, "winner_single_bid_wins").map(|v| v.clamp(0, 10_000_000));
+        let cohort_total = jopt_f64(&f.metrics, "winner_cohort_total_inr")
+            .map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR));
+        let share_cnt =
+            jopt_f64(&f.metrics, "winner_share_by_count_pct").map(|v| clamp_f64_nonneg(v, 100.0));
+        let share_val =
+            jopt_f64(&f.metrics, "winner_share_by_value_pct").map(|v| clamp_f64_nonneg(v, 100.0));
+        let streak = jopt_i64(&f.metrics, "consecutive_win_streak").map(|v| v.clamp(0, 10_000_000));
+        let bid_window_days = jopt_i64(&f.metrics, "bid_window_days").map(|v| v.clamp(0, 36_500));
+        let award_val =
+            jopt_f64(&f.metrics, "award_value_inr").map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR));
+        let tender_est = jopt_f64(&f.metrics, "tender_estimate_inr")
+            .map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR));
+
         // WV-14: Aggregate ALL findings for each (authority_key, winner_key) pair instead of ignoring after first.
         if !wname.is_empty() {
             let rw_key = format!("{akey}::{wkey}");
-            let total_wins = jopt_i64(&f.metrics, "winner_total_wins")
-                .unwrap_or(1)
-                .clamp(0, 10_000_000);
-            let sb_wins = jopt_i64(&f.metrics, "winner_single_bid_wins")
-                .unwrap_or(0)
-                .clamp(0, 10_000_000);
-            let cohort_total = jopt_f64(&f.metrics, "winner_cohort_total_inr")
-                .map(|v| clamp_f64_nonneg(v, MAX_MONETARY_INR));
-            let share_cnt = jopt_f64(&f.metrics, "winner_share_by_count_pct")
-                .map(|v| clamp_f64_nonneg(v, 100.0));
-            let share_val = jopt_f64(&f.metrics, "winner_share_by_value_pct")
-                .map(|v| clamp_f64_nonneg(v, 100.0));
-            let streak =
-                jopt_i64(&f.metrics, "consecutive_win_streak").map(|v| v.clamp(0, 10_000_000));
+            let total_wins = total_wins_opt.unwrap_or(1);
+            let sb_wins = sb_wins_opt.unwrap_or(0);
             let mut new_tenders: Vec<String> = Vec::new();
             if let Some(arr) = f
                 .metrics
@@ -2181,11 +2185,21 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
                 });
         }
         let (src_url, sec_url) = finding_source_urls(c, f);
-        if is_trusted_anchor_case(t_spec, f, "is_anchor_case") {
+        if is_trusted_anchor_case(t_spec, f, "is_anchor_case")
+            && is_verified_finding_status(&f.status)
+            && !c.cleared_by_task_id.contains_key(&f.task_id)
+            && !(f.task_id.is_empty()
+                && anchor_case
+                    .as_ref()
+                    .is_some_and(|ex| !jstr(ex, "task_id").is_empty()))
+            && reviewed
+                .get(f.task_id.as_str())
+                .is_none_or(|r| r.id == f.id)
+        {
             merge_anchor_case(
                 &mut anchor_case,
                 t_opt,
-                is_verified_finding_status(&f.status),
+                !f.task_id.is_empty(),
                 json!({
                     "task_id": f.task_id,
                     "case_key": jopt_str(&f.metrics, "case_key").or_else(|| jopt_str(t_spec, "case_key")),
@@ -2206,18 +2220,18 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
                     "technically_qualified_bids": f.metrics.get("technically_qualified_bids").cloned().unwrap_or(Value::Null),
                     "effective_bids": f.metrics.get("effective_bids").cloned().unwrap_or(Value::Null),
                     "single_bid_mechanism": jopt_str(&f.metrics, "single_bid_mechanism"),
-                    "bid_window_days": jopt_i64(&f.metrics, "bid_window_days"),
+                    "bid_window_days": bid_window_days,
                     "winner_name": wname,
-                    "winner_total_wins": jopt_i64(&f.metrics, "winner_total_wins"),
-                    "winner_single_bid_wins": jopt_i64(&f.metrics, "winner_single_bid_wins"),
-                    "winner_share_by_count_pct": jopt_f64(&f.metrics, "winner_share_by_count_pct"),
-                    "winner_share_by_value_pct": jopt_f64(&f.metrics, "winner_share_by_value_pct"),
-                    "consecutive_win_streak": jopt_i64(&f.metrics, "consecutive_win_streak"),
+                    "winner_total_wins": total_wins_opt,
+                    "winner_single_bid_wins": sb_wins_opt,
+                    "winner_share_by_count_pct": share_cnt,
+                    "winner_share_by_value_pct": share_val,
+                    "consecutive_win_streak": streak,
                     "amount_type": jstr(&f.metrics, "amount_type"),
-                    "award_value_inr": jopt_f64(&f.metrics, "award_value_inr"),
-                    "tender_estimate_inr": jopt_f64(&f.metrics, "tender_estimate_inr"),
+                    "award_value_inr": award_val,
+                    "tender_estimate_inr": tender_est,
                     "target_value_inr_cr": round2(f.exposure_inr / 1e7),
-                    "winner_cohort_total_inr": jopt_f64(&f.metrics, "winner_cohort_total_inr"),
+                    "winner_cohort_total_inr": cohort_total,
                     "governing_instrument": jstr(&f.metrics, "governing_instrument"),
                     "summary": f.summary,
                     "source_url": src_url,
@@ -2243,14 +2257,14 @@ fn build_p7_visual(c: &LoadedVisualCorpus) -> Value {
                 "technically_qualified_bids": f.metrics.get("technically_qualified_bids").cloned().unwrap_or(Value::Null),
                 "effective_bids": f.metrics.get("effective_bids").cloned().unwrap_or(Value::Null),
                 "single_bid_mechanism": jopt_str(&f.metrics, "single_bid_mechanism"),
-                "bid_window_days": jopt_i64(&f.metrics, "bid_window_days"),
+                "bid_window_days": bid_window_days,
                 "winner_name": wname,
-                "winner_total_wins": jopt_i64(&f.metrics, "winner_total_wins"),
-                "winner_single_bid_wins": jopt_i64(&f.metrics, "winner_single_bid_wins"),
-                "winner_share_by_count_pct": jopt_f64(&f.metrics, "winner_share_by_count_pct"),
-                "winner_share_by_value_pct": jopt_f64(&f.metrics, "winner_share_by_value_pct"),
-                "consecutive_win_streak": jopt_i64(&f.metrics, "consecutive_win_streak"),
-                "winner_cohort_total_inr": jopt_f64(&f.metrics, "winner_cohort_total_inr"),
+                "winner_total_wins": total_wins_opt,
+                "winner_single_bid_wins": sb_wins_opt,
+                "winner_share_by_count_pct": share_cnt,
+                "winner_share_by_value_pct": share_val,
+                "consecutive_win_streak": streak,
+                "winner_cohort_total_inr": cohort_total,
                 "target_value_inr_cr": round2(f.exposure_inr / 1e7),
                 "flagged_inr_cr": round2(f.exposure_inr / 1e7),
                 "monetary_exposure_inr": f.exposure_inr,
@@ -2676,9 +2690,9 @@ fn build_p8_visual(c: &LoadedVisualCorpus) -> Value {
                 "metric_unit": field("metric_unit"),
                 "affected_group": field("affected_group"),
                 "days_from_promise_to_walkback": f_opt.and_then(scheme_days),
-                "source_url": jopt_str(&t.payload, "retrieval_url"),
-                "secondary_url": jopt_str(&t.payload, "secondary_url"),
-                "portal_url": jopt_str(&t.payload, "source_landing_page"),
+                "source_url": sanitize_visual_url(jopt_str(&t.payload, "retrieval_url")),
+                "secondary_url": sanitize_visual_url(jopt_str(&t.payload, "secondary_url")),
+                "portal_url": sanitize_visual_url(jopt_str(&t.payload, "source_landing_page")),
                 "source_sha256": jopt_str(&t.payload, "expected_sha256"),
             }));
         }
@@ -3680,8 +3694,8 @@ fn build_p9_visual(c: &LoadedVisualCorpus) -> Value {
                 "affected_candidates_count": measures.candidates,
                 "affected_candidates_basis": measures.basis,
                 "statutory_anchor": jopt_str(spec, "statutory_anchor"),
-                "source_url": jopt_str(&t.payload, "retrieval_url"),
-                "secondary_url": jopt_str(&t.payload, "secondary_url"),
+                "source_url": sanitize_visual_url(jopt_str(&t.payload, "retrieval_url")),
+                "secondary_url": sanitize_visual_url(jopt_str(&t.payload, "secondary_url")),
                 "severity": verified_active_f.filter(|_| !is_cleared).map(|f| f.severity.as_str()),
             });
             anchor_candidates.push(P9AnchorCandidate {

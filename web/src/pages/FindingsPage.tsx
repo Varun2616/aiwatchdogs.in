@@ -310,6 +310,8 @@ export function FindingsPage({
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const urlSearchRef = useRef(urlSearch);
   urlSearchRef.current = urlSearch;
+  const routeLocRef = useRef({ pathname, hash });
+  routeLocRef.current = { pathname, hash };
   const prevUrlSearchRef = useRef<string | null>(null);
 
   const syncUrlParams = useCallback(
@@ -348,16 +350,17 @@ export function FindingsPage({
         if (updates.page > 0) sp.set('page', String(updates.page + 1));
         else sp.delete('page');
       }
+      const { pathname: curPath, hash: curHash } = routeLocRef.current;
       // Keep readers in the records view when clearing the last filter on a legacy link.
-      if (pathname === '/findings' && !isRecordsView(sp.toString())) sp.set('view', 'records');
+      if (curPath === '/findings' && !isRecordsView(sp.toString())) sp.set('view', 'records');
       const nextQs = sp.toString();
-      const nextUrl = `${pathname}${nextQs ? `?${nextQs}` : ''}${hash || ''}`;
-      const currentUrl = `${pathname}${urlSearchRef.current}${hash || ''}`;
+      const nextUrl = `${curPath}${nextQs ? `?${nextQs}` : ''}${curHash || ''}`;
+      const currentUrl = `${curPath}${urlSearchRef.current}${curHash || ''}`;
       if (nextUrl !== currentUrl) {
         navigate(nextUrl, { replace: true, preserveScroll: true });
       }
     },
-    [pathname, hash, navigate],
+    [navigate],
   );
 
   // Keep filter state synchronized when URL query params change (e.g. Back/Forward or incoming links),
@@ -478,6 +481,7 @@ export function FindingsPage({
     if (normalized === debouncedSearch && normalized === currentUrlSearch) return;
     const timer = window.setTimeout(() => {
       setDebouncedSearch((prev) => (prev === normalized ? prev : normalized));
+      setPage(0);
       if (normalized !== currentUrlSearch) {
         syncUrlParams({ search: normalized, page: 0 });
       }
@@ -581,10 +585,8 @@ export function FindingsPage({
                 onChange={(e) => {
                   const next = e.target.value.slice(0, MAX_SEARCH_LENGTH);
                   setSearch(next);
-                  if (normalizeFindingsSearchQuery(next) !== null) {
-                    setPage(0);
-                  }
                   if (!next.trim()) {
+                    setPage(0);
                     setDebouncedSearch('');
                     syncUrlParams({ search: '', page: 0 });
                   }

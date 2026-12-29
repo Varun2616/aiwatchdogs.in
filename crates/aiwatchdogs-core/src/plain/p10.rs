@@ -714,7 +714,11 @@ fn render_overrun(
     }
 
     let doc_date = fmt_date(m.get("document_date"));
-    let acq_date = fmt_date(m.get("acquittal_order_date"));
+    let acq_date = if verified_or_legacy(m, "acquittal_order_date_verified") {
+        fmt_date(m.get("acquittal_order_date"))
+    } else {
+        String::new()
+    };
     let release = fmt_date(m.get("release_date"));
     let mut source = if court.is_empty() {
         "A court order".to_string()
@@ -743,7 +747,7 @@ fn render_overrun(
     if !release.is_empty()
         && release != doc_date
         && m.get("release_verified").and_then(Value::as_bool) == Some(true)
-        && m.get("release_date_verified").and_then(Value::as_bool) != Some(false)
+        && verified_or_legacy(m, "release_date_verified")
     {
         parts.push(format!("Release is recorded on {release}."));
     }
@@ -765,6 +769,12 @@ fn render_overrun(
         brief = format!("A court order records {span} of extra custody{anchor}.");
     }
     (headline, brief)
+}
+
+/// Fail-closed verification check for boolean flags that may be absent in legacy findings:
+/// returns `true` only when the key is absent or explicitly `Bool(true)`.
+fn verified_or_legacy(m: &Map<String, Value>, key: &str) -> bool {
+    !m.get(key).is_some_and(|v| v.as_bool() != Some(true))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -863,13 +873,13 @@ fn render_order(
             a
         }
     };
-    let allow_contempt_prefix = stage_3_flag != Some(false);
+    let allow_contempt_prefix = verified_or_legacy(m, "stage_3_contempt_verified");
     let kind = case_kind(
         &case_number,
         contempt && order_type == "bail_release_order",
         allow_contempt_prefix,
     );
-    let verified = m.get("stage_1_acquittal_verified").and_then(Value::as_bool) != Some(false);
+    let verified = verified_or_legacy(m, "stage_1_acquittal_verified");
     let courts = if court.is_empty() {
         vec!["A court".to_string()]
     } else {
@@ -886,7 +896,7 @@ fn render_order(
     };
     let when = {
         let d = fmt_date(m.get("document_date"));
-        if d.is_empty() {
+        if d.is_empty() && verified_or_legacy(m, "acquittal_order_date_verified") {
             fmt_date(m.get("acquittal_order_date"))
         } else {
             d
@@ -1001,7 +1011,12 @@ fn render_order(
         headline = fit(&courtless);
     }
 
-    let closing = if days_opt(m.get("overrun_days")).is_some() {
+    let has_unverified_or_uncounted_overrun = days_opt(m.get("overrun_days")).is_some()
+        || days_opt(m.get("unverified_overrun_days_claimed")).is_some()
+        || m.get("stage_2_continued_detention_verified")
+            .and_then(Value::as_bool)
+            == Some(true);
+    let closing = if has_unverified_or_uncounted_overrun {
         "No verified count of extra days in custody is on record."
     } else {
         "No extra days in custody are on record."
@@ -1080,7 +1095,7 @@ pub fn render(finding: &Value) -> (String, String) {
         String::new()
     };
     let prison = clean_prison_name(&text_val(m.get("prison_name")));
-    let comp = if m.get("compensation_inr_verified").and_then(Value::as_bool) != Some(false) {
+    let comp = if verified_or_legacy(m, "compensation_inr_verified") {
         fmt_inr(m.get("compensation_inr"))
     } else {
         String::new()
@@ -1088,8 +1103,7 @@ pub fn render(finding: &Value) -> (String, String) {
     let stage_2_verified = m
         .get("stage_2_continued_detention_verified")
         .and_then(Value::as_bool);
-    let overrun_days_verified = m.get("overrun_days_verified").and_then(Value::as_bool);
-    let days = if stage_2_verified == Some(true) && overrun_days_verified != Some(false) {
+    let days = if stage_2_verified == Some(true) && verified_or_legacy(m, "overrun_days_verified") {
         days_opt(m.get("overrun_days"))
     } else {
         None
@@ -1350,5 +1364,114 @@ mod tests {
         assert_eq!(days_opt(Some(&json!(0.4))), None);
         assert_eq!(days_opt(Some(&json!(1e30))), None);
         assert_eq!(days_opt(Some(&json!(0.5))), Some(1));
+    }
+
+    #[test]
+    fn plain05_stage2_nulled_overrun_verdict_and_fail_closed_verification_flags() {
+        // Stage-2 verified continued detention with nulled overrun_days must NOT say "No extra days"
+        let stage2_nulled = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-POST-ACQUITTAL-CONTEMPT-OVERRUN",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "detention_quashed",
+                "acquittal_court": "High Court of Karnataka",
+                "document_date": "2024-04-04",
+                "stage_2_continued_detention_verified": true,
+                "overrun_days": null,
+                "overrun_days_verified": false,
+                "unverified_overrun_days_claimed": 208
+            }
+        });
+        let (_, b_s2) = render(&stage2_nulled);
+        assert!(
+            b_s2.contains("No verified count of extra days in custody is on record."),
+            "PLAIN-05 expected unverified-count phrasing: {b_s2:?}"
+        );
+        assert!(
+            !b_s2.contains("No extra days in custody are on record."),
+            "PLAIN-05 contradicted Stage-2 detention: {b_s2:?}"
+        );
+
+        // Non-bool verification flags (null / "false" / 0) must fail closed
+        for bad_flag in [json!(null), json!("false"), json!(0)] {
+            let finding = json!({
+                "methodology_code": "P10",
+                "rule_triggered": "P10-POST-ACQUITTAL-CONTEMPT-OVERRUN",
+                "anomaly_metrics": {
+                    "portal_category": "court_portal",
+                    "acquittal_order_type": "detention_quashed",
+                    "acquittal_court": "High Court of Karnataka",
+                    "document_date": "2024-04-04",
+                    "overrun_days": 45,
+                    "stage_1_acquittal_verified": bad_flag,
+                    "stage_2_continued_detention_verified": true,
+                    "overrun_days_verified": bad_flag,
+                    "compensation_inr": 200000.0,
+                    "compensation_inr_verified": bad_flag
+                }
+            });
+            let (h, b) = render(&finding);
+            let combined = format!("{h} {b}");
+            assert!(
+                !combined.contains("45 days"),
+                "failed open overrun: {combined:?}"
+            );
+            assert!(
+                !combined.contains("₹2 lakh"),
+                "failed open comp: {combined:?}"
+            );
+            assert!(
+                !combined.contains("struck down") && !combined.contains("set aside"),
+                "failed open stage_1: {combined:?}"
+            );
+        }
+
+        // Unverified acquittal_order_date and release_date_verified=null must be suppressed
+        let unverified_dates = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-POST-ACQUITTAL-CONTEMPT-OVERRUN",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "acquittal",
+                "acquittal_court": "High Court of Karnataka",
+                "document_date": "2024-04-04",
+                "acquittal_order_date": "2024-01-10",
+                "acquittal_order_date_verified": false,
+                "release_verified": true,
+                "release_date": "2024-04-01",
+                "release_date_verified": null,
+                "stage_2_continued_detention_verified": true,
+                "overrun_days": 15,
+                "overrun_days_verified": true
+            }
+        });
+        let (_, b_dates) = render(&unverified_dates);
+        assert!(
+            !b_dates.contains("10 Jan 2024"),
+            "PLAIN-05 leaked unverified acquittal_order_date: {b_dates:?}"
+        );
+        assert!(
+            !b_dates.contains("1 Apr 2024"),
+            "PLAIN-05 leaked release_date when release_date_verified=null: {b_dates:?}"
+        );
+
+        // render_order also suppresses acquittal_order_date when acquittal_order_date_verified=false
+        let order_unverified_acq = json!({
+            "methodology_code": "P10",
+            "rule_triggered": "P10-POST-ACQUITTAL-CONTEMPT-OVERRUN",
+            "anomaly_metrics": {
+                "portal_category": "court_portal",
+                "acquittal_order_type": "acquittal",
+                "acquittal_court": "High Court of Karnataka",
+                "acquittal_order_date": "2024-01-10",
+                "acquittal_order_date_verified": false
+            }
+        });
+        let (ho, bo) = render(&order_unverified_acq);
+        assert!(
+            !format!("{ho} {bo}").contains("10 Jan 2024"),
+            "PLAIN-05 render_order leaked unverified acquittal_order_date: {ho:?} / {bo:?}"
+        );
     }
 }

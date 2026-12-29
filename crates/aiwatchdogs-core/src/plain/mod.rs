@@ -20,10 +20,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::plain::common::{
-    char_len, clean_str, clean_val, clip, fmt_days_f64, fmt_inr, fmt_pct_f64, generic, metrics,
+    char_len, clean_str, clean_val, clip, fmt_days_f64, fmt_inr_f64, fmt_pct_f64, generic, metrics,
     num, round_to, BRIEF_MAX, HEADLINE_MAX,
 };
 use crate::safety::{contains_pii, scan_forbidden_terms, scrub_pii};
+
+const MAX_HEADLINE_EXPOSURE_INR: f64 = 1e15;
+const MAX_HEADLINE_PCT_DIFF: f64 = 100_000.0;
 
 /// Reader-facing headline (`<= 110` chars) and one-line brief (`<= 260` chars).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,16 +81,38 @@ fn finalize_brief(raw_brief: &str) -> String {
 }
 
 fn extract_headline_metric(finding: &Value) -> Option<String> {
-    let inr = fmt_inr(finding.get("monetary_exposure_inr"));
-    if !inr.is_empty() {
-        return Some(inr);
+    let m_opt = metrics(finding);
+    let exposure_allowed = m_opt.is_none_or(|m| {
+        !m.get("amount_disclosed")
+            .is_some_and(|v| v.as_bool() != Some(true))
+            && !m
+                .get("compensation_inr_verified")
+                .is_some_and(|v| v.as_bool() != Some(true))
+    });
+    if exposure_allowed {
+        if let Some(v) = num(finding.get("monetary_exposure_inr"))
+            .filter(|&v| v > 0.0 && v <= MAX_HEADLINE_EXPOSURE_INR)
+        {
+            let inr = fmt_inr_f64(v);
+            if !inr.is_empty() {
+                return Some(inr);
+            }
+        }
     }
-    let m = metrics(finding)?;
+    let m = m_opt?;
+    let code = clean_val(finding.get("methodology_code")).to_ascii_uppercase();
+    let p6_status = if code == "P6" || m.contains_key("recorded_status") {
+        Some(p6::resolved_status(finding, m))
+    } else {
+        None
+    };
     let overrun_verified = m
         .get("stage_2_continued_detention_verified")
         .and_then(Value::as_bool)
         == Some(true)
-        && m.get("overrun_days_verified").and_then(Value::as_bool) != Some(false);
+        && !m
+            .get("overrun_days_verified")
+            .is_some_and(|v| v.as_bool() != Some(true));
     for key in [
         "overrun_days",
         "delay_days",
@@ -97,7 +122,21 @@ fn extract_headline_metric(finding: &Value) -> Option<String> {
         if key == "overrun_days" && !overrun_verified {
             continue;
         }
+        if let Some(st) = p6_status {
+            match key {
+                "days_elapsed" if st != "pending" => continue,
+                "fulfillment_days"
+                    if !matches!(st, "partly_implemented" | "dropped" | "fully_implemented") =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if let Some(v) = num(m.get(key)) {
+            if matches!(key, "days_elapsed" | "fulfillment_days") && v.fract() != 0.0 {
+                continue;
+            }
             let rounded = v.round();
             if rounded.is_finite() && (1.0..=1_000_000.0).contains(&rounded) {
                 let d = fmt_days_f64(rounded);
@@ -108,7 +147,7 @@ fn extract_headline_metric(finding: &Value) -> Option<String> {
         }
     }
     if let Some(v) = num(m.get("pct_difference")) {
-        if v.is_finite() && v != 0.0 {
+        if v.is_finite() && v != 0.0 && v.abs() <= MAX_HEADLINE_PCT_DIFF {
             let abs = v.abs();
             let rounded = round_to(abs, if abs < 100.0 { 1 } else { 0 });
             if rounded.is_finite() && rounded > 0.0 {
@@ -184,20 +223,30 @@ fn plain_brief_internal(finding: &Value) -> (PlainBrief, bool) {
     let mut suppress_raw_summary =
         !clean_str(&headline).is_empty() || matches!(code.as_str(), "P9" | "P10");
     if clean_str(&headline).is_empty() {
-        let (gh_raw, gb_raw) = generic(finding);
-        let gh = scrub_pii(&gh_raw);
-        let gb = scrub_pii(&gb_raw);
-        headline = if scan_forbidden_terms(&gh).is_empty() {
-            gh
-        } else {
-            "Public record observation".to_string()
-        };
-        brief = if scan_forbidden_terms(&gb).is_empty() {
-            gb
-        } else {
+        if code == "P9" {
+            headline = "Public examination schedule notice".to_string();
+            brief.clear();
             suppress_raw_summary = true;
-            String::new()
-        };
+        } else if code == "P10" {
+            headline = "Official record on custody and release".to_string();
+            brief.clear();
+            suppress_raw_summary = true;
+        } else {
+            let (gh_raw, gb_raw) = generic(finding);
+            let gh = scrub_pii(&gh_raw);
+            let gb = scrub_pii(&gb_raw);
+            headline = if scan_forbidden_terms(&gh).is_empty() {
+                gh
+            } else {
+                "Public record observation".to_string()
+            };
+            brief = if scan_forbidden_terms(&gb).is_empty() {
+                gb
+            } else {
+                suppress_raw_summary = true;
+                String::new()
+            };
+        }
     }
     let mut final_headline = clip(&headline, HEADLINE_MAX);
     for _ in 0..8 {
@@ -1013,5 +1062,471 @@ mod tests {
             "VB2-AWD-L11 brief leaked PII: {:?}",
             pb.brief
         );
+    }
+
+    #[test]
+    fn plain01_p9_p10_never_fallback_to_generic_on_empty_writer() {
+        let p10_empty_fields = json!({
+            "methodology_code": "P10",
+            "title": "Custodial death and alleged unlawful detention",
+            "summary": "Unverified 208 days overrun in alleged illegal custody.",
+            "anomaly_metrics": {
+                "overrun_days": 208,
+                "stage_2_continued_detention_verified": false
+            }
+        });
+        let expl10 = render_plain_finding(&p10_empty_fields);
+        assert_eq!(expl10.headline, "Official record on custody and release");
+        assert!(expl10.brief.is_empty());
+        assert_eq!(expl10.detail, "Official record on custody and release");
+        let combined10 =
+            format!("{} {} {}", expl10.headline, expl10.brief, expl10.detail).to_ascii_lowercase();
+        for forbidden in ["unlawful", "illegal", "alleged", "custodial death", "208"] {
+            assert!(
+                !combined10.contains(forbidden),
+                "PLAIN-01 P10 leaked {forbidden:?}: {expl10:?}"
+            );
+        }
+
+        let p9_empty_metrics = json!({
+            "methodology_code": "P9",
+            "title": "Alleged paper leak and cheating arrest during recruitment test",
+            "summary": "Unfiltered summary alleging mass cheating and arrest.",
+            "anomaly_metrics": {}
+        });
+        let expl9 = render_plain_finding(&p9_empty_metrics);
+        assert_eq!(expl9.headline, "Public examination schedule notice");
+        assert!(expl9.brief.is_empty());
+        assert_eq!(expl9.detail, "Public examination schedule notice");
+        let combined9 =
+            format!("{} {} {}", expl9.headline, expl9.brief, expl9.detail).to_ascii_lowercase();
+        for forbidden in ["cheating", "leak", "arrest", "alleged"] {
+            assert!(
+                !combined9.contains(forbidden),
+                "PLAIN-01 P9 leaked {forbidden:?}: {expl9:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain02_p6_headline_metric_matches_recorded_status_and_integer_days() {
+        let pimp = json!({
+            "methodology_code": "P6",
+            "monetary_exposure_inr": 0.0,
+            "rule_triggered": "P6-PARTLY-IMPLEMENTED",
+            "anomaly_metrics": {
+                "house": "Lok Sabha",
+                "subject": "RAIL ROUTES",
+                "recorded_status": "PIMP",
+                "days_elapsed": 997,
+                "fulfillment_days": 11,
+                "followup_text_status": "statement_ref_only"
+            }
+        });
+        let expl_pimp = render_plain_finding(&pimp);
+        assert!(expl_pimp.headline.contains("11 days"), "{expl_pimp:?}");
+        assert_eq!(expl_pimp.headline_metric.as_deref(), Some("11 days"));
+
+        // Same-day fulfillment (fulfillment_days: 0) must not fall back to days_elapsed
+        let fimp_same_day = json!({
+            "methodology_code": "P6",
+            "monetary_exposure_inr": 0.0,
+            "rule_triggered": "P6-FOLLOWUP-GAP",
+            "anomaly_metrics": {
+                "house": "Lok Sabha",
+                "subject": "RAIL ROUTES",
+                "recorded_status": "FIMP",
+                "days_elapsed": 997,
+                "fulfillment_days": 0
+            }
+        });
+        assert_eq!(render_plain_finding(&fimp_same_day).headline_metric, None);
+
+        // Pending with null days_elapsed must not fall through to fulfillment_days
+        let pending_null = json!({
+            "methodology_code": "P6",
+            "anomaly_metrics": {
+                "house": "Lok Sabha",
+                "subject": "RAIL ROUTES",
+                "recorded_status": "pending",
+                "days_elapsed": null,
+                "fulfillment_days": 5
+            }
+        });
+        assert_eq!(render_plain_finding(&pending_null).headline_metric, None);
+
+        // Pending with valid integer days_elapsed uses days_elapsed
+        let pending_ok = json!({
+            "methodology_code": "P6",
+            "anomaly_metrics": {
+                "house": "Lok Sabha",
+                "subject": "RAIL ROUTES",
+                "recorded_status": "pending",
+                "days_elapsed": 450,
+                "fulfillment_days": 5
+            }
+        });
+        assert_eq!(
+            render_plain_finding(&pending_ok).headline_metric.as_deref(),
+            Some("450 days")
+        );
+
+        // Unknown P6 status suppresses both durations; fractional days are rejected
+        let unknown_p6 = json!({
+            "methodology_code": "P6",
+            "anomaly_metrics": {
+                "recorded_status": "NOT PENDING",
+                "days_elapsed": 997,
+                "fulfillment_days": 11
+            }
+        });
+        assert_eq!(render_plain_finding(&unknown_p6).headline_metric, None);
+
+        let frac_p6 = json!({
+            "methodology_code": "P6",
+            "anomaly_metrics": {
+                "recorded_status": "PIMP",
+                "fulfillment_days": 5.7
+            }
+        });
+        assert_eq!(render_plain_finding(&frac_p6).headline_metric, None);
+    }
+
+    #[test]
+    fn plain03_headline_metric_enforces_verification_gates_and_upper_bounds() {
+        for bad in [
+            json!(false),
+            json!(null),
+            json!("false"),
+            json!(0),
+            json!("true"),
+        ] {
+            let or1 = json!({
+                "methodology_code": "OR1",
+                "monetary_exposure_inr": 1_500_000.0,
+                "anomaly_metrics": {
+                    "amount_disclosed": bad,
+                    "amount_inr": 1_500_000.0
+                }
+            });
+            assert_eq!(
+                render_plain_finding(&or1).headline_metric,
+                None,
+                "PLAIN-03 OR1 leaked amount for amount_disclosed={bad:?}"
+            );
+
+            let p10_comp = json!({
+                "methodology_code": "P10",
+                "monetary_exposure_inr": 200_000.0,
+                "anomaly_metrics": {
+                    "compensation_inr": 200_000.0,
+                    "compensation_inr_verified": bad
+                }
+            });
+            assert_eq!(
+                render_plain_finding(&p10_comp).headline_metric,
+                None,
+                "PLAIN-03 P10 leaked compensation for compensation_inr_verified={bad:?}"
+            );
+
+            let p10_overrun = json!({
+                "methodology_code": "P10",
+                "anomaly_metrics": {
+                    "overrun_days": 45,
+                    "stage_2_continued_detention_verified": true,
+                    "overrun_days_verified": bad
+                }
+            });
+            assert_eq!(
+                render_plain_finding(&p10_overrun).headline_metric,
+                None,
+                "PLAIN-03 P10 leaked overrun for overrun_days_verified={bad:?}"
+            );
+        }
+
+        // Disclosed OR1 amount renders cleanly
+        let or1_ok = json!({
+            "methodology_code": "OR1",
+            "monetary_exposure_inr": 1_500_000.0,
+            "anomaly_metrics": {
+                "amount_disclosed": true,
+                "amount_inr": 1_500_000.0
+            }
+        });
+        assert_eq!(
+            render_plain_finding(&or1_ok).headline_metric.as_deref(),
+            Some("₹15 lakh")
+        );
+
+        // Huge exposure and huge pct_difference are bounded
+        assert_eq!(
+            render_plain_finding(&json!({
+                "methodology_code": "P1",
+                "monetary_exposure_inr": 1e30
+            }))
+            .headline_metric,
+            None
+        );
+        assert_eq!(
+            render_plain_finding(&json!({
+                "methodology_code": "P1",
+                "anomaly_metrics": { "pct_difference": 1e30 }
+            }))
+            .headline_metric,
+            None
+        );
+    }
+
+    #[test]
+    fn plain04_and_plain12_p9_long_authority_templated_and_empty_special_counts() {
+        // PLAIN-04: 37-char authority under partial_reexam_or_glitch + templated=true must not return ("", "") or leak title/summary
+        let p9_long_auth = json!({
+            "methodology_code": "P9",
+            "title": "Alleged paper leak and cheating arrest during recruitment test",
+            "summary": "Unfiltered summary alleging mass cheating and arrest.",
+            "anomaly_metrics": {
+                "authority": "Tamil Nadu Teachers Recruitment Board",
+                "exam_name": "Notice regarding re-test",
+                "cycle_or_stage": "Physical Measurement / Screening Test (2025)",
+                "disruption_type": "partial_reexam_or_glitch",
+                "outcome_summary": "Official notice issued for partial re-test."
+            }
+        });
+        let (h9, _) = p9::render(&p9_long_auth);
+        assert!(
+            !h9.is_empty(),
+            "PLAIN-04 p9::render returned empty headline"
+        );
+        assert!(char_len(&h9) <= HEADLINE_MAX, "h9 too long: {h9:?}");
+        let expl = render_plain_finding(&p9_long_auth);
+        let low = format!("{} {} {}", expl.headline, expl.brief, expl.detail).to_ascii_lowercase();
+        for forbidden in ["alleged", "paper leak", "cheating", "arrest"] {
+            assert!(
+                !low.contains(forbidden),
+                "PLAIN-04 leaked {forbidden:?}: {expl:?}"
+            );
+        }
+
+        // PLAIN-12: comma-only or >308-digit counts in p9::special must not interpolate blank gaps
+        let p9_comma_only = json!({
+            "methodology_code": "P9",
+            "anomaly_metrics": {
+                "exam_name": "AIIMS Delhi",
+                "cycle_or_stage": "2024 (, Vacant of , Sanctioned Posts)",
+                "disruption_type": "delayed"
+            }
+        });
+        let (hc, bc) = p9::render(&p9_comma_only);
+        assert!(
+            !hc.contains("  ") && !bc.contains("  "),
+            "PLAIN-12 blank gap interpolated: h={hc:?}, b={bc:?}"
+        );
+        assert!(
+            !hc.contains("had  of") && !bc.contains("lists  of"),
+            "PLAIN-12 empty count_str interpolated: h={hc:?}, b={bc:?}"
+        );
+
+        let p9_huge_digits = json!({
+            "methodology_code": "P9",
+            "anomaly_metrics": {
+                "exam_name": "AIIMS Delhi",
+                "cycle_or_stage": format!("2024 ({} Vacant of {} Sanctioned Posts)", "9".repeat(310), "9".repeat(310)),
+                "disruption_type": "delayed"
+            }
+        });
+        let (hh, bh) = p9::render(&p9_huge_digits);
+        assert!(
+            !hh.contains("had  of") && !bh.contains("lists  of"),
+            "PLAIN-12 overflow count_str interpolated blank: h={hh:?}, b={bh:?}"
+        );
+    }
+
+    #[test]
+    fn plain08_ub1_revised_precision_small_crore_and_infinity_guard() {
+        // Revised estimate preserves exact precision alongside budget & actual (no RE < Actual inversion)
+        let ub_re = json!({
+            "methodology_code": "UB1",
+            "entity_name": "Rural Roads (Ministry of Rural Development)",
+            "jurisdiction": "Union of India",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "UB1-ACTUAL-BELOW-BE>10%",
+            "anomaly_metrics": {
+                "compare": "actual_vs_budget_estimate",
+                "budget_estimate": 200.6,
+                "revised_estimate": 200.4,
+                "actual": 200.1,
+                "actual_printed": true
+            }
+        });
+        let (_, b_re) = ub1::render(&ub_re);
+        assert!(
+            b_re.contains("₹200.4 crore"),
+            "PLAIN-08 rounded RE below actual: {b_re:?}"
+        );
+        assert!(
+            !b_re.contains("revised to ₹200 crore"),
+            "PLAIN-08 inverted RE < Actual: {b_re:?}"
+        );
+
+        // Small-crore delta (0.02 - 0.012 = 0.008 -> 40%, ₹80,000) is not distorted to 50% / ₹1 lakh
+        let ub_small = json!({
+            "methodology_code": "UB1",
+            "entity_name": "Pilot Scheme (Ministry of Finance)",
+            "jurisdiction": "Union of India",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "UB1-ACTUAL-BELOW-BE>10%",
+            "anomaly_metrics": {
+                "compare": "actual_vs_budget_estimate",
+                "budget_estimate": 0.02,
+                "actual": 0.012,
+                "actual_printed": true
+            }
+        });
+        let (hs, bs) = ub1::render(&ub_small);
+        assert!(hs.contains("40%"), "PLAIN-08 distorted small pct: {hs:?}");
+        assert!(
+            bs.contains("₹2 lakh") && bs.contains("₹1.2 lakh") && bs.contains("₹80,000"),
+            "bs={bs:?}"
+        );
+
+        // Sub-0.005 crore gap (0.01 - 0.006 = 0.004 -> 40%) is preserved, not dropped to 0.0
+        let ub_tiny_gap = json!({
+            "methodology_code": "UB1",
+            "entity_name": "Pilot Scheme (Ministry of Finance)",
+            "jurisdiction": "Union of India",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "UB1-ACTUAL-BELOW-BE>10%",
+            "anomaly_metrics": {
+                "compare": "actual_vs_budget_estimate",
+                "budget_estimate": 0.01,
+                "actual": 0.006,
+                "actual_printed": true
+            }
+        });
+        let (ht, bt) = ub1::render(&ub_tiny_gap);
+        assert!(
+            ht.contains("40%"),
+            "PLAIN-08 dropped sub-0.005 crore gap: {ht:?}"
+        );
+        assert!(bt.contains("₹40,000"), "bt={bt:?}");
+
+        // Extreme float 1e307 must fail closed instead of propagating Infinity
+        let ub_overflow = json!({
+            "methodology_code": "UB1",
+            "entity_name": "Extreme Scheme",
+            "jurisdiction": "Union of India",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "UB1-ACTUAL-BELOW-BE>10%",
+            "anomaly_metrics": {
+                "compare": "actual_vs_budget_estimate",
+                "budget_estimate": 1e307,
+                "actual": 1.0,
+                "actual_printed": true
+            }
+        });
+        assert_eq!(ub1::render(&ub_overflow), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn plain09_p5_and_p7_suppress_zero_rounded_counts_and_percentages() {
+        let p5_tiny_share = json!({
+            "methodology_code": "P5",
+            "jurisdiction": "UT:Delhi",
+            "anomaly_metrics": {
+                "state_name": "Delhi",
+                "triggered_rules": ["students_per_single_teacher_gt_30"],
+                "single_teacher_schools": 1,
+                "total_schools": 10000,
+                "single_teacher_share_pct": 0.01,
+                "students_per_single_teacher": 45.0
+            }
+        });
+        let (h5, b5) = p5::render(&p5_tiny_share);
+        assert!(!h5.is_empty());
+        assert!(
+            !format!("{h5} {b5}").contains("0%"),
+            "PLAIN-09 P5 emitted 0%: h={h5:?}, b={b5:?}"
+        );
+
+        let p5_frac_schools = json!({
+            "methodology_code": "P5",
+            "jurisdiction": "State:Assam",
+            "anomaly_metrics": {
+                "state_name": "Assam",
+                "single_teacher_schools": 0.4
+            }
+        });
+        assert_eq!(p5::render(&p5_frac_schools), (String::new(), String::new()));
+
+        let p5_only_tiny_share = json!({
+            "methodology_code": "P5",
+            "jurisdiction": "UT:Delhi",
+            "anomaly_metrics": {
+                "state_name": "Delhi",
+                "single_teacher_share_pct": 0.01
+            }
+        });
+        assert_eq!(
+            p5::render(&p5_only_tiny_share),
+            (String::new(), String::new())
+        );
+
+        let p7_tiny_rate = json!({
+            "methodology_code": "P7",
+            "rule_triggered": "P7-SINGLE-BID",
+            "entity_name": "Public Works Department",
+            "jurisdiction": "State:Assam",
+            "monetary_exposure_inr": 5_000_000.0,
+            "anomaly_metrics": {
+                "signal_category": "single_bid_tender",
+                "triggered_rules": ["P7-SINGLE-BID", "P7-HIGH-AUTHORITY-SB-RATE"],
+                "bids_received": 1,
+                "authority_single_bid_rate_pct": 0.04
+            }
+        });
+        let (h7, b7) = p7::render(&p7_tiny_rate);
+        assert!(
+            !format!("{h7} {b7}").contains("0%"),
+            "PLAIN-09 P7 emitted 0%: h={h7:?}, b={b7:?}"
+        );
+    }
+
+    #[test]
+    fn plain10_and_plain11_p8_big_int_precision_tilde_currency_and_cag_zero() {
+        // PLAIN-10: >15-digit integers and leading-zero codes preserved verbatim; normal ints grouped cleanly
+        assert_eq!(
+            p8::tidy("Sanction 9007199254740993 issued"),
+            "Sanction 9007199254740993 issued"
+        );
+        assert_eq!(p8::tidy("Sanction 012345 issued"), "Sanction 012345 issued");
+        assert_eq!(
+            p8::tidy("123456 households covered"),
+            "1,23,456 households covered"
+        );
+
+        // PLAIN-11: both `INR ~500 Cr` and `~INR 500 Cr` normalize cleanly without stranded `₹~`
+        assert_eq!(p8::tidy("INR ~500 Cr"), "About ₹500 crore");
+        assert_eq!(p8::tidy("~INR 500 Cr"), "About ₹500 crore");
+        assert_eq!(p8::tidy("Outlay INR ~500 Cr"), "Outlay about ₹500 crore");
+        assert_eq!(p8::tidy("Rs. ~12.5 L"), "About ₹12.5 lakh");
+
+        // PLAIN-11: family_cag never emits "₹0 crore" for sub-0.005 crore values
+        let cag_tiny = json!({
+            "methodology_code": "P8",
+            "rule_triggered": "P8-ARREARS-OR-UNFUNDED-PROMISE",
+            "monetary_exposure_inr": 40_000.0,
+            "anomaly_metrics": {
+                "scheme_name": "Union CAG Audit — State Finances Audit",
+                "revised_metric": "CAG finding: ₹0.004 crore",
+                "metric_unit": "CAG audited outlay / delivery variance",
+                "state_or_ut": "Maharashtra"
+            }
+        });
+        let (h_cag, b_cag) = p8::render(&cag_tiny);
+        assert!(
+            !format!("{h_cag} {b_cag}").contains("₹0 crore"),
+            "PLAIN-11 emitted ₹0 crore: h={h_cag:?}, b={b_cag:?}"
+        );
+        assert!(h_cag.contains("₹40,000"), "h_cag={h_cag:?}");
     }
 }

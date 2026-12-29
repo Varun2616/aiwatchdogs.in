@@ -6,7 +6,7 @@ import { formatRelativeTime, safeExternalUrl, truncateChars } from '../utils';
 const PAGE_SIZE = 50;
 
 function parseCategoryParam(search: string): string {
-  return (new URLSearchParams(search).get('category') || '').trim();
+  return (new URLSearchParams(search).get('category') || '').trim().toLowerCase();
 }
 
 function clip(text: string, max: number): string {
@@ -253,6 +253,7 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
           const merged = [...res.items, ...tail];
           setItems(merged);
           setNextOffset(merged.length);
+          setExhausted(merged.length >= res.total);
           return;
         }
         setNextOffset(offset + res.items.length);
@@ -318,17 +319,33 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
             aria-label="Filter releases by kind"
           >
             <option value="">Every kind</option>
+            {category && !(data?.categories ?? []).some((c) => c.id === category) && (
+              <option value={category}>{category}</option>
+            )}
             {(data?.categories ?? []).map((c) => (
               <option key={c.id} value={c.id}>
                 {c.label} ({c.count.toLocaleString('en-IN')})
               </option>
             ))}
           </select>
+          {category && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => handleSelectCategory('')}
+            >
+              Clear filter
+            </button>
+          )}
         </div>
       </header>
 
       <p className="pulse-count" aria-live="polite">
-        {loading ? 'Loading…' : `${total.toLocaleString('en-IN')} release${total === 1 ? '' : 's'}${category ? ' match' : ''}`}
+        {loading
+          ? 'Loading…'
+          : error
+            ? 'Results unavailable'
+            : `${total.toLocaleString('en-IN')} release${total === 1 ? '' : 's'}${category ? ' match' : ''}`}
       </p>
 
       {error && (

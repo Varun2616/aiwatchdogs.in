@@ -1,36 +1,52 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { changelogAnchor } from '../components/ChangelogCard';
 import { CHANGELOG_ENTRIES } from '../lib/changelog';
-import { formatDateTimeIst, safeExternalUrl } from '../utils';
+import { useRouter } from '../router';
+import { formatDateTimeIst, safeDecodeURIComponent, safeExternalUrl } from '../utils';
 
 const REPO = 'https://github.com/aiwatchdogsindia/aiwatchdogs.in';
 const CHANGELOG_BATCH_SIZE = 15;
 
+function decodeHashAnchor(rawHash: string): string {
+  const stripped = (rawHash || '').replace(/^#/, '');
+  return stripped ? safeDecodeURIComponent(stripped) : '';
+}
+
 export function ChangelogPage() {
+  const { hash } = useRouter();
   const [visibleCount, setVisibleCount] = useState(() => {
-    if (typeof window !== 'undefined') {
-      const hashId = window.location.hash.replace(/^#/, '');
-      if (hashId) {
-        const idx = CHANGELOG_ENTRIES.findIndex((entry) => changelogAnchor(entry) === hashId);
-        if (idx >= CHANGELOG_BATCH_SIZE) {
-          return Math.min(CHANGELOG_ENTRIES.length, idx + 5);
-        }
+    const hashId = decodeHashAnchor(
+      hash || (typeof window !== 'undefined' ? window.location.hash : ''),
+    );
+    if (hashId) {
+      const idx = CHANGELOG_ENTRIES.findIndex((entry) => changelogAnchor(entry) === hashId);
+      if (idx >= CHANGELOG_BATCH_SIZE) {
+        return Math.min(CHANGELOG_ENTRIES.length, idx + 5);
       }
     }
     return CHANGELOG_BATCH_SIZE;
   });
+  const scrolledHashRef = useRef<string | null>(null);
 
   // The page loads lazily, so a link to /changelog#pr-N can arrive before the entry exists.
+  // Track the last scrolled anchor so clicking "Show older releases" / "Show all" never
+  // yanks the viewport back to the initial hash anchor (WEB-13).
   useEffect(() => {
-    const id = window.location.hash.replace(/^#/, '');
-    if (!id) return;
+    const id = decodeHashAnchor(hash);
+    if (!id) {
+      scrolledHashRef.current = null;
+      return;
+    }
+    if (scrolledHashRef.current === id) return;
     const idx = CHANGELOG_ENTRIES.findIndex((entry) => changelogAnchor(entry) === id);
+    if (idx === -1) return;
     if (idx >= visibleCount) {
       setVisibleCount(Math.min(CHANGELOG_ENTRIES.length, idx + 5));
       return;
     }
+    scrolledHashRef.current = id;
     document.getElementById(id)?.scrollIntoView({ block: 'start' });
-  }, [visibleCount]);
+  }, [hash, visibleCount]);
 
   const visibleEntries = CHANGELOG_ENTRIES.slice(0, visibleCount);
   const remaining = Math.max(0, CHANGELOG_ENTRIES.length - visibleEntries.length);

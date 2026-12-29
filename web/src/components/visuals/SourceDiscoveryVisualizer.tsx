@@ -1,6 +1,6 @@
 import { Layers } from 'lucide-react';
 import { useState } from 'react';
-import { FINDING_TAGS, getFindingTag, getWorkTypeTag } from '../../lib/tags';
+import { FINDING_TAGS, getFindingDisplayTag, getWorkTypeTag } from '../../lib/tags';
 import type { FindingItem, MissionItem, ProjectVisualSummary } from '../../types';
 import { projectCodeFor, safeExternalUrl } from '../../utils';
 import { isExcludedEditorialFinding, safeArr, safeNum } from './shared';
@@ -110,7 +110,7 @@ export function SourceDiscoveryVisualizer({
           {visibleFindings.length > 0 ? (
             <div className="pv-div-list">
               {visibleFindings.map((item) => {
-                const tag = getFindingTag(item.status);
+                const tag = getFindingDisplayTag(item);
                 const rowBody = (
                   <>
                     <span className="pv-div-label" style={{ flex: 1, minWidth: 0 }}>

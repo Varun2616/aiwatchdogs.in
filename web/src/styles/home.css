@@ -335,89 +335,7 @@
 }
 
 /* -------------------------------------------------------------------------
-   03 Projects ledger: two columns, newest first, the row rule is the meter.
-   ------------------------------------------------------------------------- */
-.hp-projects {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-auto-flow: column;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-template-rows: repeat(var(--hp-rows, 10), auto);
-  column-gap: clamp(28px, 4vw, 72px);
-  border-top: 1.5px solid var(--line);
-}
-
-.hp-projects .timeline-item {
-  position: relative;
-  padding: 0;
-  border-bottom: 1px solid var(--rule);
-}
-
-.hp-projects .timeline-item::before {
-  display: none;
-}
-
-.hp-project-link {
-  display: grid;
-  grid-template-columns: 50px minmax(0, 1fr) auto;
-  align-items: baseline;
-  gap: 4px 14px;
-  padding: 13px 0 12px;
-  color: var(--ink);
-  text-decoration: none;
-}
-
-.hp-project-code {
-  justify-self: start;
-  align-self: center;
-}
-
-.hp-project-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 1.0625rem;
-  font-weight: 500;
-  line-height: 1.3;
-  transition: color 0.12s ease;
-}
-
-.hp-project-link:hover .hp-project-title {
-  color: var(--saffron-ink);
-}
-
-.hp-project-count {
-  white-space: nowrap;
-}
-
-.hp-project-meter {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 3px;
-  pointer-events: none;
-}
-
-.hp-project-meter span {
-  display: block;
-  height: 100%;
-  background: var(--flag-saffron);
-}
-
-.hp-project--done .hp-project-meter span {
-  background: var(--flag-green);
-}
-
-.hp-project--open .hp-project-code {
-  border-style: dashed;
-}
-
-/* -------------------------------------------------------------------------
-   04 Live swarm
+   02 Live swarm
    ------------------------------------------------------------------------- */
 .hp-live-stage {
   display: flex;
@@ -852,19 +770,6 @@
   }
 }
 
-@media (max-width: 860px) {
-  .hp-projects {
-    grid-auto-flow: row;
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: none;
-  }
-
-  /* One column: the ten newest are enough; the rest are a tap away. */
-  .hp-projects .timeline-item:nth-child(n + 11) {
-    display: none;
-  }
-}
-
 @media (max-width: 640px) {
   .hp-method {
     grid-template-columns: minmax(0, 1fr);
@@ -895,19 +800,6 @@
 
   .hp-method-body {
     grid-column: 2;
-  }
-
-  .hp-project-link {
-    grid-template-columns: 50px minmax(0, 1fr);
-  }
-
-  .hp-project-title {
-    white-space: normal;
-  }
-
-  .hp-project-count {
-    grid-column: 2;
-    white-space: normal;
   }
 
   .hp-open .timeline-card .timeline-item {

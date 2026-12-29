@@ -61,6 +61,13 @@ impl CharMask {
     }
 
     #[inline]
+    fn is_subset_of(self, other: Self) -> bool {
+        !self.is_empty()
+            && (self.ascii & other.ascii) == self.ascii
+            && (self.non_ascii & other.non_ascii) == self.non_ascii
+    }
+
+    #[inline]
     fn union(self, other: Self) -> Self {
         Self {
             ascii: self.ascii | other.ascii,
@@ -278,6 +285,7 @@ struct ParsedQuantifier {
     can_repeat_gt1: bool,
     is_unbounded_or_large: bool,
     is_optional: bool,
+    can_match_zero: bool,
     exceeds_repeat_cap: bool,
 }
 
@@ -290,6 +298,7 @@ fn parse_regex_quantifier(chars: &[char], pos: usize) -> ParsedQuantifier {
             can_repeat_gt1: false,
             is_unbounded_or_large: false,
             is_optional: false,
+            can_match_zero: false,
             exceeds_repeat_cap: false,
         };
     }
@@ -305,6 +314,7 @@ fn parse_regex_quantifier(chars: &[char], pos: usize) -> ParsedQuantifier {
             can_repeat_gt1: true,
             is_unbounded_or_large: true,
             is_optional: ch == '*',
+            can_match_zero: ch == '*',
             exceeds_repeat_cap: false,
         };
     }
@@ -319,6 +329,7 @@ fn parse_regex_quantifier(chars: &[char], pos: usize) -> ParsedQuantifier {
             can_repeat_gt1: false,
             is_unbounded_or_large: false,
             is_optional: true,
+            can_match_zero: true,
             exceeds_repeat_cap: false,
         };
     }
@@ -360,6 +371,7 @@ fn parse_regex_quantifier(chars: &[char], pos: usize) -> ParsedQuantifier {
                         can_repeat_gt1: true,
                         is_unbounded_or_large: true,
                         is_optional: low == 0,
+                        can_match_zero: low == 0,
                         exceeds_repeat_cap: low > MAX_BRACE_REPEAT,
                     };
                 }
@@ -371,6 +383,7 @@ fn parse_regex_quantifier(chars: &[char], pos: usize) -> ParsedQuantifier {
                     can_repeat_gt1: high >= 2,
                     is_unbounded_or_large: (low < high && high >= 2) || high > 10,
                     is_optional: low == 0 || low < high,
+                    can_match_zero: low == 0,
                     exceeds_repeat_cap: low > high
                         || low > MAX_BRACE_REPEAT
                         || high > MAX_BRACE_REPEAT,
@@ -382,6 +395,7 @@ fn parse_regex_quantifier(chars: &[char], pos: usize) -> ParsedQuantifier {
                 can_repeat_gt1: low >= 2,
                 is_unbounded_or_large: low > 10,
                 is_optional: low == 0,
+                can_match_zero: low == 0,
                 exceeds_repeat_cap: low > MAX_BRACE_REPEAT,
             };
         }
@@ -392,6 +406,7 @@ fn parse_regex_quantifier(chars: &[char], pos: usize) -> ParsedQuantifier {
         can_repeat_gt1: false,
         is_unbounded_or_large: false,
         is_optional: false,
+        can_match_zero: false,
         exceeds_repeat_cap: false,
     }
 }
@@ -423,13 +438,18 @@ fn parse_unicode_or_hex_escape(chars: &[char], pos: usize) -> Option<(usize, u32
             let val = u32::from_str_radix(&hex, 16).ok()?;
             return Some((pos + 6, val));
         }
-    } else if kind == 'U'
-        && pos + 9 < n
-        && chars[pos + 2..pos + 10].iter().all(char::is_ascii_hexdigit)
-    {
-        let hex: String = chars[pos + 2..pos + 10].iter().collect();
-        let val = u32::from_str_radix(&hex, 16).ok()?;
-        return Some((pos + 10, val));
+    } else if kind == 'U' {
+        if pos + 2 < n && chars[pos + 2] == '{' {
+            let end = find_char_from(chars, pos + 3, '}')?;
+            let hex: String = chars[pos + 3..end].iter().collect();
+            let val = u32::from_str_radix(&hex, 16).ok()?;
+            return Some((end + 1, val));
+        }
+        if pos + 9 < n && chars[pos + 2..pos + 10].iter().all(char::is_ascii_hexdigit) {
+            let hex: String = chars[pos + 2..pos + 10].iter().collect();
+            let val = u32::from_str_radix(&hex, 16).ok()?;
+            return Some((pos + 10, val));
+        }
     }
     None
 }
@@ -455,75 +475,76 @@ fn parse_posix_class_at(body: &[char], pos: usize) -> Option<(usize, CharMask, b
         return None;
     }
     let mut j = pos + 2;
-    while j + 1 < n {
-        if body[j] == ':' && body[j + 1] == ']' {
-            let raw: String = body[pos + 2..j].iter().collect();
-            let (neg, name) = match raw.strip_prefix('^') {
-                Some(rest) => (true, rest),
-                None => (false, raw.as_str()),
-            };
-            let mut m = match name {
-                "ascii" => CharMask {
-                    ascii: ASCII_ALL_MASK,
-                    non_ascii: 0,
-                },
-                "alnum" => CharMask {
-                    ascii: mask_from_ascii_bytes(
-                        b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-                    ),
-                    non_ascii: 0,
-                },
-                "alpha" => CharMask {
-                    ascii: mask_from_ascii_bytes(
-                        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-                    ),
-                    non_ascii: 0,
-                },
-                "lower" => CharMask {
-                    ascii: mask_from_ascii_bytes(b"abcdefghijklmnopqrstuvwxyz"),
-                    non_ascii: 0,
-                },
-                "upper" => CharMask {
-                    ascii: mask_from_ascii_bytes(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-                    non_ascii: 0,
-                },
-                "digit" => CharMask {
-                    ascii: mask_from_ascii_bytes(b"0123456789"),
-                    non_ascii: 0,
-                },
-                "xdigit" => CharMask {
-                    ascii: mask_from_ascii_bytes(b"0123456789ABCDEFabcdef"),
-                    non_ascii: 0,
-                },
-                "word" => word_mask(),
-                "space" => space_mask(),
-                "blank" => CharMask {
-                    ascii: mask_from_ascii_bytes(b" \t"),
-                    non_ascii: 0,
-                },
-                "print" | "graph" => CharMask {
-                    ascii: ((1u128 << 95) - 1) << 32,
-                    non_ascii: 0,
-                },
-                "punct" => CharMask {
-                    ascii: mask_from_ascii_bytes(b"!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"),
-                    non_ascii: 0,
-                },
-                "cntrl" => CharMask {
-                    ascii: ((1u128 << 32) - 1) | (1u128 << 127),
-                    non_ascii: 0,
-                },
-                _ => CharMask::ALL,
-            };
-            if neg {
-                m = m.complement();
-            }
-            let broad = neg || m.ascii.count_ones() >= BROAD_CHARCLASS_POPCOUNT;
-            return Some((j + 2, m, broad));
-        }
+    let neg = if j < n && body[j] == '^' {
+        j += 1;
+        true
+    } else {
+        false
+    };
+    let name_start = j;
+    while j < n && body[j].is_ascii_alphabetic() {
         j += 1;
     }
-    None
+    if j == name_start || j + 1 >= n || body[j] != ':' || body[j + 1] != ']' {
+        return None;
+    }
+    let name: String = body[name_start..j].iter().collect();
+    let mut m = match name.as_str() {
+        "ascii" => CharMask {
+            ascii: ASCII_ALL_MASK,
+            non_ascii: 0,
+        },
+        "alnum" => CharMask {
+            ascii: mask_from_ascii_bytes(
+                b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            ),
+            non_ascii: 0,
+        },
+        "alpha" => CharMask {
+            ascii: mask_from_ascii_bytes(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"),
+            non_ascii: 0,
+        },
+        "lower" => CharMask {
+            ascii: mask_from_ascii_bytes(b"abcdefghijklmnopqrstuvwxyz"),
+            non_ascii: 0,
+        },
+        "upper" => CharMask {
+            ascii: mask_from_ascii_bytes(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            non_ascii: 0,
+        },
+        "digit" => CharMask {
+            ascii: mask_from_ascii_bytes(b"0123456789"),
+            non_ascii: 0,
+        },
+        "xdigit" => CharMask {
+            ascii: mask_from_ascii_bytes(b"0123456789ABCDEFabcdef"),
+            non_ascii: 0,
+        },
+        "word" => word_mask(),
+        "space" => space_mask(),
+        "blank" => CharMask {
+            ascii: mask_from_ascii_bytes(b" \t"),
+            non_ascii: 0,
+        },
+        "print" | "graph" => CharMask {
+            ascii: ((1u128 << 95) - 1) << 32,
+            non_ascii: 0,
+        },
+        "punct" => CharMask {
+            ascii: mask_from_ascii_bytes(b"!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"),
+            non_ascii: 0,
+        },
+        "cntrl" => CharMask {
+            ascii: ((1u128 << 32) - 1) | (1u128 << 127),
+            non_ascii: 0,
+        },
+        _ => return None,
+    };
+    if neg {
+        m = m.complement();
+    }
+    let broad = neg || m.ascii.count_ones() >= BROAD_CHARCLASS_POPCOUNT;
+    Some((j + 2, m, broad))
 }
 
 fn read_charclass_token(
@@ -708,6 +729,13 @@ fn atoms_may_overlap(a: Option<&AtomInfo>, b: Option<&AtomInfo>, chain_len: usiz
     if matches!(a.sig.as_str(), "esc:w" | "esc:d") && matches!(b.sig.as_str(), "esc:w" | "esc:d") {
         return true;
     }
+    let is_benign_space_nondigit = matches!(
+        (a.sig.as_str(), b.sig.as_str()),
+        ("esc:s", "esc:D") | ("esc:D", "esc:s")
+    );
+    if !is_benign_space_nondigit && (a.mask.is_subset_of(b.mask) || b.mask.is_subset_of(a.mask)) {
+        return true;
+    }
     chain_len >= 2
 }
 
@@ -838,16 +866,20 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                     }
                 }
                 if let Some((end_pos, code)) = parse_unicode_or_hex_escape(&chars, i) {
-                    let m = char::from_u32(code)
-                        .map(|c| char_mask_with_case(c, case_insensitive))
-                        .unwrap_or(CharMask::ALL);
-                    let sig = if case_insensitive {
-                        char::from_u32(code)
-                            .and_then(fold_unicode_case_partner)
-                            .map(|p| format!("lit:{p}"))
-                            .unwrap_or_else(|| format!("u:{code:x}"))
-                    } else {
-                        format!("u:{code:x}")
+                    let (m, sig) = match char::from_u32(code) {
+                        Some(c) => {
+                            let norm_ch = if case_insensitive {
+                                fold_unicode_case_partner(c)
+                                    .unwrap_or_else(|| c.to_ascii_lowercase())
+                            } else {
+                                c
+                            };
+                            (
+                                char_mask_with_case(c, case_insensitive),
+                                format!("lit:{norm_ch}"),
+                            )
+                        }
+                        None => (CharMask::ALL, format!("u:{code:x}")),
                     };
                     let atom = AtomInfo {
                         sig,
@@ -864,9 +896,25 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                     last_atom = None;
                     prev_quant_states.clear();
                 } else if matches!(nxt, 'b' | 'B') {
-                    // \b and \B are zero-width assertions that can match mid-string; preserve
-                    // overlap state across them so \w+\B\w+ and [\w ]+\b[\w ]+ cannot bypass checks.
+                    // \b, \B, and Rust extended word boundaries (\b{start}, \b{end},
+                    // \b{start-half}, \b{end-half}) are zero-width assertions that can match
+                    // mid-string; preserve overlap state across them. Fail closed on any
+                    // unrecognized \b{...} or \B{...} form (Python/JS treat `{` as literal).
                     last_atom = None;
+                    if i + 2 < n && chars[i + 2] == '{' {
+                        if nxt != 'b' {
+                            return true;
+                        }
+                        let Some(end_brace) = find_char_from(&chars, i + 3, '}') else {
+                            return true;
+                        };
+                        let name: String = chars[i + 3..end_brace].iter().collect();
+                        if !matches!(name.as_str(), "start" | "end" | "start-half" | "end-half") {
+                            return true;
+                        }
+                        i = end_brace + 1;
+                        continue;
+                    }
                 } else if matches!(nxt, 'D' | 'S' | 'W') {
                     let mut m = escape_mask(nxt).unwrap_or(CharMask::ALL);
                     if case_insensitive {
@@ -894,8 +942,17 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                     record_atom_in_group(&mut group_stack, &atom);
                     last_atom = Some(atom);
                 } else if let Some(ctrl_mask) = escape_mask(nxt) {
+                    let ctrl_ch = match nxt {
+                        'a' => '\x07',
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        'f' => '\x0c',
+                        'v' => '\x0b',
+                        _ => nxt,
+                    };
                     let atom = AtomInfo {
-                        sig: format!("esc_ctrl:{nxt}"),
+                        sig: format!("lit:{ctrl_ch}"),
                         mask: ctrl_mask,
                         is_broad: false,
                         is_charclass_or_group: false,
@@ -1122,22 +1179,37 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                 {
                     return true;
                 }
-                prev_quant_states = vec![(grp_atom, 1)];
+                let next_chain = frame
+                    .outer_states
+                    .iter()
+                    .filter(|(p, _)| p.mask.intersects(grp_atom.mask))
+                    .map(|(_, c)| c + 1)
+                    .max()
+                    .unwrap_or(1);
+                if q.can_match_zero {
+                    let mut combined = frame.outer_states;
+                    if !push_quant_state(&mut combined, grp_atom, next_chain) {
+                        return true;
+                    }
+                    prev_quant_states = combined;
+                } else {
+                    prev_quant_states = vec![(grp_atom, next_chain)];
+                }
             } else if !frame.has_any_atom || frame.is_zero_width {
                 prev_quant_states = frame.outer_states;
             } else if q.is_quantifier && q.is_optional {
-                // Optional group `(...)?` / `(...){0}` can be either skipped (`outer_states`)
-                // or taken (`group_exit_states`); track both exit state sets.
+                // Optional group `(...)?` / `(...){0}` / `(...){0,1}` can be either skipped
+                // (`outer_states`) or taken (`group_exit_states`); track both exit state sets.
                 let mut combined = frame.outer_states;
                 if !merge_quant_states(&mut combined, &group_exit_states) {
                     return true;
                 }
                 prev_quant_states = combined;
-            } else if !q.is_quantifier || !q.can_repeat_gt1 {
-                // Propagate trailing quantified overlap states from all alternation branches.
-                prev_quant_states = group_exit_states;
             } else {
-                prev_quant_states.clear();
+                // Propagate trailing quantified overlap states from unquantified, `{1}`, and
+                // fixed-repeat `{2}`..`{10}` groups (inner quantifiers/alternations on
+                // `can_repeat_gt1` were already rejected above).
+                prev_quant_states = group_exit_states;
             }
             last_atom = None;
             i = q.next_pos;
@@ -1208,8 +1280,14 @@ pub fn is_unsafe_regex(pattern: &str) -> bool {
                         .map(|(_, c)| c + 1)
                         .max()
                         .unwrap_or(1);
-                    prev_quant_states = vec![(cur.clone(), next_chain)];
-                } else {
+                    if q.can_match_zero {
+                        if !push_quant_state(&mut prev_quant_states, cur.clone(), next_chain) {
+                            return true;
+                        }
+                    } else {
+                        prev_quant_states = vec![(cur.clone(), next_chain)];
+                    }
+                } else if !q.can_match_zero {
                     prev_quant_states.clear();
                 }
                 last_atom = None;
@@ -1499,5 +1577,68 @@ mod tests {
         // Safe disjoint separator & non-dotall newline patterns remain allowed
         assert!(!is_unsafe_regex(r"^[a-z]+-[a-z]+$"));
         assert!(!is_unsafe_regex(r"^\n+.+\n+$"));
+    }
+
+    #[test]
+    fn proj04_to_07_rejects_optional_quant_fixed_repeat_parser_desync_and_sig_overlap_bypasses() {
+        let bypasses = [
+            // PROJ-04: Optional unbounded/variable quantifiers (*, {0,n}) dropping prior states
+            r"[a-z]+0*[a-z]+!",
+            r"[a-z]+0{0,2}[a-z]+!",
+            r"[a-z]+(?:0)*[a-z]+!",
+            r"[a-z]+(?:0){0,3}[a-z]+!",
+            r"a+0*a+0*a+0*a+0*a+0*a+0*a+0*a+0*a+0*a+!",
+            // PROJ-05: Fixed-repeat groups {2}..{10} clearing prev_quant_states
+            r"[a-z]+(a){2}[a-z]+!",
+            r"\d+(\d){2}\d+!",
+            r"a+(a){2}a+(a){2}a+(a){2}a+(a){2}a+(a){2}a+!",
+            // PROJ-06: Braced \U{...}, Rust \b{start-half}/\b{end-half}, unbounded POSIX [:...:]
+            r"[\U{00}-\U{7f}]+a[\U{00}-\U{7f}]+b",
+            r"[a-z]+\U{61}[a-z]+!",
+            r"[\w ]+\b{start-half}[\w ]+\b{start-half}[\w ]+\b{start-half}[\w ]+!",
+            r"[a-z]+\b{end-half}[a-z]+!",
+            r"[a-z]+\b{unclosed",
+            // REV-R01: unrecognized \b{...} or any \B{...} must fail closed
+            r"\b{(a+)+}",
+            r"\B{(a+)+}",
+            r"\B{start}a+",
+            r"\b{}a+",
+            r"[[:](a+)+a:]]",
+            r"[[:bogus:]]+a[[:bogus:]]+b",
+            // PROJ-07: Inconsistent AtomInfo.sig across equivalent escapes/case scopes and subsets
+            r"\n+\x0a+!",
+            r"\x61+a+!",
+            r"(?i)\x61+\x41+!",
+            r"(?i:a+)A+!",
+            r"(?i)a+(?-i)A+!",
+            r"\w+a+!",
+            r"a+\w+!",
+            r"\d+0+!",
+            r"0+\d+!",
+            r"\s+ +!",
+            r" +\s+!",
+            r"(?i:ſ+)S+!",
+        ];
+        for pat in bypasses {
+            assert!(
+                is_unsafe_regex(pat),
+                "PROJ-04..07 ReDoS bypass must be rejected: {pat:?}"
+            );
+        }
+
+        // Benign patterns with mandatory disjoint separators or documented \s+\D+ remain allowed.
+        for safe in [
+            r"^2055\s+\D+\s\d",
+            r"^[a-z]+\s{1,4}[a-z]+$",
+            r"^[a-z]+(a-){2}[a-z]+$",
+            r"^\d+(?:-\d){2}$",
+            r"^[[:digit:]]+\s+[a\[b]+$",
+            r"^\b{start}\d+\b{end}\s+[a-z]+$",
+        ] {
+            assert!(
+                !is_unsafe_regex(safe),
+                "Legitimate pattern must remain allowed: {safe:?}"
+            );
+        }
     }
 }

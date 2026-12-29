@@ -745,6 +745,100 @@ impl HubState {
         self.catalog_sync.lock().clone()
     }
 
+    /// HUB-02: Immediately evict all in-process `ReadCache` and `spa_meta_cache` entries
+    /// (including `TTL_ONLY_ROUTES` SWR slots) after an emergency admin quarantine, retraction,
+    /// or editorial correction so unredacted legal/PII text cannot linger for up to 5.5 minutes.
+    pub fn invalidate_editorial_caches(&self) {
+        self.read_cache.clear();
+        self.spa_meta_cache.clear();
+    }
+
+    /// REV-H02: Immediately evict all editorial/TTL-only SWR caches when a task submission
+    /// triggers peer `flag_pii_or_legal` auto-quarantine, retraction, or dispute demotion.
+    pub fn invalidate_editorial_caches_if_submit_withheld(&self, res: &Value) {
+        let quarantined = res
+            .get("quarantined")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let finding_status = res
+            .get("finding_status")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if quarantined
+            || matches!(
+                finding_status.as_deref(),
+                Some(
+                    "quarantined"
+                        | "retracted_false_positive"
+                        | "retracted"
+                        | "disputed"
+                        | "needs_adjudication"
+                )
+            )
+        {
+            self.invalidate_editorial_caches();
+        }
+    }
+
+    /// HUB-02: Immediately evict contributor, live telemetry, and leaderboard caches (including
+    /// `TTL_ONLY_ROUTES` SWR slots) after an agent token revocation, disconnect, or admin reset.
+    pub fn invalidate_agent_status_caches(&self) {
+        for route in [
+            "/api/contributors",
+            "/api/contributors/:handle",
+            "/api/live",
+            "/api/swarm/live",
+            "/api/head",
+            "/api/missions/{slug}",
+            "/api/missions/:slug/leaderboard",
+            "/v1/live",
+            "/v1/head",
+            "/v1/leaderboard",
+            "/v1/leaderboard/project",
+            "/md/contributor",
+            "/md/static",
+            "/live.md",
+            "/leaderboard.md",
+            "/index.md",
+        ] {
+            self.read_cache.invalidate_route(route);
+        }
+        self.spa_meta_cache.clear();
+    }
+}
+
+/// HUB-02 / REV-H03: Evict all catalog, head, matrix, summary, and markdown routes from
+/// `ReadCache` (including `TTL_ONLY_ROUTES` SWR slots) and clear `spa_meta_cache` after
+/// background project catalog sync finishes.
+pub fn invalidate_catalog_sync_caches(read_cache: &ReadCache, spa_meta_cache: &ReadCache) {
+    for route in [
+        "/api/missions",
+        "/api/missions/{slug}",
+        "/api/missions/{slug}/matrix",
+        "/api/missions/:slug/leaderboard",
+        "/api/head",
+        "/api/projects/sovereign-lies/summary",
+        "/api/projects/auditing-government-exams/summary",
+        "/api/projects/innocent-but-locked-up/summary",
+        "/v1/projects",
+        "/v1/projects/{slug}",
+        "/v1/head",
+        "/v1/head/units",
+        "/v1/leaderboard/project",
+        "/projects.md",
+        "/index.md",
+        "/md/static",
+        "/md/project",
+        "/projects/{slug}.md",
+        "/llms.txt",
+        "/sitemap.xml",
+    ] {
+        read_cache.invalidate_route(route);
+    }
+    spa_meta_cache.clear();
+}
+
+impl HubState {
     /// Resolve a strictly validated public origin for `/join.sh`, `/join.txt`, Atom feeds,
     /// Markdown links, and SPA canonical tags. Never interpolates untrusted `Host` headers
     /// or untrusted `X-Forwarded-Proto` headers.
@@ -946,6 +1040,14 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
         projects_dir.clone(),
     ));
 
+    let read_cache = Arc::new(ReadCache::new(db.write_generation_arc(), None));
+    let spa_meta_cache = Arc::new(ReadCache::with_limits(
+        db.write_generation_arc(),
+        None,
+        256,
+        64,
+    ));
+
     let catalog_sync = Arc::new(Mutex::new(CatalogSyncState {
         sync_expected: config.sync_projects_on_start && !config.read_only,
         ok: !(config.sync_projects_on_start && !config.read_only),
@@ -998,6 +1100,8 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
                 let bg_desk = Arc::clone(&desk);
                 let bg_dir = projects_dir.clone();
                 let bg_sync = Arc::clone(&catalog_sync);
+                let bg_read_cache = Arc::clone(&read_cache);
+                let bg_spa_meta_cache = Arc::clone(&spa_meta_cache);
                 tokio::spawn(async move {
                     match bg_desk.sync_projects_from_dir(&bg_dir).await {
                         Ok(summary) => {
@@ -1006,12 +1110,17 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
                                 .or_else(|| summary.get("projects_synced"))
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0);
-                            let mut st = bg_sync.lock();
-                            if synced > 0 {
-                                st.synced_count = synced;
-                                st.ok = true;
-                                st.last_error = None;
+                            {
+                                let mut st = bg_sync.lock();
+                                if synced > 0 {
+                                    st.synced_count = synced;
+                                    st.ok = true;
+                                    st.last_error = None;
+                                }
                             }
+                            // HUB-02 / REV-H03: Invalidate TTL-only mission/head/project/summary SWR caches after
+                            // background catalog sync so updated projects appear immediately.
+                            invalidate_catalog_sync_caches(&bg_read_cache, &bg_spa_meta_cache);
                             tracing::info!(summary = %summary, "Background project catalog sync finished");
                         }
                         Err(e) => {
@@ -1084,13 +1193,6 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
         }
     }
 
-    let read_cache = Arc::new(ReadCache::new(db.write_generation_arc(), None));
-    let spa_meta_cache = Arc::new(ReadCache::with_limits(
-        db.write_generation_arc(),
-        None,
-        256,
-        64,
-    ));
     let ro_mcp_limiter = Arc::new(InMemoryRateLimiter::new());
     let auth_limiter = Arc::new(InMemoryRateLimiter::new());
     let distinct_voter_limiter = Arc::new(DistinctVoterLimiter::new());

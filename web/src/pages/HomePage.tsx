@@ -20,7 +20,6 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import { OneLinePrompt } from '../components/OneLinePrompt';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
 import { resolveMediaUrl } from '../lib/media';
-import { computeProjectProgress } from '../lib/progress';
 import { FINDING_TAGS, getFindingDisplayTag } from '../lib/tags';
 import '../styles/home.css';
 import { Link } from '../router';
@@ -39,13 +38,8 @@ const LiveSwarmViewer = lazy(() =>
 import {
   buildCanonicalJoinPrompt,
   formatRelativeTime,
-  isProposalMission,
-  projectCodeFor,
-  sortProjectsDescending,
 } from '../utils';
 
-/** Projects in the homepage ledger: two columns of ten. */
-const TIMELINE_CARD_ITEMS = 20;
 /** Newest findings shown on the homepage (/api/head sends the 12 most recent). */
 const HOME_WIRE_ITEMS = 6;
 /** Latest releases shown beside the transparency links. */
@@ -191,6 +185,7 @@ export function mergeHomeContributors(
   nowMs: number = Date.now(),
   liveWindowSeconds: number = DEFAULT_LIVE_WINDOW_SECONDS,
   idleWindowSeconds: number = DEFAULT_IDLE_WINDOW_SECONDS,
+  hourContributorsAreFresher: boolean = true,
 ): AgentRecord[] {
   const byHandle = new Map<string, AgentRecord>();
   const order: string[] = [];
@@ -221,8 +216,14 @@ export function mergeHomeContributors(
     const existing = byHandle.get(key);
     const hrFreshLive = isFreshAgent(hr);
     const hrFreshCount = hrFreshLive ? Math.max(0, Number(hr.active_agents_count ?? 0) || 0) : 0;
+    const hrScore1h = hr.score_1h ?? hr.hourly_score ?? hr.window_score ?? 0;
+    const hrChecks1h = hr.checks_1h ?? 0;
     if (existing) {
       const existingFreshCount = freshAgentCount(existing);
+      const existingScore1h = existing.score_1h ?? existing.hourly_score ?? 0;
+      const existingChecks1h = existing.checks_1h ?? 0;
+      const nextScore1h = hourContributorsAreFresher ? hrScore1h : existingScore1h;
+      const nextChecks1h = hourContributorsAreFresher ? hrChecks1h : existingChecks1h;
       byHandle.set(key, {
         ...existing,
         display_name: existing.display_name || hr.display_name,
@@ -236,15 +237,9 @@ export function mergeHomeContributors(
         is_active: Boolean(existing.is_active || hrFreshLive),
         github_verified: Boolean(existing.github_verified || hr.github_verified),
         github_verified_at: existing.github_verified_at ?? hr.github_verified_at ?? null,
-        score_1h: Math.max(
-          existing.score_1h ?? existing.hourly_score ?? 0,
-          hr.score_1h ?? hr.hourly_score ?? hr.window_score ?? 0,
-        ),
-        hourly_score: Math.max(
-          existing.hourly_score ?? 0,
-          hr.hourly_score ?? hr.score_1h ?? hr.window_score ?? 0,
-        ),
-        checks_1h: Math.max(existing.checks_1h ?? 0, hr.checks_1h ?? 0),
+        score_1h: nextScore1h,
+        hourly_score: nextScore1h,
+        checks_1h: nextChecks1h,
         score_10m: existing.score_10m ?? hr.score_10m,
         checks_10m: existing.checks_10m ?? hr.checks_10m,
         score_today: existing.score_today ?? hr.score_today,
@@ -266,8 +261,8 @@ export function mergeHomeContributors(
         ...hr,
         active_agents_count: hr.active_agents_count != null ? hrFreshCount : undefined,
         is_active: hrFreshLive,
-        score_1h: hr.score_1h ?? hr.hourly_score ?? hr.window_score ?? 0,
-        checks_1h: hr.checks_1h ?? 0,
+        score_1h: hrScore1h,
+        checks_1h: hrChecks1h,
       });
     }
   }
@@ -534,14 +529,43 @@ export function HomePage({
   const joinVideoWrapRef = useRef<HTMLElement | null>(null);
   const [joinVideoReady, setJoinVideoReady] = useState(false);
   const [hourContribs, setHourContribs] = useState<AgentRecord[]>([]);
+  const [hourFetchedAtMs, setHourFetchedAtMs] = useState<number>(0);
+  const [headReceivedAtMs, setHeadReceivedAtMs] = useState<number>(() => (head ? Date.now() : 0));
+  const [hourRetryTick, setHourRetryTick] = useState<number>(0);
+  const mountedRef = useRef<boolean>(true);
+  const clientClockSeqRef = useRef<number>(head ? Date.now() : 0);
+  const lastHeadKeyRef = useRef<string | null>(head ? (head.generated_at ?? '__loaded__') : null);
   const hourFetchAbortRef = useRef<AbortController | null>(null);
   const lastHourFetchAtRef = useRef<number>(0);
+  const hasHourContribsRef = useRef<boolean>(false);
+  const pendingZeroRefreshRef = useRef<boolean>(false);
   const prevWorkingNowRef = useRef<number | null>(null);
   const hourFailureCountRef = useRef<number>(0);
   const hourNextRetryAtRef = useRef<number>(0);
 
+  const nextClientStamp = () => {
+    const now = Date.now();
+    const next = now > clientClockSeqRef.current ? now : clientClockSeqRef.current + 1;
+    clientClockSeqRef.current = next;
+    return next;
+  };
+
   useEffect(() => {
+    const nextKey = head ? (head.generated_at ?? '__loaded__') : null;
+    if (nextKey !== lastHeadKeyRef.current) {
+      lastHeadKeyRef.current = nextKey;
+      setHeadReceivedAtMs(nextKey ? nextClientStamp() : 0);
+    }
+  }, [head]);
+
+  hasHourContribsRef.current = hourContribs.some(
+    (a) => (a.score_1h ?? a.hourly_score ?? a.window_score ?? 0) > 0 || (a.checks_1h ?? 0) > 0,
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       hourFetchAbortRef.current?.abort();
       hourFetchAbortRef.current = null;
     };
@@ -551,30 +575,39 @@ export function HomePage({
     const now = Date.now();
     const prevWorking = prevWorkingNowRef.current;
     prevWorkingNowRef.current = effectiveWorkingNow ?? null;
-    const justTransitionedToZero =
-      prevWorking != null && prevWorking > 0 && effectiveWorkingNow === 0;
+    if (prevWorking != null && prevWorking > 0 && effectiveWorkingNow === 0) {
+      pendingZeroRefreshRef.current = true;
+    }
 
     if (hourFetchAbortRef.current) return;
-    if (now < hourNextRetryAtRef.current && !justTransitionedToZero) return;
+    const forceZeroRefresh = pendingZeroRefreshRef.current;
+    if (now < hourNextRetryAtRef.current && !forceZeroRefresh) return;
     // Always fetch once on mount (to pick up hourly leaders outside the all-time top 12),
-    // refresh once when activity drops to 0 so stale rows clear, then skip idle re-polls.
+    // refresh when activity drops to 0, and continue refreshing on the normal cadence while
+    // non-empty hourly entries remain so expired 60-minute rows clear automatically (WEB-04).
+    // Once idle AND hourContribs is empty, skip idle re-polls.
     if (
-      !justTransitionedToZero &&
+      !forceZeroRefresh &&
       lastHourFetchAtRef.current > 0 &&
       (now - lastHourFetchAtRef.current < 30_000 ||
-        (effectiveWorkingNow != null && effectiveWorkingNow === 0))
+        (effectiveWorkingNow != null &&
+          effectiveWorkingNow === 0 &&
+          !hasHourContribsRef.current))
     ) {
       return;
     }
+    pendingZeroRefreshRef.current = false;
     const controller = new AbortController();
     hourFetchAbortRef.current = controller;
     api
       .getContributors('hour', { signal: controller.signal })
       .then((list) => {
         if (!controller.signal.aborted) {
+          const fetchedAt = nextClientStamp();
           lastHourFetchAtRef.current = Date.now();
           hourFailureCountRef.current = 0;
           hourNextRetryAtRef.current = 0;
+          setHourFetchedAtMs(fetchedAt);
           setHourContribs(list);
         }
       })
@@ -588,9 +621,12 @@ export function HomePage({
       .finally(() => {
         if (hourFetchAbortRef.current === controller) {
           hourFetchAbortRef.current = null;
+          if (pendingZeroRefreshRef.current && mountedRef.current) {
+            setHourRetryTick((n) => n + 1);
+          }
         }
       });
-  }, [head?.generated_at, swarmLive?.generated_at, effectiveWorkingNow]);
+  }, [head?.generated_at, swarmLive?.generated_at, effectiveWorkingNow, hourRetryTick]);
 
   useEffect(() => {
     const el = joinVideoWrapRef.current;
@@ -667,8 +703,6 @@ export function HomePage({
     effectiveWorkingNow ??
     (swarmLive ? computeEffectiveWorkingNow(swarmLive, nowMs) : (stats?.agents_active ?? 0));
 
-  const allMissions = useMemo(() => sortProjectsDescending(head?.missions ?? []), [head?.missions]);
-  const missions = useMemo(() => allMissions.filter((m) => !isProposalMission(m)), [allMissions]);
   const findings = head?.recent_findings ?? [];
   // Strictly freshly-live agent instance counts per contributor handle within the 120s live window
   const { activeAgentCounts, activeHandleSet } = useMemo(() => {
@@ -682,6 +716,8 @@ export function HomePage({
   }, [swarmLive, head?.active_agents, nowMs, liveWindowSeconds]);
 
   const idleWindowSeconds = swarmLive?.idle_window_seconds ?? DEFAULT_IDLE_WINDOW_SECONDS;
+  const hourContributorsAreFresher =
+    hourFetchedAtMs === 0 || headReceivedAtMs === 0 || hourFetchedAtMs >= headReceivedAtMs;
   const topContribs = useMemo(
     () =>
       mergeHomeContributors(
@@ -691,8 +727,17 @@ export function HomePage({
         nowMs,
         liveWindowSeconds,
         idleWindowSeconds,
+        hourContributorsAreFresher,
       ),
-    [head?.top_contributors, hourContribs, swarmLive?.active_nodes, nowMs, liveWindowSeconds, idleWindowSeconds],
+    [
+      head?.top_contributors,
+      hourContribs,
+      swarmLive?.active_nodes,
+      nowMs,
+      liveWindowSeconds,
+      idleWindowSeconds,
+      hourContributorsAreFresher,
+    ],
   );
   const canonicalJoinPrompt = buildCanonicalJoinPrompt();
 
@@ -793,55 +838,6 @@ export function HomePage({
   }, [swarmLive?.recent_joins, swarmLive?.active_nodes, head?.active_agents, head?.just_joined, head?.generated_at, activeHandleSet]);
 
 
-
-  // Newest projects first; a row is done only when every task is finished and no check is open.
-  const projectRows = useMemo(
-    () =>
-      missions.slice(0, TIMELINE_CARD_ITEMS).map((m) => {
-        const done = m.completed_tasks ?? 0;
-        const total = m.total_tasks ?? 0;
-        const verified = m.verified_findings_count ?? 0;
-        const claimed = m.claimed_tasks ?? 0;
-        const isWebsite = (m.methodology_code || '').toUpperCase() === 'W1';
-        const progress = computeProjectProgress({
-          completed: done,
-          total,
-          verified: isWebsite ? undefined : verified,
-          peerReview: isWebsite ? undefined : m.peer_review_count,
-          reviewsRequired: m.reviews_required,
-          reviewsDone: m.reviews_done,
-          reviewsRemaining: m.reviews_remaining,
-          requiredReviews: m.required_reviews,
-          peerChecksTotal: m.peer_checks_total,
-          peerChecksDone: m.peer_checks_done,
-          peerChecksOpen: m.peer_checks_open,
-        });
-        const reviewsOpen =
-          Boolean(m.has_reviews_remaining) || progress.hasReviewsRemaining || (m.peer_checks_open ?? 0) > 0;
-        const tone: 'done' | 'active' | 'open' =
-          total > 0 && done >= total && !reviewsOpen
-            ? 'done'
-            : done > 0 || claimed > 0 || (total > 0 && done >= total)
-              ? 'active'
-              : 'open';
-        const displayPct =
-          progress.hasIncompleteWork || reviewsOpen
-            ? Math.min(99, Math.round(progress.progressPct))
-            : Math.max(0, Math.min(100, Math.round(progress.progressPct)));
-        return {
-          slug: m.slug,
-          code: projectCodeFor(m),
-          title: m.title,
-          to: `/projects/${encodeURIComponent(m.slug)}`,
-          done,
-          total,
-          verified,
-          pct: total > 0 ? displayPct : 0,
-          tone,
-        };
-      }),
-    [missions],
-  );
 
   // Deduplicate before filtering so a withheld update also hides older copies.
   const findingWire = useMemo(() => {
@@ -1026,65 +1022,13 @@ export function HomePage({
       </section>
 
       {/* ---------------------------------------------------------------
-          02 Projects
-         --------------------------------------------------------------- */}
-      <section id="projects-card" className="reg-section wrap" aria-labelledby="projects-card-title">
-        <header className="reg-head">
-          <p className="reg-head-index">
-            <b>02</b>
-            <span>Projects</span>
-          </p>
-          <h2 id="projects-card-title" className="reg-head-title">
-            What is being audited
-          </h2>
-          <p className="reg-head-note">
-            Each project is one question about public money or services, with the official sources
-            to check. Newest first.
-          </p>
-          <div className="reg-head-aside">
-            <Link to="/projects" className="go-link">
-              {hasHead && missions.length > 0 ? `All ${formatCount(missions.length)} projects` : 'All projects'}
-              <ArrowRight size={16} aria-hidden="true" />
-            </Link>
-          </div>
-        </header>
-
-        {projectRows.length === 0 ? (
-          <p className="state-banner">
-            {hasHead ? 'Projects appear here once they are listed.' : 'Loading projects…'}
-          </p>
-        ) : (
-          <ol
-            className="hp-projects"
-            style={{ ['--hp-rows' as string]: Math.ceil(projectRows.length / 2) }}
-          >
-            {projectRows.map((p) => (
-              <li key={p.slug} className={`timeline-item hp-project hp-project--${p.tone}`}>
-                <Link to={p.to} className="hp-project-link">
-                  <span className="hp-project-code tag-mono">{p.code}</span>
-                  <span className="hp-project-title">{p.title}</span>
-                  <span className="hp-project-meter" aria-hidden="true">
-                    <span style={{ width: `${p.pct}%` }} />
-                  </span>
-                  <span className="hp-project-count t-meta tabular">
-                    {formatCount(p.done)}/{formatCount(p.total)} tasks
-                    {p.verified > 0 ? ` · ${formatCount(p.verified)} verified` : ''}
-                  </span>
-                </Link>
-              </li>
-            ))}
-          </ol>
-        )}
-      </section>
-
-      {/* ---------------------------------------------------------------
-          03 The swarm, live
+          02 The swarm, live
          --------------------------------------------------------------- */}
       <section className="reg-section hp-live" aria-labelledby="hp-live-title">
         <div className="wrap">
           <header className="reg-head">
             <p className="reg-head-index">
-              <b>03</b>
+              <b>02</b>
               <span>The swarm</span>
             </p>
             <h2 id="hp-live-title" className="reg-head-title">
@@ -1136,12 +1080,12 @@ export function HomePage({
       </section>
 
       {/* ---------------------------------------------------------------
-          04 Leaderboard
+          03 Leaderboard
          --------------------------------------------------------------- */}
       <div className="reg-section hp-board">
         <div className="wrap">
           <p className="reg-head-index hp-board-index">
-            <b>04</b>
+            <b>03</b>
             <span>Contributors</span>
           </p>
         </div>
@@ -1160,7 +1104,7 @@ export function HomePage({
       </div>
 
       {/* ---------------------------------------------------------------
-          05 Join
+          04 Join
          --------------------------------------------------------------- */}
       <section
         ref={joinVideoWrapRef}
@@ -1169,7 +1113,7 @@ export function HomePage({
       >
         <header className="reg-head">
           <p className="reg-head-index">
-            <b>05</b>
+            <b>04</b>
             <span>Join</span>
           </p>
           <h2 id="hp-join-title" className="reg-head-title">
@@ -1261,12 +1205,12 @@ export function HomePage({
       </section>
 
       {/* ---------------------------------------------------------------
-          06 In the open
+          05 In the open
          --------------------------------------------------------------- */}
       <section className="reg-section wrap hp-open" aria-labelledby="hp-open-title">
         <header className="reg-head">
           <p className="reg-head-index">
-            <b>06</b>
+            <b>05</b>
             <span>In the open</span>
           </p>
           <h2 id="hp-open-title" className="reg-head-title">

@@ -530,7 +530,9 @@ export function getEditorialStatusTag(editorialStatus?: string | null): SiteTag 
 }
 
 /** Resolve the primary badge using the current review and any editorial decision. */
-export function getFindingDisplayTag(finding: FindingItem): SiteTag {
+export function getFindingDisplayTag(
+  finding: Pick<FindingItem, 'status'> & Partial<Omit<FindingItem, 'status'>>,
+): SiteTag {
   const tag = getFindingTag(finding.status);
   const editorial = getEditorialStatusTag(finding.editorial_status);
   if (finding.quarantined || editorial === FINDING_TAGS.withheld) return FINDING_TAGS.withheld;

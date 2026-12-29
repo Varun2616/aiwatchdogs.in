@@ -107,11 +107,11 @@ pub use decompress::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_ZIP_MEMBERS,
 };
 pub use formats::{
-    check_xml_safe, extract_html_visible_text, extract_pdf_pages_pure_rust,
-    extract_pdf_pages_with_fallback, infer_format, is_access_denied_block_page, parse_csv_bytes,
-    parse_html_bytes, parse_json_bytes, parse_jsonl_bytes, parse_xlsx_bytes,
-    resolve_xlsx_rel_target, PdfPage, DEFAULT_MAX_PARSE_ROWS, DEFAULT_MAX_PDF_CHARS,
-    DEFAULT_MAX_PDF_PAGES, DEFAULT_MAX_SHARED_STRINGS,
+    audit_pdf_for_scan_render, check_xml_safe, extract_html_visible_text,
+    extract_pdf_pages_pure_rust, extract_pdf_pages_with_fallback, infer_format,
+    is_access_denied_block_page, parse_csv_bytes, parse_html_bytes, parse_json_bytes,
+    parse_jsonl_bytes, parse_xlsx_bytes, resolve_xlsx_rel_target, PdfPage, DEFAULT_MAX_PARSE_ROWS,
+    DEFAULT_MAX_PDF_CHARS, DEFAULT_MAX_PDF_PAGES, DEFAULT_MAX_SHARED_STRINGS,
 };
 pub use http::{
     check_robots_permission, fetch_url, fetch_url_with_validator, polite_wait,
@@ -120,8 +120,9 @@ pub use http::{
     USER_AGENT,
 };
 pub use loader::{
-    load_dataset, load_dataset_from_bytes, normalize_company_name, LoadDatasetOptions,
-    DEFAULT_CACHE_TTL_SECONDS,
+    load_dataset, load_dataset_from_bytes, load_dataset_from_staged_bytes, normalize_company_name,
+    read_pinned_cached_artifact, read_pinned_cached_artifact_bytes, LoadDatasetOptions,
+    PinnedCachedArtifact, DEFAULT_CACHE_TTL_SECONDS,
 };
 pub use ocds::{
     flatten_ocds_release, infer_ocds_jurisdiction, is_ocds_flat_row, looks_like_ocds_release,

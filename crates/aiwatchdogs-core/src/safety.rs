@@ -525,7 +525,7 @@ fn upi_context_re() -> &'static Regex {
 fn email_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
+        Regex::new(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
             .expect("valid email_re")
     })
 }
@@ -568,7 +568,7 @@ fn phone_bare_re() -> &'static Regex {
 fn phone_bare_split_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        let sep = r"[\s\-\u2010-\u2015]";
+        let sep = r"(?:\r\n|[\s\-\u2010-\u2015])";
         let pat = format!(
             r"([6-9]\d{{4}}{sep}\d{{5}}|[6-9]\d{{2}}{sep}\d{{3}}{sep}\d{{4}}|[6-9]\d{{3}}{sep}\d{{3}}{sep}\d{{3}}|[6-9]\d{{2}}\.\d{{3}}\.\d{{4}}|[6-9]\d{{3}}\.\d{{3}}\.\d{{3}}|[6-9]\d{{4}}\.\d{{5}})"
         );
@@ -1014,6 +1014,9 @@ fn is_statistical_table_digits(
     is_phone_cue: bool,
 ) -> bool {
     if !matched.chars().any(char::is_whitespace)
+        || matched.contains([
+            '\n', '\r', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ])
         || matched.chars().any(|c| AADHAAR_NONSPACE_SEPS.contains(&c))
     {
         return false;
@@ -1390,8 +1393,15 @@ fn aadhaar_spans(
         } else {
             ""
         };
+        let orig_text = text.get(orig_s..orig_e).unwrap_or("");
         if span_text.is_empty()
             || !span_text.chars().any(char::is_whitespace)
+            || span_text.contains([
+                '\n', '\r', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+            ])
+            || orig_text.contains([
+                '\n', '\r', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+            ])
             || span_text
                 .chars()
                 .any(|c| AADHAAR_NONSPACE_SEPS.contains(&c))
@@ -1402,6 +1412,10 @@ fn aadhaar_spans(
         let nl = newlines.partition_point(|&i| i < ks);
         let line_start = if nl > 0 { newlines[nl - 1] + 1 } else { 0 };
         let nl_end = newlines.partition_point(|&i| i < ke);
+        if nl != nl_end {
+            redact.insert((orig_s, orig_e));
+            continue;
+        }
         let line_end = if nl_end < newlines.len() {
             newlines[nl_end]
         } else {
@@ -5528,6 +5542,67 @@ mod tests {
                 out.contains("[REDACTED_AADHAAR]") && tags.iter().any(|t| t == "aadhaar"),
                 "expected Aadhaar redaction for {sensitive:?}, got {out:?} ({tags:?})"
             );
+        }
+    }
+
+    #[test]
+    fn core03_multiline_aadhaar_and_phone_never_exempt_as_single_table_row() {
+        for aadhaar_case in [
+            "Row 1 10 20 2345\n6789\n0124 30",
+            "Row 1 10 20 2345\r\n6789\r\n0124 30",
+        ] {
+            let (out, tags) = scrub_pii_with_tags(aadhaar_case);
+            assert!(
+                out.contains("[REDACTED_AADHAAR]") && tags.iter().any(|t| t == "aadhaar"),
+                "CORE-03 leaked multi-line Aadhaar on {aadhaar_case:?} -> {out:?} ({tags:?})"
+            );
+            assert!(!out.contains("6789"), "leaked middle digits: {out:?}");
+        }
+
+        for phone_case in [
+            "Record 10 20 98765\n43210 30 40",
+            "Record 10 20 98765\r\n43210 30 40",
+        ] {
+            let (out, tags) = scrub_pii_with_tags(phone_case);
+            assert!(
+                out.contains("[REDACTED_PHONE]") && tags.iter().any(|t| t == "phone"),
+                "CORE-03 leaked multi-line phone on {phone_case:?} -> {out:?} ({tags:?})"
+            );
+            assert!(
+                !out.contains("98765") && !out.contains("43210"),
+                "leaked phone digits: {out:?}"
+            );
+        }
+
+        // Single-row statistical tables remain exempt
+        let single_row = "Row 1 10 20 2345 6789 0124 30 40";
+        let (out_row, tags_row) = scrub_pii_with_tags(single_row);
+        assert_eq!(out_row, single_row);
+        assert!(tags_row.is_empty());
+    }
+
+    #[test]
+    fn core04_glued_long_prefix_email_is_scrubbed() {
+        let glued =
+            "2025-01-01-Notice-Inviting-Tender-Executive-Engineer-PWD.rahul.sharma@gmail.com";
+        assert!(
+            contains_pii(glued),
+            "CORE-04 contains_pii missed glued email"
+        );
+        let (out, tags) = scrub_pii_with_tags(glued);
+        assert_eq!(out, "[REDACTED_EMAIL]");
+        assert!(tags.iter().any(|t| t == "email"), "tags={tags:?}");
+
+        let very_long_glued = format!("{}.citizen@example.org", "a-".repeat(150));
+        let (out_long, tags_long) = scrub_pii_with_tags(&very_long_glued);
+        assert_eq!(out_long, "[REDACTED_EMAIL]");
+        assert!(tags_long.iter().any(|t| t == "email"));
+
+        // Official role emails remain preserved
+        for official in ["cpio@nic.in", "pio@education.gov.in"] {
+            let (o, t) = scrub_pii_with_tags(official);
+            assert_eq!(o, official);
+            assert!(t.is_empty());
         }
     }
 }

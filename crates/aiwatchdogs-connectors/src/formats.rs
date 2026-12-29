@@ -9010,299 +9010,1042 @@ fn audit_pdf_before_pdftotext(
     max_pdf_pages: usize,
     max_decompress_bytes: usize,
 ) -> Result<(), ConnectorError> {
-    let (doc, load_decompressed_bytes) =
-        match load_pdf_document_bounded(raw_bytes, source_ref, max_decompress_bytes) {
-            Ok(loaded) => loaded,
-            Err(ConnectorError::PdfLimitExceeded(msg)) => {
-                return Err(ConnectorError::PdfLimitExceeded(msg));
-            }
-            Err(ConnectorError::Parse(_)) => {
-                // Even if lopdf cannot parse a malformed/repaired xref structure that Poppler
-                // might still try to repair, bound cumulative raw-stream decompression first.
-                let _ = audit_raw_pdf_streams_bounded(
-                    raw_bytes,
-                    source_ref,
-                    max_decompress_bytes,
-                    false,
-                )?;
-                return Ok(());
-            }
-            Err(other) => return Err(other),
-        };
+    audit_pdf_before_pdftotext_inner(
+        raw_bytes,
+        source_ref,
+        max_pdf_pages,
+        max_decompress_bytes,
+        false,
+    )?;
+    Ok(())
+}
 
-    let pages_map = doc.get_pages();
-    let num_pages = pages_map.len();
-    if num_pages > max_pdf_pages {
-        return Err(ConnectorError::PdfLimitExceeded(format!(
-            "PDF document {source_ref} has {num_pages} pages, exceeding cap of {max_pdf_pages} pages."
-        )));
-    }
-
-    let mut remaining = max_decompress_bytes.saturating_sub(load_decompressed_bytes);
-    let mut cached_stream_sizes: HashMap<PdfObjectId, usize> = HashMap::new();
-    let mut cached_stream_do_targets: HashMap<PdfObjectId, Vec<Vec<u8>>> = HashMap::new();
-    let mut seen_fonts: HashSet<usize> = HashSet::new();
-    let mut inline_tounicode_sizes: HashMap<usize, usize> = HashMap::new();
-
-    let charge_indirect_stream = |stream_id: PdfObjectId,
-                                  remaining: &mut usize,
-                                  cached_stream_sizes: &mut HashMap<PdfObjectId, usize>|
-     -> Result<(), ConnectorError> {
-        if let Some(&sz) = cached_stream_sizes.get(&stream_id) {
-            if sz > *remaining {
-                return Err(ConnectorError::PdfLimitExceeded(format!(
-                    "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
-                )));
-            }
-            *remaining = remaining.saturating_sub(sz);
-            return Ok(());
+fn audit_pdf_before_pdftotext_inner(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    max_pdf_pages: usize,
+    max_decompress_bytes: usize,
+    fail_closed_on_parse: bool,
+) -> Result<Option<PdfDocument>, ConnectorError> {
+    let (doc, load_decompressed_bytes) = match load_pdf_document_bounded(
+        raw_bytes,
+        source_ref,
+        max_decompress_bytes,
+    ) {
+        Ok(loaded) => loaded,
+        Err(ConnectorError::PdfLimitExceeded(msg)) => {
+            return Err(ConnectorError::PdfLimitExceeded(msg));
         }
-        let Ok(PdfObject::Stream(stream)) = doc.get_object(stream_id) else {
-            return Ok(());
-        };
-        if !stream.is_compressed() {
-            cached_stream_sizes.insert(stream_id, 0);
-            return Ok(());
+        Err(ConnectorError::Parse(msg)) => {
+            if fail_closed_on_parse {
+                return Err(ConnectorError::Parse(format!(
+                        "PDF document {source_ref} failed strict structural parse for scan render ({msg}); refusing pdftoppm."
+                    )));
+            }
+            // Even if lopdf cannot parse a malformed/repaired xref structure that Poppler
+            // might still try to repair, bound cumulative raw-stream decompression first.
+            let _ =
+                audit_raw_pdf_streams_bounded(raw_bytes, source_ref, max_decompress_bytes, false)?;
+            return Ok(None);
         }
-        let decoded = decompress_stream_for_audit(
-            stream,
-            &doc,
-            *remaining,
-            source_ref,
-            max_decompress_bytes,
-        )?;
-        let len = decoded.len();
-        *remaining = remaining.saturating_sub(len);
-        cached_stream_sizes.insert(stream_id, len);
-        Ok(())
+        Err(other) => return Err(other),
     };
 
-    let charge_font_cmaps = |font: &PdfDictionary,
-                             remaining: &mut usize,
-                             cached_stream_sizes: &mut HashMap<PdfObjectId, usize>,
-                             inline_tounicode_sizes: &mut HashMap<usize, usize>|
-     -> Result<(), ConnectorError> {
-        let cmaps = font_cmap_streams_for_pdftotext(font, &doc).map_err(|reason| {
+    {
+        let pages_map = doc.get_pages();
+        let num_pages = pages_map.len();
+        if num_pages > max_pdf_pages {
+            return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} has {num_pages} pages, exceeding cap of {max_pdf_pages} pages."
+        )));
+        }
+
+        let mut remaining = max_decompress_bytes.saturating_sub(load_decompressed_bytes);
+        let mut cached_stream_sizes: HashMap<PdfObjectId, usize> = HashMap::new();
+        let mut cached_stream_do_targets: HashMap<PdfObjectId, Vec<Vec<u8>>> = HashMap::new();
+        let mut seen_fonts: HashSet<usize> = HashSet::new();
+        let mut inline_tounicode_sizes: HashMap<usize, usize> = HashMap::new();
+
+        let charge_indirect_stream = |stream_id: PdfObjectId,
+                                      remaining: &mut usize,
+                                      cached_stream_sizes: &mut HashMap<PdfObjectId, usize>|
+         -> Result<(), ConnectorError> {
+            if let Some(&sz) = cached_stream_sizes.get(&stream_id) {
+                if sz > *remaining {
+                    return Err(ConnectorError::PdfLimitExceeded(format!(
+                    "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                )));
+                }
+                *remaining = remaining.saturating_sub(sz);
+                return Ok(());
+            }
+            let Ok(PdfObject::Stream(stream)) = doc.get_object(stream_id) else {
+                return Ok(());
+            };
+            if !stream.is_compressed() {
+                cached_stream_sizes.insert(stream_id, 0);
+                return Ok(());
+            }
+            let decoded = decompress_stream_for_audit(
+                stream,
+                &doc,
+                *remaining,
+                source_ref,
+                max_decompress_bytes,
+            )?;
+            let len = decoded.len();
+            *remaining = remaining.saturating_sub(len);
+            cached_stream_sizes.insert(stream_id, len);
+            Ok(())
+        };
+
+        let charge_font_cmaps = |font: &PdfDictionary,
+                                 remaining: &mut usize,
+                                 cached_stream_sizes: &mut HashMap<PdfObjectId, usize>,
+                                 inline_tounicode_sizes: &mut HashMap<usize, usize>|
+         -> Result<(), ConnectorError> {
+            let cmaps = font_cmap_streams_for_pdftotext(font, &doc).map_err(|reason| {
             ConnectorError::PdfLimitExceeded(format!(
                 "PDF document {source_ref} font CMap reference invalid ({reason}); refusing pdftotext."
             ))
         })?;
-        for (tu_id_opt, tu_stream) in cmaps {
-            match tu_id_opt {
-                Some(tu_id) => {
-                    charge_indirect_stream(tu_id, remaining, cached_stream_sizes)?;
-                }
-                None if tu_stream.is_compressed() => {
-                    let stream_ptr = std::ptr::from_ref(tu_stream) as usize;
-                    let sz = if let Some(&cached_sz) = inline_tounicode_sizes.get(&stream_ptr) {
-                        cached_sz
-                    } else {
-                        let decoded = decompress_stream_for_audit(
-                            tu_stream,
-                            &doc,
-                            *remaining,
-                            source_ref,
-                            max_decompress_bytes,
-                        )?;
-                        let len = decoded.len();
-                        inline_tounicode_sizes.insert(stream_ptr, len);
-                        len
-                    };
-                    if sz > *remaining {
-                        return Err(ConnectorError::PdfLimitExceeded(format!(
+            for (tu_id_opt, tu_stream) in cmaps {
+                match tu_id_opt {
+                    Some(tu_id) => {
+                        charge_indirect_stream(tu_id, remaining, cached_stream_sizes)?;
+                    }
+                    None if tu_stream.is_compressed() => {
+                        let stream_ptr = std::ptr::from_ref(tu_stream) as usize;
+                        let sz = if let Some(&cached_sz) = inline_tounicode_sizes.get(&stream_ptr) {
+                            cached_sz
+                        } else {
+                            let decoded = decompress_stream_for_audit(
+                                tu_stream,
+                                &doc,
+                                *remaining,
+                                source_ref,
+                                max_decompress_bytes,
+                            )?;
+                            let len = decoded.len();
+                            inline_tounicode_sizes.insert(stream_ptr, len);
+                            len
+                        };
+                        if sz > *remaining {
+                            return Err(ConnectorError::PdfLimitExceeded(format!(
                             "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
                         )));
+                        }
+                        *remaining = remaining.saturating_sub(sz);
                     }
-                    *remaining = remaining.saturating_sub(sz);
+                    None => {}
                 }
-                None => {}
             }
-        }
-        Ok(())
-    };
-
-    let mut form_do_audit = FormDoAuditState {
-        doc: &doc,
-        source_ref,
-        max_decompress_bytes,
-        remaining: &mut remaining,
-        cached_stream_sizes: &mut cached_stream_sizes,
-        inline_tounicode_sizes: &mut inline_tounicode_sizes,
-        seen_fonts: &mut seen_fonts,
-        cached_forms: HashMap::new(),
-        active_stack: Vec::new(),
-        total_do_invocations: 0,
-    };
-
-    // 1. Audit page `/Contents`, Form XObject `Do` chains (including Form-scoped fonts),
-    //    and page font `/ToUnicode` (plus custom CMap `/Encoding`) streams regardless of
-    //    `/Encoding` name and without `/Subtype /Image` exemptions.
-    for &page_id in pages_map.values() {
-        let content_ids = doc.get_page_contents(page_id);
-        let page_xobjects = page_xobject_map(&doc, page_id);
-        let page_do_targets: Vec<Vec<u8>> = if content_ids.len() == 1 {
-            let content_id = content_ids[0];
-            if let Some(&sz) = form_do_audit.cached_stream_sizes.get(&content_id) {
-                if sz > *form_do_audit.remaining {
-                    return Err(ConnectorError::PdfLimitExceeded(format!(
-                        "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
-                    )));
-                }
-                *form_do_audit.remaining = form_do_audit.remaining.saturating_sub(sz);
-                cached_stream_do_targets
-                    .get(&content_id)
-                    .cloned()
-                    .unwrap_or_default()
-            } else if let Ok(PdfObject::Stream(stream)) = doc.get_object(content_id) {
-                let is_comp = stream.is_compressed();
-                let decoded = decompress_stream_for_audit(
-                    stream,
-                    &doc,
-                    *form_do_audit.remaining,
-                    source_ref,
-                    max_decompress_bytes,
-                )?;
-                let charge_sz = if is_comp { decoded.len() } else { 0 };
-                *form_do_audit.remaining = form_do_audit.remaining.saturating_sub(charge_sz);
-                form_do_audit
-                    .cached_stream_sizes
-                    .insert(content_id, charge_sz);
-                let targets = extract_do_xobject_names(&decoded);
-                cached_stream_do_targets.insert(content_id, targets.clone());
-                targets
-            } else {
-                Vec::new()
-            }
-        } else if content_ids.len() > 1 {
-            let mut combined = Vec::new();
-            for content_id in content_ids {
-                let Ok(PdfObject::Stream(stream)) = doc.get_object(content_id) else {
-                    continue;
-                };
-                let is_comp = stream.is_compressed();
-                let decoded = decompress_stream_for_audit(
-                    stream,
-                    &doc,
-                    *form_do_audit.remaining,
-                    source_ref,
-                    max_decompress_bytes,
-                )?;
-                let charge_sz = if is_comp { decoded.len() } else { 0 };
-                *form_do_audit.remaining = form_do_audit.remaining.saturating_sub(charge_sz);
-                form_do_audit
-                    .cached_stream_sizes
-                    .entry(content_id)
-                    .or_insert(charge_sz);
-                if combined
-                    .len()
-                    .saturating_add(decoded.len())
-                    .saturating_add(1)
-                    > max_decompress_bytes
-                {
-                    return Err(ConnectorError::PdfLimitExceeded(format!(
-                        "PDF document {source_ref} page contents exceeded cap of {max_decompress_bytes} bytes."
-                    )));
-                }
-                if !combined.is_empty() {
-                    combined.push(b'\n');
-                }
-                combined.extend_from_slice(&decoded);
-            }
-            extract_do_xobject_names(&combined)
-        } else if let Ok(page_dict) = doc.get_dictionary(page_id) {
-            if let Ok(PdfObject::Stream(inline_stream)) = page_dict.get(b"Contents") {
-                let is_comp = inline_stream.is_compressed();
-                let decoded = decompress_stream_for_audit(
-                    inline_stream,
-                    &doc,
-                    *form_do_audit.remaining,
-                    source_ref,
-                    max_decompress_bytes,
-                )?;
-                if is_comp {
-                    *form_do_audit.remaining =
-                        form_do_audit.remaining.saturating_sub(decoded.len());
-                }
-                extract_do_xobject_names(&decoded)
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
+            Ok(())
         };
 
-        if !page_do_targets.is_empty() {
-            form_do_audit.audit_targets(&page_do_targets, &page_xobjects, &page_xobjects)?;
-        }
+        let mut form_do_audit = FormDoAuditState {
+            doc: &doc,
+            source_ref,
+            max_decompress_bytes,
+            remaining: &mut remaining,
+            cached_stream_sizes: &mut cached_stream_sizes,
+            inline_tounicode_sizes: &mut inline_tounicode_sizes,
+            seen_fonts: &mut seen_fonts,
+            cached_forms: HashMap::new(),
+            active_stack: Vec::new(),
+            total_do_invocations: 0,
+        };
 
-        let mut page_font_list: Vec<&PdfDictionary> = Vec::new();
-        if let Ok(page_fonts) = doc.get_page_fonts(page_id) {
-            page_font_list.extend(page_fonts.into_values());
-        }
-        if let Ok((inline_res, res_ids)) = doc.get_page_resources(page_id) {
-            if let Some(res_dict) = inline_res {
-                collect_fonts_from_resources(res_dict, &doc, &mut page_font_list);
+        // 1. Audit page `/Contents`, Form XObject `Do` chains (including Form-scoped fonts),
+        //    and page font `/ToUnicode` (plus custom CMap `/Encoding`) streams regardless of
+        //    `/Encoding` name and without `/Subtype /Image` exemptions.
+        for &page_id in pages_map.values() {
+            let content_ids = doc.get_page_contents(page_id);
+            let page_xobjects = page_xobject_map(&doc, page_id);
+            let page_do_targets: Vec<Vec<u8>> = if content_ids.len() == 1 {
+                let content_id = content_ids[0];
+                if let Some(&sz) = form_do_audit.cached_stream_sizes.get(&content_id) {
+                    if sz > *form_do_audit.remaining {
+                        return Err(ConnectorError::PdfLimitExceeded(format!(
+                        "PDF document {source_ref} exceeded cumulative decompression cap of {max_decompress_bytes} bytes."
+                    )));
+                    }
+                    *form_do_audit.remaining = form_do_audit.remaining.saturating_sub(sz);
+                    cached_stream_do_targets
+                        .get(&content_id)
+                        .cloned()
+                        .unwrap_or_default()
+                } else if let Ok(PdfObject::Stream(stream)) = doc.get_object(content_id) {
+                    let is_comp = stream.is_compressed();
+                    let decoded = decompress_stream_for_audit(
+                        stream,
+                        &doc,
+                        *form_do_audit.remaining,
+                        source_ref,
+                        max_decompress_bytes,
+                    )?;
+                    let charge_sz = if is_comp { decoded.len() } else { 0 };
+                    *form_do_audit.remaining = form_do_audit.remaining.saturating_sub(charge_sz);
+                    form_do_audit
+                        .cached_stream_sizes
+                        .insert(content_id, charge_sz);
+                    let targets = extract_do_xobject_names(&decoded);
+                    cached_stream_do_targets.insert(content_id, targets.clone());
+                    targets
+                } else {
+                    Vec::new()
+                }
+            } else if content_ids.len() > 1 {
+                let mut combined = Vec::new();
+                for content_id in content_ids {
+                    let Ok(PdfObject::Stream(stream)) = doc.get_object(content_id) else {
+                        continue;
+                    };
+                    let is_comp = stream.is_compressed();
+                    let decoded = decompress_stream_for_audit(
+                        stream,
+                        &doc,
+                        *form_do_audit.remaining,
+                        source_ref,
+                        max_decompress_bytes,
+                    )?;
+                    let charge_sz = if is_comp { decoded.len() } else { 0 };
+                    *form_do_audit.remaining = form_do_audit.remaining.saturating_sub(charge_sz);
+                    form_do_audit
+                        .cached_stream_sizes
+                        .entry(content_id)
+                        .or_insert(charge_sz);
+                    if combined
+                        .len()
+                        .saturating_add(decoded.len())
+                        .saturating_add(1)
+                        > max_decompress_bytes
+                    {
+                        return Err(ConnectorError::PdfLimitExceeded(format!(
+                        "PDF document {source_ref} page contents exceeded cap of {max_decompress_bytes} bytes."
+                    )));
+                    }
+                    if !combined.is_empty() {
+                        combined.push(b'\n');
+                    }
+                    combined.extend_from_slice(&decoded);
+                }
+                extract_do_xobject_names(&combined)
+            } else if let Ok(page_dict) = doc.get_dictionary(page_id) {
+                if let Ok(PdfObject::Stream(inline_stream)) = page_dict.get(b"Contents") {
+                    let is_comp = inline_stream.is_compressed();
+                    let decoded = decompress_stream_for_audit(
+                        inline_stream,
+                        &doc,
+                        *form_do_audit.remaining,
+                        source_ref,
+                        max_decompress_bytes,
+                    )?;
+                    if is_comp {
+                        *form_do_audit.remaining =
+                            form_do_audit.remaining.saturating_sub(decoded.len());
+                    }
+                    extract_do_xobject_names(&decoded)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            if !page_do_targets.is_empty() {
+                form_do_audit.audit_targets(&page_do_targets, &page_xobjects, &page_xobjects)?;
             }
-            for res_id in res_ids {
-                if let Ok(res_dict) = doc.get_dictionary(res_id) {
+
+            let mut page_font_list: Vec<&PdfDictionary> = Vec::new();
+            if let Ok(page_fonts) = doc.get_page_fonts(page_id) {
+                page_font_list.extend(page_fonts.into_values());
+            }
+            if let Ok((inline_res, res_ids)) = doc.get_page_resources(page_id) {
+                if let Some(res_dict) = inline_res {
                     collect_fonts_from_resources(res_dict, &doc, &mut page_font_list);
                 }
+                for res_id in res_ids {
+                    if let Ok(res_dict) = doc.get_dictionary(res_id) {
+                        collect_fonts_from_resources(res_dict, &doc, &mut page_font_list);
+                    }
+                }
+            }
+            for font in page_font_list {
+                let font_ptr = std::ptr::from_ref(font) as usize;
+                if !form_do_audit.seen_fonts.insert(font_ptr) {
+                    continue;
+                }
+                charge_font_cmaps(
+                    font,
+                    form_do_audit.remaining,
+                    form_do_audit.cached_stream_sizes,
+                    form_do_audit.inline_tounicode_sizes,
+                )?;
             }
         }
-        for font in page_font_list {
+
+        drop(form_do_audit);
+
+        // 2. Audit any remaining font/dictionary `/ToUnicode` (or stream-valued `/Encoding`) streams
+        //    anywhere in `doc.objects` (e.g. Form XObjects, Patterns, Annotation `/AP` streams)
+        //    regardless of `/Encoding` and without `/Subtype /Image` exemption.
+        let mut extra_font_dicts: Vec<&PdfDictionary> = Vec::new();
+        for obj in doc.objects.values() {
+            collect_dicts_with_tounicode(obj, 0, &mut extra_font_dicts);
+        }
+        for font in extra_font_dicts {
             let font_ptr = std::ptr::from_ref(font) as usize;
-            if !form_do_audit.seen_fonts.insert(font_ptr) {
+            if !seen_fonts.insert(font_ptr) {
                 continue;
             }
             charge_font_cmaps(
                 font,
-                form_do_audit.remaining,
-                form_do_audit.cached_stream_sizes,
-                form_do_audit.inline_tounicode_sizes,
+                &mut remaining,
+                &mut cached_stream_sizes,
+                &mut inline_tounicode_sizes,
+            )?;
+        }
+
+        // 3. Audit remaining non-Image compressed streams in `doc.objects` (e.g., unreferenced
+        //    `/Subtype /Form` XObjects, `/Metadata`, font programs) without double-counting streams
+        //    already charged above or during document load.
+        for (&obj_id, obj) in &doc.objects {
+            if cached_stream_sizes.contains_key(&obj_id) {
+                continue;
+            }
+            let PdfObject::Stream(stream) = obj else {
+                continue;
+            };
+            if !stream.is_compressed()
+                || stream.dict.has_type(b"XRef")
+                || stream.dict.has_type(b"ObjStm")
+                || is_image_stream(stream, &doc)
+            {
+                continue;
+            }
+            charge_indirect_stream(obj_id, &mut remaining, &mut cached_stream_sizes)?;
+        }
+    }
+
+    Ok(Some(doc))
+}
+
+const MAX_RENDER_PAGE_DIMENSION_PX: f64 = 16_384.0;
+const MAX_RENDER_PAGE_PIXELS: f64 = 64_000_000.0;
+const MAX_RENDER_IMAGE_DIMENSION_PX: u64 = 32_768;
+const MAX_RENDER_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_RENDER_IMAGE_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
+
+fn pdf_number_as_f64(obj: &PdfObject, doc: &PdfDocument) -> Option<f64> {
+    match deref_pdf_obj_bounded(obj, doc).ok()? {
+        PdfObject::Integer(i) => Some(*i as f64),
+        PdfObject::Real(f) => Some(f64::from(*f)),
+        _ => None,
+    }
+}
+
+fn pdf_positive_u64(obj: &PdfObject, doc: &PdfDocument) -> Result<u64, &'static str> {
+    match deref_pdf_obj_bounded(obj, doc).map_err(|_| "unresolvable integer")? {
+        PdfObject::Integer(i) if *i > 0 => Ok(*i as u64),
+        PdfObject::Integer(_) => Err("non-positive dimension"),
+        _ => Err("non-integer dimension"),
+    }
+}
+
+fn resolve_page_box_rect(doc: &PdfDocument, page_id: PdfObjectId, key: &[u8]) -> Option<[f64; 4]> {
+    let mut cur_id = page_id;
+    let mut seen: HashSet<PdfObjectId> = HashSet::new();
+    for _ in 0..32 {
+        if !seen.insert(cur_id) {
+            break;
+        }
+        let Ok(dict) = doc.get_dictionary(cur_id) else {
+            break;
+        };
+        if let Ok(raw_box) = dict.get(key) {
+            if let Ok(PdfObject::Array(arr)) = deref_pdf_obj_bounded(raw_box, doc) {
+                if arr.len() == 4 {
+                    if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                        pdf_number_as_f64(&arr[0], doc),
+                        pdf_number_as_f64(&arr[1], doc),
+                        pdf_number_as_f64(&arr[2], doc),
+                        pdf_number_as_f64(&arr[3], doc),
+                    ) {
+                        return Some([x0, y0, x1, y1]);
+                    }
+                }
+            }
+        }
+        match dict.get(b"Parent") {
+            Ok(PdfObject::Reference(parent_id)) => cur_id = *parent_id,
+            _ => break,
+        }
+    }
+    None
+}
+
+fn is_general_pdf_decompress_filter(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"FlateDecode"
+            | b"Fl"
+            | b"LZWDecode"
+            | b"LZW"
+            | b"ASCII85Decode"
+            | b"A85"
+            | b"ASCIIHexDecode"
+            | b"AHx"
+            | b"RunLengthDecode"
+            | b"RL"
+    )
+}
+
+fn estimate_image_color_components(dict: &PdfDictionary, doc: &PdfDocument) -> u64 {
+    let Ok(raw_cs) = dict.get(b"ColorSpace") else {
+        return 4;
+    };
+    let Ok(cs) = deref_pdf_obj_bounded(raw_cs, doc) else {
+        return 4;
+    };
+    match cs {
+        PdfObject::Name(n) => match n.as_slice() {
+            b"DeviceGray" | b"G" => 1,
+            b"DeviceRGB" | b"RGB" => 3,
+            b"DeviceCMYK" | b"CMYK" => 4,
+            _ => 4,
+        },
+        PdfObject::Array(arr) => {
+            let Some(first) = arr.first() else {
+                return 4;
+            };
+            match deref_pdf_obj_bounded(first, doc) {
+                Ok(PdfObject::Name(n)) if n.as_slice() == b"CalGray" => 1,
+                Ok(PdfObject::Name(n)) if n.as_slice() == b"CalRGB" || n.as_slice() == b"Lab" => 3,
+                Ok(PdfObject::Name(n)) if n.as_slice() == b"Indexed" || n.as_slice() == b"I" => 1,
+                _ => 4,
+            }
+        }
+        _ => 4,
+    }
+}
+
+const MAX_RENDER_RESOURCE_DEPTH: usize = 32;
+const MAX_RENDER_VISITED_OBJECTS: usize = 4_096;
+
+fn resolve_page_resources_dict(doc: &PdfDocument, page_id: PdfObjectId) -> Option<&PdfDictionary> {
+    let mut cur_id = page_id;
+    let mut seen: HashSet<PdfObjectId> = HashSet::new();
+    for _ in 0..MAX_RENDER_RESOURCE_DEPTH {
+        if !seen.insert(cur_id) {
+            break;
+        }
+        let Ok(dict) = doc.get_dictionary(cur_id) else {
+            break;
+        };
+        if let Ok(raw_res) = dict.get(b"Resources") {
+            if let Ok(PdfObject::Dictionary(res_dict)) = deref_pdf_obj_bounded(raw_res, doc) {
+                return Some(res_dict);
+            }
+        }
+        match dict.get(b"Parent") {
+            Ok(PdfObject::Reference(parent_id)) => cur_id = *parent_id,
+            _ => break,
+        }
+    }
+    None
+}
+
+fn audit_single_image_stream(
+    stream: &PdfStream,
+    obj_id: Option<PdfObjectId>,
+    doc: &PdfDocument,
+    remaining_img_bytes: &mut usize,
+    cached_image_sizes: &mut HashMap<PdfObjectId, usize>,
+    source_ref: &str,
+) -> Result<(), ConnectorError> {
+    if let Some(id) = obj_id {
+        if let Some(&cached_len) = cached_image_sizes.get(&id) {
+            if cached_len > *remaining_img_bytes {
+                return Err(ConnectorError::PdfLimitExceeded(format!(
+                    "PDF document {source_ref} page exceeded cumulative image decompression cap of {MAX_RENDER_IMAGE_DECOMPRESS_BYTES} bytes."
+                )));
+            }
+            *remaining_img_bytes = remaining_img_bytes.saturating_sub(cached_len);
+            return Ok(());
+        }
+    }
+
+    let raw_w = stream.dict.get(b"Width").map_err(|_| {
+        ConnectorError::Parse(format!(
+            "PDF document {source_ref} image XObject missing required /Width; refusing scan render."
+        ))
+    })?;
+    let raw_h = stream.dict.get(b"Height").map_err(|_| {
+        ConnectorError::Parse(format!(
+            "PDF document {source_ref} image XObject missing required /Height; refusing scan render."
+        ))
+    })?;
+    let w = pdf_positive_u64(raw_w, doc).map_err(|reason| {
+        ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} image XObject has invalid /Width ({reason}); refusing scan render."
+        ))
+    })?;
+    let h = pdf_positive_u64(raw_h, doc).map_err(|reason| {
+        ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} image XObject has invalid /Height ({reason}); refusing scan render."
+        ))
+    })?;
+    let pixels = w.saturating_mul(h);
+    if w > MAX_RENDER_IMAGE_DIMENSION_PX
+        || h > MAX_RENDER_IMAGE_DIMENSION_PX
+        || pixels > MAX_RENDER_IMAGE_PIXELS
+    {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} image XObject dimensions ({w}x{h} px) exceed safe scan-render ceiling."
+        )));
+    }
+    let bpc = stream
+        .dict
+        .get(b"BitsPerComponent")
+        .ok()
+        .and_then(|o| pdf_positive_u64(o, doc).ok())
+        .unwrap_or(8)
+        .clamp(1, 32);
+    let comps = estimate_image_color_components(&stream.dict, doc);
+    let est_bytes = pixels
+        .saturating_mul(comps)
+        .saturating_mul(bpc)
+        .saturating_add(7)
+        / 8;
+    if est_bytes > MAX_RENDER_IMAGE_DECOMPRESS_BYTES as u64 {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} image XObject uncompressed buffer estimate ({est_bytes} bytes) exceeds safe scan-render ceiling."
+        )));
+    }
+    let est_bytes_usize = usize::try_from(est_bytes).unwrap_or(usize::MAX);
+    if est_bytes_usize > *remaining_img_bytes {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} page exceeded cumulative image decompression cap of {MAX_RENDER_IMAGE_DECOMPRESS_BYTES} bytes."
+        )));
+    }
+
+    let decoded_len = if !stream.is_compressed() {
+        0usize
+    } else {
+        let (norm_dict, norm_filters) = resolve_and_normalize_stream_dict(&stream.dict, Some(doc))
+            .map_err(|reason| {
+                ConnectorError::PdfLimitExceeded(format!(
+                    "PDF document {source_ref} image stream has invalid filter ({reason}); refusing scan render."
+                ))
+            })?;
+        if norm_filters.is_empty() {
+            0usize
+        } else {
+            let general_prefix: Vec<&Vec<u8>> = norm_filters
+                .iter()
+                .take_while(|f| is_general_pdf_decompress_filter(f.as_slice()))
+                .collect();
+            if general_prefix.is_empty() {
+                0usize
+            } else {
+                let audit_stream = if general_prefix.len() == norm_filters.len() {
+                    PdfStream::new(norm_dict, stream.content.clone())
+                } else {
+                    let mut prefix_dict = norm_dict.clone();
+                    if general_prefix.len() == 1 {
+                        prefix_dict.set("Filter", PdfObject::Name(general_prefix[0].clone()));
+                    } else {
+                        prefix_dict.set(
+                            "Filter",
+                            PdfObject::Array(
+                                general_prefix
+                                    .iter()
+                                    .map(|f| PdfObject::Name((*f).clone()))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    match norm_dict.get(b"DecodeParms") {
+                        Ok(PdfObject::Array(dp_arr)) if !dp_arr.is_empty() => {
+                            let sliced: Vec<PdfObject> =
+                                dp_arr.iter().take(general_prefix.len()).cloned().collect();
+                            if sliced.is_empty() {
+                                prefix_dict.remove(b"DecodeParms");
+                            } else {
+                                prefix_dict.set("DecodeParms", PdfObject::Array(sliced));
+                            }
+                        }
+                        _ => {
+                            prefix_dict.remove(b"DecodeParms");
+                        }
+                    }
+                    PdfStream::new(prefix_dict, stream.content.clone())
+                };
+                let decoded = decompress_stream_for_audit(
+                    &audit_stream,
+                    doc,
+                    *remaining_img_bytes,
+                    source_ref,
+                    MAX_RENDER_IMAGE_DECOMPRESS_BYTES,
+                )?;
+                decoded.len()
+            }
+        }
+    };
+
+    let charged_bytes = decoded_len.max(est_bytes_usize);
+    if charged_bytes > *remaining_img_bytes {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} page exceeded cumulative image decompression cap of {MAX_RENDER_IMAGE_DECOMPRESS_BYTES} bytes."
+        )));
+    }
+    if let Some(id) = obj_id {
+        cached_image_sizes.insert(id, charged_bytes);
+    }
+    *remaining_img_bytes = remaining_img_bytes.saturating_sub(charged_bytes);
+    Ok(())
+}
+
+fn resolve_dict_obj<'a>(
+    obj: &'a PdfObject,
+    doc: &'a PdfDocument,
+) -> Option<(Option<PdfObjectId>, &'a PdfDictionary)> {
+    match obj {
+        PdfObject::Reference(id) => {
+            let mut cur_id = *id;
+            let mut seen = HashSet::new();
+            for _ in 0..MAX_RENDER_RESOURCE_DEPTH {
+                if !seen.insert(cur_id) {
+                    return None;
+                }
+                match doc.objects.get(&cur_id)? {
+                    PdfObject::Reference(next_id) => cur_id = *next_id,
+                    PdfObject::Dictionary(d) => return Some((Some(cur_id), d)),
+                    _ => return None,
+                }
+            }
+            None
+        }
+        PdfObject::Dictionary(d) => Some((None, d)),
+        _ => None,
+    }
+}
+
+fn resolve_stream_obj<'a>(
+    obj: &'a PdfObject,
+    doc: &'a PdfDocument,
+) -> Option<(Option<PdfObjectId>, &'a PdfStream)> {
+    match obj {
+        PdfObject::Reference(id) => {
+            let mut cur_id = *id;
+            let mut seen = HashSet::new();
+            for _ in 0..MAX_RENDER_RESOURCE_DEPTH {
+                if !seen.insert(cur_id) {
+                    return None;
+                }
+                match doc.objects.get(&cur_id)? {
+                    PdfObject::Reference(next_id) => cur_id = *next_id,
+                    PdfObject::Stream(s) => return Some((Some(cur_id), s)),
+                    _ => return None,
+                }
+            }
+            None
+        }
+        PdfObject::Stream(s) => Some((None, s)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_render_stream_obj(
+    obj: &PdfObject,
+    doc: &PdfDocument,
+    remaining_img_bytes: &mut usize,
+    cached_image_sizes: &mut HashMap<PdfObjectId, usize>,
+    visited_on_page: &mut HashSet<PdfObjectId>,
+    visited_count: &mut usize,
+    depth: usize,
+    source_ref: &str,
+) -> Result<(), ConnectorError> {
+    if depth > MAX_RENDER_RESOURCE_DEPTH {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} resource/XObject nesting exceeded safe scan-render depth ({MAX_RENDER_RESOURCE_DEPTH})."
+        )));
+    }
+    let Some((obj_id, stream)) = resolve_stream_obj(obj, doc) else {
+        return Ok(());
+    };
+    if let Some(id) = obj_id {
+        if !visited_on_page.insert(id) {
+            return Ok(());
+        }
+    }
+    *visited_count = visited_count.saturating_add(1);
+    if *visited_count > MAX_RENDER_VISITED_OBJECTS {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} page references more than {MAX_RENDER_VISITED_OBJECTS} resource streams; refusing scan render."
+        )));
+    }
+
+    if is_image_stream(stream, doc) {
+        audit_single_image_stream(
+            stream,
+            obj_id,
+            doc,
+            remaining_img_bytes,
+            cached_image_sizes,
+            source_ref,
+        )?;
+        for mask_key in [b"SMask".as_slice(), b"Mask".as_slice()] {
+            if let Ok(mask_obj) = stream.dict.get(mask_key) {
+                walk_render_stream_obj(
+                    mask_obj,
+                    doc,
+                    remaining_img_bytes,
+                    cached_image_sizes,
+                    visited_on_page,
+                    visited_count,
+                    depth + 1,
+                    source_ref,
+                )?;
+            }
+        }
+    } else if let Ok(raw_sub_res) = stream.dict.get(b"Resources") {
+        if let Ok(PdfObject::Dictionary(sub_res)) = deref_pdf_obj_bounded(raw_sub_res, doc) {
+            walk_render_resources_dict(
+                sub_res,
+                doc,
+                remaining_img_bytes,
+                cached_image_sizes,
+                visited_on_page,
+                visited_count,
+                depth + 1,
+                source_ref,
             )?;
         }
     }
 
-    drop(form_do_audit);
+    Ok(())
+}
 
-    // 2. Audit any remaining font/dictionary `/ToUnicode` (or stream-valued `/Encoding`) streams
-    //    anywhere in `doc.objects` (e.g. Form XObjects, Patterns, Annotation `/AP` streams)
-    //    regardless of `/Encoding` and without `/Subtype /Image` exemption.
-    let mut extra_font_dicts: Vec<&PdfDictionary> = Vec::new();
-    for obj in doc.objects.values() {
-        collect_dicts_with_tounicode(obj, 0, &mut extra_font_dicts);
+#[allow(clippy::too_many_arguments)]
+fn walk_render_resources_dict(
+    res_dict: &PdfDictionary,
+    doc: &PdfDocument,
+    remaining_img_bytes: &mut usize,
+    cached_image_sizes: &mut HashMap<PdfObjectId, usize>,
+    visited_on_page: &mut HashSet<PdfObjectId>,
+    visited_count: &mut usize,
+    depth: usize,
+    source_ref: &str,
+) -> Result<(), ConnectorError> {
+    if depth > MAX_RENDER_RESOURCE_DEPTH {
+        return Err(ConnectorError::PdfLimitExceeded(format!(
+            "PDF document {source_ref} resource dictionary nesting exceeded safe scan-render depth ({MAX_RENDER_RESOURCE_DEPTH})."
+        )));
     }
-    for font in extra_font_dicts {
-        let font_ptr = std::ptr::from_ref(font) as usize;
-        if !seen_fonts.insert(font_ptr) {
-            continue;
+    for container_key in [b"XObject".as_slice(), b"Pattern".as_slice()] {
+        if let Ok(raw_map) = res_dict.get(container_key) {
+            if let Ok(PdfObject::Dictionary(entries)) = deref_pdf_obj_bounded(raw_map, doc) {
+                for (_, entry_obj) in entries.iter() {
+                    walk_render_stream_obj(
+                        entry_obj,
+                        doc,
+                        remaining_img_bytes,
+                        cached_image_sizes,
+                        visited_on_page,
+                        visited_count,
+                        depth + 1,
+                        source_ref,
+                    )?;
+                }
+            }
         }
-        charge_font_cmaps(
-            font,
-            &mut remaining,
-            &mut cached_stream_sizes,
-            &mut inline_tounicode_sizes,
-        )?;
     }
 
-    // 3. Audit remaining non-Image compressed streams in `doc.objects` (e.g., unreferenced
-    //    `/Subtype /Form` XObjects, `/Metadata`, font programs) without double-counting streams
-    //    already charged above or during document load.
-    for (&obj_id, obj) in &doc.objects {
-        if cached_stream_sizes.contains_key(&obj_id) {
-            continue;
+    if let Ok(raw_extgstate) = res_dict.get(b"ExtGState") {
+        if let Ok(PdfObject::Dictionary(ext_entries)) = deref_pdf_obj_bounded(raw_extgstate, doc) {
+            for (_, gs_obj) in ext_entries.iter() {
+                let Some((gs_id, gs_dict)) = resolve_dict_obj(gs_obj, doc) else {
+                    continue;
+                };
+                if let Some(id) = gs_id {
+                    if !visited_on_page.insert(id) {
+                        continue;
+                    }
+                }
+                *visited_count = visited_count.saturating_add(1);
+                if *visited_count > MAX_RENDER_VISITED_OBJECTS {
+                    return Err(ConnectorError::PdfLimitExceeded(format!(
+                        "PDF document {source_ref} page references more than {MAX_RENDER_VISITED_OBJECTS} resource objects; refusing scan render."
+                    )));
+                }
+                if let Ok(raw_smask) = gs_dict.get(b"SMask") {
+                    if let Some((smask_id, smask_dict)) = resolve_dict_obj(raw_smask, doc) {
+                        if let Some(id) = smask_id {
+                            if !visited_on_page.insert(id) {
+                                continue;
+                            }
+                        }
+                        *visited_count = visited_count.saturating_add(1);
+                        if *visited_count > MAX_RENDER_VISITED_OBJECTS {
+                            return Err(ConnectorError::PdfLimitExceeded(format!(
+                                "PDF document {source_ref} page references more than {MAX_RENDER_VISITED_OBJECTS} resource objects; refusing scan render."
+                            )));
+                        }
+                        if let Ok(group_obj) = smask_dict.get(b"G") {
+                            walk_render_stream_obj(
+                                group_obj,
+                                doc,
+                                remaining_img_bytes,
+                                cached_image_sizes,
+                                visited_on_page,
+                                visited_count,
+                                depth + 1,
+                                source_ref,
+                            )?;
+                        }
+                    }
+                }
+            }
         }
-        let PdfObject::Stream(stream) = obj else {
+    }
+
+    if let Ok(raw_fonts) = res_dict.get(b"Font") {
+        if let Ok(PdfObject::Dictionary(font_entries)) = deref_pdf_obj_bounded(raw_fonts, doc) {
+            for (_, font_obj) in font_entries.iter() {
+                let Some((font_id, font_dict)) = resolve_dict_obj(font_obj, doc) else {
+                    continue;
+                };
+                let is_type3 = font_dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|o| deref_pdf_obj_bounded(o, doc).ok())
+                    .is_some_and(|o| matches!(o, PdfObject::Name(n) if n.as_slice() == b"Type3"));
+                if !is_type3 && !font_dict.has(b"CharProcs") && !font_dict.has(b"Resources") {
+                    continue;
+                }
+                if let Some(id) = font_id {
+                    if !visited_on_page.insert(id) {
+                        continue;
+                    }
+                }
+                *visited_count = visited_count.saturating_add(1);
+                if *visited_count > MAX_RENDER_VISITED_OBJECTS {
+                    return Err(ConnectorError::PdfLimitExceeded(format!(
+                        "PDF document {source_ref} page references more than {MAX_RENDER_VISITED_OBJECTS} resource objects; refusing scan render."
+                    )));
+                }
+                if let Ok(raw_font_res) = font_dict.get(b"Resources") {
+                    if let Ok(PdfObject::Dictionary(font_res)) =
+                        deref_pdf_obj_bounded(raw_font_res, doc)
+                    {
+                        walk_render_resources_dict(
+                            font_res,
+                            doc,
+                            remaining_img_bytes,
+                            cached_image_sizes,
+                            visited_on_page,
+                            visited_count,
+                            depth + 1,
+                            source_ref,
+                        )?;
+                    }
+                }
+                if let Ok(raw_char_procs) = font_dict.get(b"CharProcs") {
+                    if let Ok(PdfObject::Dictionary(char_procs)) =
+                        deref_pdf_obj_bounded(raw_char_procs, doc)
+                    {
+                        for (_, glyph_obj) in char_procs.iter() {
+                            walk_render_stream_obj(
+                                glyph_obj,
+                                doc,
+                                remaining_img_bytes,
+                                cached_image_sizes,
+                                visited_on_page,
+                                visited_count,
+                                depth + 1,
+                                source_ref,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_page_annotation_appearances(
+    page_dict: &PdfDictionary,
+    doc: &PdfDocument,
+    remaining_img_bytes: &mut usize,
+    cached_image_sizes: &mut HashMap<PdfObjectId, usize>,
+    visited_on_page: &mut HashSet<PdfObjectId>,
+    visited_count: &mut usize,
+    source_ref: &str,
+) -> Result<(), ConnectorError> {
+    let Ok(raw_annots) = page_dict.get(b"Annots") else {
+        return Ok(());
+    };
+    let Ok(PdfObject::Array(annots)) = deref_pdf_obj_bounded(raw_annots, doc) else {
+        return Ok(());
+    };
+    for annot_obj in annots {
+        let Ok(PdfObject::Dictionary(annot_dict)) = deref_pdf_obj_bounded(annot_obj, doc) else {
             continue;
         };
-        if !stream.is_compressed()
-            || stream.dict.has_type(b"XRef")
-            || stream.dict.has_type(b"ObjStm")
-            || is_image_stream(stream, &doc)
-        {
+        let Ok(raw_ap) = annot_dict.get(b"AP") else {
             continue;
+        };
+        let Ok(PdfObject::Dictionary(ap_dict)) = deref_pdf_obj_bounded(raw_ap, doc) else {
+            continue;
+        };
+        for ap_key in [b"N".as_slice(), b"R".as_slice(), b"D".as_slice()] {
+            let Ok(ap_entry) = ap_dict.get(ap_key) else {
+                continue;
+            };
+            if resolve_stream_obj(ap_entry, doc).is_some() {
+                walk_render_stream_obj(
+                    ap_entry,
+                    doc,
+                    remaining_img_bytes,
+                    cached_image_sizes,
+                    visited_on_page,
+                    visited_count,
+                    1,
+                    source_ref,
+                )?;
+            } else if let Ok(PdfObject::Dictionary(sub_states)) =
+                deref_pdf_obj_bounded(ap_entry, doc)
+            {
+                for (_, state_obj) in sub_states.iter() {
+                    walk_render_stream_obj(
+                        state_obj,
+                        doc,
+                        remaining_img_bytes,
+                        cached_image_sizes,
+                        visited_on_page,
+                        visited_count,
+                        1,
+                        source_ref,
+                    )?;
+                }
+            }
         }
-        charge_indirect_stream(obj_id, &mut remaining, &mut cached_stream_sizes)?;
+    }
+    Ok(())
+}
+
+/// Mandatory bounded PDF pre-audit executed BEFORE spawning `pdftoppm` (`CLI-01`, `REV-R04`).
+///
+/// Enforces:
+/// 1. Full `audit_pdf_before_pdftotext` (`/XRef`, `/ObjStm`, `/Contents`, `/Form`, `/ToUnicode`).
+/// 2. Page `/MediaBox` (and `/CropBox`) rasterized pixel dimension and area ceilings at `dpi`.
+/// 3. Per-target-page `/Subtype /Image` XObject pixel dimensions, uncompressed pixel buffer
+///    estimate, and bounded decompression audit (`MAX_RENDER_IMAGE_DECOMPRESS_BYTES` per rendered
+///    page) across `/Resources` (`/XObject`, `/Pattern`), nested `/Form` sub-resources, `/SMask` /
+///    `/Mask`, and annotation `/AP` streams, so multi-page scanned PDFs never fail falsely on
+///    unrequested pages while image bombs on requested pages are rejected before `pdftoppm`.
+pub fn audit_pdf_for_scan_render(
+    raw_bytes: &[u8],
+    source_ref: &str,
+    target_pages: &[usize],
+    dpi: u32,
+    max_pdf_pages: usize,
+) -> Result<(), ConnectorError> {
+    let eff_max_pages = max_pdf_pages.max(1);
+    let doc = audit_pdf_before_pdftotext_inner(
+        raw_bytes,
+        source_ref,
+        eff_max_pages,
+        MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES,
+        true,
+    )?
+    .ok_or_else(|| {
+        ConnectorError::Parse(format!(
+            "PDF document {source_ref} failed strict structural parse for scan render; refusing pdftoppm."
+        ))
+    })?;
+
+    let eff_dpi = f64::from(dpi.clamp(72, 300));
+    let pages_map = doc.get_pages();
+    let wanted_set: Option<HashSet<u32>> = if target_pages.is_empty() {
+        None
+    } else {
+        Some(
+            target_pages
+                .iter()
+                .filter_map(|&p| u32::try_from(p).ok())
+                .collect(),
+        )
+    };
+
+    let mut cached_image_sizes: HashMap<PdfObjectId, usize> = HashMap::new();
+
+    if pages_map.is_empty() {
+        return Err(ConnectorError::Parse(format!(
+            "PDF document {source_ref} has no resolvable pages in /Pages tree for scan render; refusing pdftoppm."
+        )));
+    }
+
+    for (&pno, &page_id) in &pages_map {
+        if let Some(ref wanted) = wanted_set {
+            if !wanted.contains(&pno) {
+                continue;
+            }
+        }
+        for box_key in [b"MediaBox".as_slice(), b"CropBox".as_slice()] {
+            if let Some([x0, y0, x1, y1]) = resolve_page_box_rect(&doc, page_id, box_key) {
+                let w_pt = (x1 - x0).abs();
+                let h_pt = (y1 - y0).abs();
+                let px_w = w_pt * (eff_dpi / 72.0);
+                let px_h = h_pt * (eff_dpi / 72.0);
+                let area = px_w * px_h;
+                if !px_w.is_finite()
+                    || !px_h.is_finite()
+                    || !area.is_finite()
+                    || px_w > MAX_RENDER_PAGE_DIMENSION_PX
+                    || px_h > MAX_RENDER_PAGE_DIMENSION_PX
+                    || area > MAX_RENDER_PAGE_PIXELS
+                {
+                    return Err(ConnectorError::PdfLimitExceeded(format!(
+                        "PDF document {source_ref} page {pno} raster dimensions ({px_w:.0}x{px_h:.0} px at {eff_dpi:.0} DPI) exceed safe scan-render ceiling."
+                    )));
+                }
+            }
+        }
+
+        // REV-R04: Enforce `MAX_RENDER_IMAGE_DECOMPRESS_BYTES` per rendered target page across
+        // reachable `/Image` XObjects (matching per-page `pdftoppm -f pno -l pno` execution).
+        let mut page_remaining_img_bytes = MAX_RENDER_IMAGE_DECOMPRESS_BYTES;
+        let mut visited_on_page: HashSet<PdfObjectId> = HashSet::new();
+        let mut visited_count = 0usize;
+        if let Some(res_dict) = resolve_page_resources_dict(&doc, page_id) {
+            walk_render_resources_dict(
+                res_dict,
+                &doc,
+                &mut page_remaining_img_bytes,
+                &mut cached_image_sizes,
+                &mut visited_on_page,
+                &mut visited_count,
+                0,
+                source_ref,
+            )?;
+        }
+        if let Ok(page_dict) = doc.get_dictionary(page_id) {
+            walk_page_annotation_appearances(
+                page_dict,
+                &doc,
+                &mut page_remaining_img_bytes,
+                &mut cached_image_sizes,
+                &mut visited_on_page,
+                &mut visited_count,
+                source_ref,
+            )?;
+        }
     }
 
     Ok(())
@@ -16022,5 +16765,446 @@ mod tests {
             parse_csv_bytes(buf.as_bytes(), "dense_tenders.csv", DEFAULT_MAX_PARSE_ROWS)
                 .expect("large dense procurement CSV must not hit small-file 64 MiB / 1M cell cap");
         assert_eq!(rows.len(), rows_count);
+    }
+
+    #[test]
+    fn cli01_audit_pdf_for_scan_render_blocks_mediabox_and_image_flate_bombs() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let build_pdf_with_objs = |objects: &[Vec<u8>]| -> Vec<u8> {
+            let mut out = b"%PDF-1.4\n".to_vec();
+            let mut offsets = Vec::with_capacity(objects.len() + 1);
+            offsets.push(0usize);
+            for (idx, body) in objects.iter().enumerate() {
+                offsets.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"\nendobj\n");
+            }
+            let xref_pos = out.len();
+            out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+            out.extend_from_slice(b"0000000000 65535 f \n");
+            for off in offsets.iter().skip(1) {
+                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                    objects.len() + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+
+        // 1. Valid A4 PDF passes scan-render pre-audit.
+        let valid_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>".to_vec(),
+        ]);
+        audit_pdf_for_scan_render(&valid_pdf, "valid.pdf", &[1], 200, 20)
+            .expect("normal A4 page must pass scan-render audit");
+
+        // 2. Giant /MediaBox raster bomb passes pdftotext audit but MUST fail scan-render audit.
+        let giant_box_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500000 500000] >>".to_vec(),
+        ]);
+        let err_box = audit_pdf_for_scan_render(&giant_box_pdf, "giant_box.pdf", &[1], 200, 20)
+            .expect_err("CLI-01: giant /MediaBox must be blocked before pdftoppm");
+        assert!(matches!(err_box, ConnectorError::PdfLimitExceeded(_)));
+
+        // 3. /Subtype /Image /FlateDecode bomb (skipped by pdftotext audit) MUST fail scan-render audit.
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        let zeros = vec![0u8; 70 * 1024 * 1024]; // > 64 MiB decompressed, compresses to ~70 KiB
+        enc.write_all(&zeros).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(compressed.len() < 256 * 1024);
+
+        let mut img_stream = format!(
+            "<< /Type /XObject /Subtype /Image /Width 100 /Height 100 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .into_bytes();
+        img_stream.extend_from_slice(&compressed);
+        img_stream.extend_from_slice(b"\nendstream");
+
+        let img_bomb_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im0 4 0 R >> >> >>".to_vec(),
+            img_stream,
+        ]);
+        // Confirm pdftotext pre-audit intentionally ignores Image XObjects while scan-render catches it.
+        audit_pdf_before_pdftotext(
+            &img_bomb_pdf,
+            "img_bomb.pdf",
+            20,
+            MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES,
+        )
+        .expect("pdftotext audit skips /Subtype /Image");
+        let err_img = audit_pdf_for_scan_render(&img_bomb_pdf, "img_bomb.pdf", &[1], 200, 20)
+            .expect_err(
+                "CLI-01: /Subtype /Image /FlateDecode bomb must be blocked before pdftoppm",
+            );
+        assert!(matches!(err_img, ConnectorError::PdfLimitExceeded(_)));
+    }
+
+    #[test]
+    fn rev_r04_audit_pdf_for_scan_render_scopes_images_per_target_page_and_walks_form_and_smask() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let build_pdf_with_objs = |objects: &[Vec<u8>]| -> Vec<u8> {
+            let mut out = b"%PDF-1.4\n".to_vec();
+            let mut offsets = Vec::with_capacity(objects.len() + 1);
+            offsets.push(0usize);
+            for (idx, body) in objects.iter().enumerate() {
+                offsets.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"\nendobj\n");
+            }
+            let xref_pos = out.len();
+            out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+            out.extend_from_slice(b"0000000000 65535 f \n");
+            for off in offsets.iter().skip(1) {
+                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                    objects.len() + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+
+        let make_compressed_zeros = |size: usize| -> Vec<u8> {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+            let zeros = vec![0u8; size];
+            enc.write_all(&zeros).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let make_img_obj = |compressed: &[u8], extra_dict: &str| -> Vec<u8> {
+            let mut s = format!(
+                "<< /Type /XObject /Subtype /Image /Width 100 /Height 100 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /FlateDecode {extra_dict} /Length {} >>\nstream\n",
+                compressed.len()
+            )
+            .into_bytes();
+            s.extend_from_slice(compressed);
+            s.extend_from_slice(b"\nendstream");
+            s
+        };
+
+        // 1. Multi-page scanned PDF: 8 pages x 12 MiB RGB FlateDecode = 96 MiB total (> 64 MiB
+        //    global cap), while each page is well within 64 MiB. Both page-1-only and multi-page
+        //    requests must PASS.
+        let page_12mb = make_compressed_zeros(12 * 1024 * 1024);
+        let mut objects: Vec<Vec<u8>> = Vec::new();
+        objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()); // 1
+        let kids: Vec<String> = (0..8).map(|i| format!("{} 0 R", 3 + i * 2)).collect();
+        objects
+            .push(format!("<< /Type /Pages /Kids [{}] /Count 8 >>", kids.join(" ")).into_bytes()); // 2
+        for i in 0..8 {
+            let img_obj_no = 4 + i * 2;
+            objects.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im0 {img_obj_no} 0 R >> >> >>"
+                )
+                .into_bytes(),
+            );
+            objects.push(make_img_obj(&page_12mb, ""));
+        }
+        let multipage_scan = build_pdf_with_objs(&objects);
+        audit_pdf_for_scan_render(&multipage_scan, "scan_8p.pdf", &[1], 200, 20)
+            .expect("REV-R04: requesting page 1 of an 8-page 96 MiB scanned PDF must pass");
+        audit_pdf_for_scan_render(
+            &multipage_scan,
+            "scan_8p.pdf",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            200,
+            20,
+        )
+        .expect("REV-R04: per-page 64 MiB cap allows 8x12 MiB scanned pages");
+
+        // 2. Oversized /Image bomb hidden inside a /Subtype /Form XObject on page 2:
+        //    requesting page 1 passes, requesting page 2 fails closed with PdfLimitExceeded.
+        let bomb_70mb = make_compressed_zeros(70 * 1024 * 1024);
+        let small_1kb = make_compressed_zeros(1024);
+        let form_bomb_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),                                 // 1
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),                   // 2
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im0 5 0 R >> >> >>".to_vec(), // 3 (page 1)
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Fm0 6 0 R >> >> >>".to_vec(), // 4 (page 2)
+            make_img_obj(&small_1kb, ""),                                                  // 5 (page 1 clean img)
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /ImBomb 7 0 R >> >> /Length 0 >>\nstream\n\nendstream".to_vec(), // 6 (page 2 Form)
+            make_img_obj(&bomb_70mb, ""),                                                  // 7 (Form -> Image bomb)
+        ]);
+        audit_pdf_for_scan_render(&form_bomb_pdf, "form_bomb.pdf", &[1], 200, 20)
+            .expect("REV-R04: clean page 1 must pass despite unrequested bomb on page 2");
+        let err_form = audit_pdf_for_scan_render(&form_bomb_pdf, "form_bomb.pdf", &[2], 200, 20)
+            .expect_err("REV-R04: /Form-nested image bomb on requested page 2 must fail");
+        assert!(matches!(err_form, ConnectorError::PdfLimitExceeded(_)));
+
+        // 3. Oversized /SMask image bomb attached to a small image on page 2 + cyclic /Form on page 1:
+        let smask_and_cycle_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),                                 // 1
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),                   // 2
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /FmCycle 5 0 R >> >> >>".to_vec(), // 3 (page 1 cyclic Form)
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /ImMasked 6 0 R >> >> >>".to_vec(), // 4 (page 2 SMask bomb)
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Self 5 0 R >> >> /Length 0 >>\nstream\n\nendstream".to_vec(), // 5 (self-referencing Form)
+            make_img_obj(&small_1kb, "/SMask 7 0 R"),                                      // 6 (small image w/ SMask)
+            make_img_obj(&bomb_70mb, ""),                                                  // 7 (70 MiB SMask bomb)
+        ]);
+        audit_pdf_for_scan_render(&smask_and_cycle_pdf, "smask_cycle.pdf", &[1], 200, 20).expect(
+            "REV-R04: cyclic /Form XObject on page 1 must terminate cleanly via visited set",
+        );
+        let err_smask =
+            audit_pdf_for_scan_render(&smask_and_cycle_pdf, "smask_cycle.pdf", &[2], 200, 20)
+                .expect_err("REV-R04: /SMask image bomb on requested page 2 must fail");
+        assert!(matches!(err_smask, ConnectorError::PdfLimitExceeded(_)));
+    }
+
+    #[test]
+    fn audit_pdf_for_scan_render_blocks_broken_xref_missing_dims_nonflate_sum_decodeparms_extgstate_and_type3(
+    ) {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let build_pdf_with_objs = |objects: &[Vec<u8>]| -> Vec<u8> {
+            let mut out = b"%PDF-1.4\n".to_vec();
+            let mut offsets = Vec::with_capacity(objects.len() + 1);
+            offsets.push(0usize);
+            for (idx, body) in objects.iter().enumerate() {
+                offsets.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"\nendobj\n");
+            }
+            let xref_pos = out.len();
+            out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+            out.extend_from_slice(b"0000000000 65535 f \n");
+            for off in offsets.iter().skip(1) {
+                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                    objects.len() + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+
+        let zlib_bytes = |data: &[u8]| -> Vec<u8> {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+
+        // 1. Broken `startxref` / unparseable PDF must FAIL CLOSED (never return Ok(())).
+        let broken_xref_pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500000 500000] >>\nendobj\n\
+trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n1\n%%EOF\n";
+        let err_xref = audit_pdf_for_scan_render(broken_xref_pdf, "broken_xref.pdf", &[1], 200, 20)
+            .expect_err("broken startxref must fail closed in audit_pdf_for_scan_render");
+        assert!(
+            matches!(
+                err_xref,
+                ConnectorError::Parse(_) | ConnectorError::PdfLimitExceeded(_)
+            ),
+            "{err_xref:?}"
+        );
+        let unparseable_pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+trailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\nnot_a_number\n";
+        let err_unparseable =
+            audit_pdf_for_scan_render(unparseable_pdf, "unparseable.pdf", &[1], 200, 20)
+                .expect_err("unparseable PDF must fail closed with ConnectorError::Parse");
+        assert!(
+            matches!(err_unparseable, ConnectorError::Parse(_)),
+            "{err_unparseable:?}"
+        );
+
+        // 2. Image XObject omitting /Width or /Height must FAIL CLOSED with ConnectorError::Parse.
+        let missing_w_img =
+            b"<< /Type /XObject /Subtype /Image /Height 100 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Length 4 >>\nstream\nabcd\nendstream".to_vec();
+        let missing_w_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im0 4 0 R >> >> >>".to_vec(),
+            missing_w_img,
+        ]);
+        let err_missing_w = audit_pdf_for_scan_render(&missing_w_pdf, "no_w.pdf", &[1], 200, 20)
+            .expect_err("image omitting /Width must fail closed");
+        assert!(
+            matches!(err_missing_w, ConnectorError::Parse(_)),
+            "{err_missing_w:?}"
+        );
+
+        let missing_h_img =
+            b"<< /Type /XObject /Subtype /Image /Width 100 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Length 4 >>\nstream\nabcd\nendstream".to_vec();
+        let missing_h_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im0 4 0 R >> >> >>".to_vec(),
+            missing_h_img,
+        ]);
+        let err_missing_h = audit_pdf_for_scan_render(&missing_h_pdf, "no_h.pdf", &[1], 200, 20)
+            .expect_err("image omitting /Height must fail closed");
+        assert!(
+            matches!(err_missing_h, ConnectorError::Parse(_)),
+            "{err_missing_h:?}"
+        );
+
+        // 3. Two distinct 48 MiB /DCTDecode images on one page (96 MiB > 64 MiB per-page cap)
+        //    must be rejected via cumulative `est_bytes` charging even though `decoded_len == 0`.
+        let dct_48mb = b"<< /Type /XObject /Subtype /Image /Width 4000 /Height 4000 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /DCTDecode /Length 4 >>\nstream\n\xFF\xD8\xFF\xD9\nendstream".to_vec();
+        let dct_single_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im0 4 0 R >> >> >>".to_vec(),
+            dct_48mb.clone(),
+        ]);
+        audit_pdf_for_scan_render(&dct_single_pdf, "dct_single.pdf", &[1], 200, 20)
+            .expect("single 48 MiB /DCTDecode image fits within 64 MiB page budget");
+
+        let dct_multi_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im0 4 0 R /Im1 5 0 R >> >> >>".to_vec(),
+            dct_48mb.clone(),
+            dct_48mb,
+        ]);
+        let err_dct_multi =
+            audit_pdf_for_scan_render(&dct_multi_pdf, "dct_multi.pdf", &[1], 200, 20)
+                .expect_err("cumulative est_bytes across multiple /DCTDecode images must fail");
+        assert!(
+            matches!(err_dct_multi, ConnectorError::PdfLimitExceeded(_)),
+            "{err_dct_multi:?}"
+        );
+
+        // 4. Mixed filter chain [/FlateDecode /DCTDecode] preserves sliced /DecodeParms[..1]:
+        //    - Valid PNG-Up predictor row decodes cleanly.
+        //    - Oversized PNG predictor /Columns row allocation in /DecodeParms[0] is caught
+        //      (proving /DecodeParms was sliced & preserved rather than stripped).
+        let png_up_row = zlib_bytes(&[2u8, 1, 2, 3, 4]);
+        let mut mixed_ok_img = format!(
+            "<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter [/FlateDecode /DCTDecode] /DecodeParms [<< /Predictor 12 /Columns 4 >> null] /Length {} >>\nstream\n",
+            png_up_row.len()
+        )
+        .into_bytes();
+        mixed_ok_img.extend_from_slice(&png_up_row);
+        mixed_ok_img.extend_from_slice(b"\nendstream");
+        let mixed_ok_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im0 4 0 R >> >> >>".to_vec(),
+            mixed_ok_img,
+        ]);
+        audit_pdf_for_scan_render(&mixed_ok_pdf, "mixed_ok.pdf", &[1], 200, 20)
+            .expect("valid mixed [/FlateDecode /DCTDecode] with sliced /DecodeParms must pass");
+
+        let mut mixed_bomb_img = format!(
+            "<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter [/FlateDecode /DCTDecode] /DecodeParms [<< /Predictor 12 /Columns 100000000 >> null] /Length {} >>\nstream\n",
+            png_up_row.len()
+        )
+        .into_bytes();
+        mixed_bomb_img.extend_from_slice(&png_up_row);
+        mixed_bomb_img.extend_from_slice(b"\nendstream");
+        let mixed_bomb_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im0 4 0 R >> >> >>".to_vec(),
+            mixed_bomb_img,
+        ]);
+        let err_mixed_bomb =
+            audit_pdf_for_scan_render(&mixed_bomb_pdf, "mixed_bomb.pdf", &[1], 200, 20)
+                .expect_err("preserved sliced /DecodeParms predictor bomb must be caught");
+        assert!(
+            matches!(err_mixed_bomb, ConnectorError::PdfLimitExceeded(_)),
+            "{err_mixed_bomb:?}"
+        );
+
+        // 5. Image bomb hidden inside /ExtGState -> /SMask -> /G (transparency-group Form XObject).
+        let zeros_70mb = vec![0u8; 70 * 1024 * 1024];
+        let bomb_70mb = zlib_bytes(&zeros_70mb);
+        let mut bomb_img = format!(
+            "<< /Type /XObject /Subtype /Image /Width 100 /Height 100 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /FlateDecode /Length {} >>\nstream\n",
+            bomb_70mb.len()
+        )
+        .into_bytes();
+        bomb_img.extend_from_slice(&bomb_70mb);
+        bomb_img.extend_from_slice(b"\nendstream");
+
+        let extgs_bomb_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), // 1
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(), // 2
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /ExtGState << /GS0 4 0 R >> >> >>".to_vec(), // 3
+            b"<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 5 0 R >> >>".to_vec(), // 4
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /ImBomb 6 0 R >> >> /Length 0 >>\nstream\n\nendstream".to_vec(), // 5
+            bomb_img.clone(), // 6
+        ]);
+        let err_extgs = audit_pdf_for_scan_render(&extgs_bomb_pdf, "extgs_bomb.pdf", &[1], 200, 20)
+            .expect_err("/ExtGState -> /SMask -> /G image bomb must be caught");
+        assert!(
+            matches!(err_extgs, ConnectorError::PdfLimitExceeded(_)),
+            "{err_extgs:?}"
+        );
+
+        // 6. Image bomb hidden inside Type 3 /Font -> /Resources AND Type 3 /Font -> /CharProcs,
+        //    plus cyclic Type 3 /Font terminating cleanly.
+        let type3_res_bomb_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), // 1
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(), // 2
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F3 4 0 R >> >> >>".to_vec(), // 3
+            b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 5 0 R >> /Resources << /XObject << /ImBomb 6 0 R >> >> >>".to_vec(), // 4
+            b"<< /Length 0 >>\nstream\n\nendstream".to_vec(), // 5
+            bomb_img.clone(), // 6
+        ]);
+        let err_t3_res =
+            audit_pdf_for_scan_render(&type3_res_bomb_pdf, "t3_res.pdf", &[1], 200, 20)
+                .expect_err("Type 3 /Font -> /Resources image bomb must be caught");
+        assert!(
+            matches!(err_t3_res, ConnectorError::PdfLimitExceeded(_)),
+            "{err_t3_res:?}"
+        );
+
+        let type3_charproc_bomb_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), // 1
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(), // 2
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F3 4 0 R >> >> >>".to_vec(), // 3
+            b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 5 0 R >> >>".to_vec(), // 4
+            bomb_img, // 5 (CharProcs stream pointing to image bomb)
+        ]);
+        let err_t3_cp =
+            audit_pdf_for_scan_render(&type3_charproc_bomb_pdf, "t3_cp.pdf", &[1], 200, 20)
+                .expect_err("Type 3 /Font -> /CharProcs image bomb must be caught");
+        assert!(
+            matches!(err_t3_cp, ConnectorError::PdfLimitExceeded(_)),
+            "{err_t3_cp:?}"
+        );
+
+        let type3_cycle_pdf = build_pdf_with_objs(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), // 1
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(), // 2
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F3 4 0 R >> >> >>".to_vec(), // 3
+            b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.001 0 0 0.001 0 0] /Resources << /Font << /Self 4 0 R >> >> /CharProcs << /a 5 0 R >> >>".to_vec(), // 4
+            b"<< /Length 0 >>\nstream\n\nendstream".to_vec(), // 5
+        ]);
+        audit_pdf_for_scan_render(&type3_cycle_pdf, "t3_cycle.pdf", &[1], 200, 20)
+            .expect("cyclic Type 3 font must terminate cleanly via visited set");
     }
 }

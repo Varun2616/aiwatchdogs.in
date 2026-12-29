@@ -1,5 +1,9 @@
 use super::*;
 
+const MAX_CONCURRENT_MISSION_TASK_SEARCHES: usize = 4;
+static MISSION_TASK_SEARCH_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_MISSION_TASK_SEARCHES));
+
 pub(super) const PUBLIC_WHISPER_FILTER_SQL: &str = "\
     (w.finding_id IS NULL OR NOT EXISTS (\
         SELECT 1 FROM findings fw WHERE fw.id = w.finding_id \
@@ -902,7 +906,11 @@ impl DeskService {
                 .filter(|s| !s.trim().is_empty() && !seen_instance_ids.contains(s))
                 .unwrap_or_else(|| {
                     if !lid.trim().is_empty() {
-                        format!("lease-{lid}")
+                        // HUB-42: Pseudonymize active lease_id so raw lease identifiers are never
+                        // leaked on public telemetry endpoints while keeping a stable non-empty slot key.
+                        let slot_hex =
+                            compute_sha256(format!("public-lease-slot:{tid}:{lid}").as_bytes());
+                        format!("slot-{}", &slot_hex[..16])
                     } else {
                         format!("task-{tid}")
                     }
@@ -1637,9 +1645,27 @@ impl DeskService {
     }
 
     pub(super) fn serialize_rti_row(row: &DbRow, is_preview: bool, persisted: bool) -> Value {
-        let status = row.get_str("status");
-        let is_hold = status.eq_ignore_ascii_case("editorial_hold")
-            || status.eq_ignore_ascii_case("quarantined");
+        Self::serialize_rti_row_with_hold(row, is_preview, persisted, false)
+    }
+
+    pub(super) fn serialize_rti_row_with_hold(
+        row: &DbRow,
+        is_preview: bool,
+        persisted: bool,
+        force_hold: bool,
+    ) -> Value {
+        let raw_status = row.get_str("status");
+        let is_hold = force_hold
+            || raw_status.eq_ignore_ascii_case("editorial_hold")
+            || raw_status.eq_ignore_ascii_case("quarantined");
+        let status = if force_hold
+            && !raw_status.eq_ignore_ascii_case("editorial_hold")
+            && !raw_status.eq_ignore_ascii_case("quarantined")
+        {
+            "editorial_hold".to_string()
+        } else {
+            raw_status
+        };
         let raw_notice = row.get_str("editorial_notice");
         let notice = if is_hold && raw_notice.trim().is_empty() {
             "Editorial hold: do not file this RTI draft until editorial review completes."
@@ -1647,10 +1673,26 @@ impl DeskService {
         } else {
             raw_notice
         };
-        let mut body_text = row.get_str("body_text");
-        if is_hold && !body_text.trim_start().starts_with("[EDITORIAL HOLD") {
-            body_text = format!("[EDITORIAL HOLD — DO NOT FILE]\n\n{body_text}");
-        }
+        // HUB-05 defense-in-depth: never expose raw pre-correction or pre-redaction RTI subject,
+        // body_text, or requested_records while a draft or its parent finding is on editorial hold.
+        let (subject, body_text, word_count, requested_records) = if is_hold {
+            (
+                "[EDITORIAL HOLD — WITHHELD]".to_string(),
+                format!("[EDITORIAL HOLD — DO NOT FILE]\n\n{notice}"),
+                0i64,
+                json!([]),
+            )
+        } else {
+            (
+                row.get_str("subject"),
+                row.get_str("body_text"),
+                row.get_i64("word_count"),
+                loads_json(
+                    row.get_opt_str("requested_records_json").as_deref(),
+                    json!([]),
+                ),
+            )
+        };
         let editorial_warning = if notice.trim().is_empty() {
             Value::Null
         } else {
@@ -1669,10 +1711,10 @@ impl DeskService {
             "fee_note": row.get_str("fee_note"),
             "central_portal_warning": row.get_str("central_portal_warning"),
             "statutory_sections": loads_json(row.get_opt_str("statutory_sections_json").as_deref(), json!([])),
-            "subject": row.get_str("subject"),
+            "subject": subject,
             "body_text": body_text,
-            "word_count": row.get_i64("word_count"),
-            "requested_records": loads_json(row.get_opt_str("requested_records_json").as_deref(), json!([])),
+            "word_count": word_count,
+            "requested_records": requested_records,
             "status": status,
             "editorial_notice": notice,
             "editorial_warning": editorial_warning,
@@ -3500,8 +3542,8 @@ impl DeskService {
             let f_rows = read
             .query_all(
                 &format!(
-                    "SELECT paged.*, {FINDING_LIST_ENRICH_SQL} FROM (\
-                       SELECT f.* FROM findings f \
+                    "SELECT f.*, {FINDING_LIST_ENRICH_SQL} FROM (\
+                       SELECT f.id FROM findings f \
                        WHERE f.mission_id = ? AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
                          AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
                        ORDER BY f.created_at DESC, f.id DESC LIMIT ? OFFSET ?\
@@ -3854,15 +3896,39 @@ impl DeskService {
                 "Search query 'q' must be at least 2 characters.",
             ));
         }
-        let read = self.db.read().await;
-        let mission = read
-            .query_opt(
+
+        // HUB-13: Gate heavy task-search scans behind a bounded concurrency semaphore BEFORE
+        // borrowing any DB read connection so queued searches waiting up to 2s cannot pin
+        // database pool connections and starve unrelated requests.
+        let _search_permit = if !search.is_empty() {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                MISSION_TASK_SEARCH_SEMAPHORE.acquire(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => Some(permit),
+                _ => {
+                    return Err(HubError::too_many_requests(
+                        "Task search is temporarily busy; please retry shortly.",
+                        2,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mid = {
+            let read = self.db.read().await;
+            read.query_opt(
                 "SELECT id FROM missions WHERE slug = ? AND status != 'archived'",
                 &[DbValue::from(canon.as_str())],
             )
             .await?
-            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
-        let mid = mission.get_str("id");
+            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?
+            .get_str("id")
+        };
 
         let mut clauses = vec![
             "t.mission_id = ?".to_string(),
@@ -3886,95 +3952,231 @@ impl DeskService {
         };
 
         if !search.is_empty() {
-            // VB2-AWD-H05 (HR-02): Single-pass pre-filtered search with at most 1 non-crashing
-            // JSON parse per candidate row (0 DB JSONB casts) + PK fetch for only the page slice.
+            // VB2-AWD-H05 (HR-02) + HUB-13: Dialect-safe SQL pre-filter (fixing PG `LIKE '%\u%'`
+            // escape mismatch and extending sound pre-filtering to non-ASCII queries) + bounded
+            // 250-row keyset cursor batching so peak memory stays O(batch) instead of full-mission.
             let bounded: String = search.chars().take(120).collect();
             let needle_lower = bounded.to_lowercase();
             let mut scan_clauses = clauses;
             let mut scan_params = params;
+            let is_postgres = self.db.is_postgres();
+            let literal_substr = |expr: &str| -> String {
+                if is_postgres {
+                    format!("STRPOS({expr}, ?) > 0")
+                } else {
+                    format!("INSTR({expr}, ?) > 0")
+                }
+            };
+            let unicode_esc_pred = literal_substr("COALESCE(t.payload_json, '')");
+
             if bounded.is_ascii() {
                 let pat = format!("%{}%", escape_like(&bounded));
-                scan_clauses.push(
+                let has_json_escapable = bounded.bytes().any(|b| matches!(b, b'"' | b'/' | b'\\'));
+                let extra_esc = if has_json_escapable {
+                    format!(" OR {}", literal_substr("COALESCE(t.payload_json, '')"))
+                } else {
+                    String::new()
+                };
+                scan_clauses.push(format!(
                     "(LOWER(t.title) LIKE LOWER(?) ESCAPE '\\' \
                       OR LOWER(t.id) LIKE LOWER(?) ESCAPE '\\' \
                       OR LOWER(COALESCE(t.dataset_key, '')) LIKE LOWER(?) ESCAPE '\\' \
                       OR LOWER(COALESCE(t.payload_json, '')) LIKE LOWER(?) ESCAPE '\\' \
-                      OR COALESCE(t.payload_json, '') LIKE '%\\u%')"
-                        .to_string(),
-                );
+                      OR {unicode_esc_pred}{extra_esc})"
+                ));
                 scan_params.push(DbValue::from(pat.as_str()));
                 scan_params.push(DbValue::from(pat.as_str()));
                 scan_params.push(DbValue::from(pat.as_str()));
                 scan_params.push(DbValue::from(pat.as_str()));
+                scan_params.push(DbValue::from("\\u"));
+                if has_json_escapable {
+                    scan_params.push(DbValue::from("\\"));
+                }
+            } else {
+                // Sound pre-filter for non-ASCII queries:
+                // 1) Prefer any >=2-char ASCII substring (folds identically in SQLite & PG LOWER).
+                // 2) Otherwise pick a non-ASCII character (caseless scripts/symbols like `₹`/`अ`
+                //    or standard 1:1 lower/upper pairs) and match literal UTF-8 variants OR `\u`.
+                let ascii_hint: Option<String> = bounded
+                    .split(|c: char| !c.is_ascii() || matches!(c, '"' | '/' | '\\'))
+                    .filter(|s| s.len() >= 2)
+                    .max_by_key(|s| s.len())
+                    .map(ToString::to_string);
+                if let Some(hint) = ascii_hint {
+                    let pat = format!("%{}%", escape_like(&hint));
+                    scan_clauses.push(format!(
+                        "(LOWER(t.title) LIKE LOWER(?) ESCAPE '\\' \
+                          OR LOWER(t.id) LIKE LOWER(?) ESCAPE '\\' \
+                          OR LOWER(COALESCE(t.dataset_key, '')) LIKE LOWER(?) ESCAPE '\\' \
+                          OR LOWER(COALESCE(t.payload_json, '')) LIKE LOWER(?) ESCAPE '\\' \
+                          OR {unicode_esc_pred})"
+                    ));
+                    scan_params.push(DbValue::from(pat.as_str()));
+                    scan_params.push(DbValue::from(pat.as_str()));
+                    scan_params.push(DbValue::from(pat.as_str()));
+                    scan_params.push(DbValue::from(pat.as_str()));
+                    scan_params.push(DbValue::from("\\u"));
+                } else if let Some(anchor) = bounded
+                    .chars()
+                    .filter(|c| !c.is_ascii())
+                    .find(|c| {
+                        let lo: String = c.to_lowercase().collect();
+                        let up: String = c.to_uppercase().collect();
+                        lo == up
+                    })
+                    .or_else(|| {
+                        bounded.chars().find(|c| {
+                            !c.is_ascii()
+                                && !matches!(c, 'ß' | 'ẞ' | 'İ' | 'ı' | 'ς')
+                                && c.to_lowercase().count() == 1
+                                && c.to_uppercase().count() == 1
+                        })
+                    })
+                {
+                    let lo: String = anchor.to_lowercase().collect();
+                    let up: String = anchor.to_uppercase().collect();
+                    let variants: Vec<&str> = if lo == up {
+                        vec![lo.as_str()]
+                    } else {
+                        vec![lo.as_str(), up.as_str()]
+                    };
+                    let mut or_parts: Vec<String> = Vec::with_capacity(variants.len() * 3 + 1);
+                    for v in &variants {
+                        or_parts.push(literal_substr("t.title"));
+                        scan_params.push(DbValue::from(*v));
+                        or_parts.push(literal_substr("COALESCE(t.dataset_key, '')"));
+                        scan_params.push(DbValue::from(*v));
+                        or_parts.push(literal_substr("COALESCE(t.payload_json, '')"));
+                        scan_params.push(DbValue::from(*v));
+                    }
+                    or_parts.push(unicode_esc_pred);
+                    scan_params.push(DbValue::from("\\u"));
+                    scan_clauses.push(format!("({})", or_parts.join(" OR ")));
+                }
             }
-            let scan_where = scan_clauses.join(" AND ");
-            let cand_rows = read
-                .query_all(
-                    &format!(
-                        "SELECT t.id, t.status, t.title, t.dataset_key, t.payload_json \
-                         FROM tasks t WHERE {scan_where} ORDER BY t.created_at ASC, t.id ASC"
-                    ),
-                    &scan_params,
-                )
-                .await?;
-            type TaskSearchCandidate = (String, String, String, Option<String>, Option<String>);
-            let raw_cands: Vec<TaskSearchCandidate> = cand_rows
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.get_str("id"),
-                        r.get_str("status"),
-                        r.get_str("title"),
-                        r.get_opt_str("dataset_key"),
-                        r.get_opt_str("payload_json"),
-                    )
-                })
-                .collect();
 
+            let scan_where = scan_clauses.join(" AND ");
+            const SEARCH_SCAN_BATCH: i64 = 250;
+            const MAX_SEARCH_SCAN_BATCHES: usize = 80;
             let off_usize = eff_offset as usize;
             let lim_usize = eff_limit as usize;
-            let cand_count = raw_cands.len();
-            let filter_fn = move || {
-                let mut all_c = 0i64;
-                let mut open_c = 0i64;
-                let mut claimed_c = 0i64;
-                let mut comp_c = 0i64;
-                let mut matched_status_idx = 0usize;
-                let mut page_ids: Vec<String> = Vec::with_capacity(lim_usize.min(64));
-                for (id, st, title, dkey, payload_raw) in raw_cands {
-                    let direct_hit = title.to_lowercase().contains(&needle_lower)
-                        || id.to_lowercase().contains(&needle_lower)
-                        || dkey
-                            .as_deref()
-                            .is_some_and(|d| d.to_lowercase().contains(&needle_lower));
-                    let matched = direct_hit
-                        || Self::public_task_payload_matches(payload_raw.as_deref(), &needle_lower);
-                    if !matched {
-                        continue;
-                    }
-                    all_c += 1;
-                    match st.as_str() {
-                        "queued" => open_c += 1,
-                        "claimed" => claimed_c += 1,
-                        "completed" => comp_c += 1,
-                        _ => {}
-                    }
-                    if wanted_status.is_none_or(|ws| ws == st.as_str()) {
-                        if matched_status_idx >= off_usize && page_ids.len() < lim_usize {
-                            page_ids.push(id);
-                        }
-                        matched_status_idx += 1;
-                    }
+            let mut all_c = 0i64;
+            let mut open_c = 0i64;
+            let mut claimed_c = 0i64;
+            let mut comp_c = 0i64;
+            let mut matched_status_idx = 0usize;
+            let mut page_ids: Vec<String> = Vec::with_capacity(lim_usize.min(64));
+            let mut cursor: Option<(String, String)> = None;
+
+            for _ in 0..MAX_SEARCH_SCAN_BATCHES {
+                let mut batch_params = scan_params.clone();
+                let batch_sql = if let Some((ref c_created, ref c_id)) = cursor {
+                    batch_params.push(DbValue::from(c_created.as_str()));
+                    batch_params.push(DbValue::from(c_created.as_str()));
+                    batch_params.push(DbValue::from(c_id.as_str()));
+                    batch_params.push(DbValue::Int(SEARCH_SCAN_BATCH));
+                    format!(
+                        "SELECT t.id, t.created_at, t.status, t.title, t.dataset_key, t.payload_json \
+                         FROM tasks t WHERE {scan_where} \
+                           AND (t.created_at > ? OR (t.created_at = ? AND t.id > ?)) \
+                         ORDER BY t.created_at ASC, t.id ASC LIMIT ?"
+                    )
+                } else {
+                    batch_params.push(DbValue::Int(SEARCH_SCAN_BATCH));
+                    format!(
+                        "SELECT t.id, t.created_at, t.status, t.title, t.dataset_key, t.payload_json \
+                         FROM tasks t WHERE {scan_where} \
+                         ORDER BY t.created_at ASC, t.id ASC LIMIT ?"
+                    )
+                };
+                // HUB-13: Borrow `self.db.read()` only for the batch query and release it
+                // before `spawn_blocking` / CPU filtering so blocking work never pins a DB connection.
+                let cand_rows = {
+                    let read = self.db.read().await;
+                    read.query_all(&batch_sql, &batch_params).await?
+                };
+                let fetched = cand_rows.len() as i64;
+                if cand_rows.is_empty() {
+                    break;
                 }
-                (all_c, open_c, claimed_c, comp_c, page_ids)
-            };
-            let (all_c, open_c, claimed_c, comp_c, page_ids) = if cand_count > 64 {
-                tokio::task::spawn_blocking(filter_fn)
-                    .await
-                    .map_err(|_| HubError::internal("Task search worker failed."))?
-            } else {
-                filter_fn()
-            };
+                let next_cursor = cand_rows
+                    .last()
+                    .map(|r| (r.get_str("created_at"), r.get_str("id")));
+
+                type TaskSearchCandidate = (String, String, String, Option<String>, Option<String>);
+                let raw_cands: Vec<TaskSearchCandidate> = cand_rows
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get_str("id"),
+                            r.get_str("status"),
+                            r.get_str("title"),
+                            r.get_opt_str("dataset_key"),
+                            r.get_opt_str("payload_json"),
+                        )
+                    })
+                    .collect();
+
+                let batch_len = raw_cands.len();
+                let needle_batch = needle_lower.clone();
+                let cur_matched_idx = matched_status_idx;
+                let remaining_page = lim_usize.saturating_sub(page_ids.len());
+                let filter_fn = move || {
+                    let mut b_all = 0i64;
+                    let mut b_open = 0i64;
+                    let mut b_claimed = 0i64;
+                    let mut b_comp = 0i64;
+                    let mut b_idx = cur_matched_idx;
+                    let mut b_ids: Vec<String> = Vec::with_capacity(remaining_page.min(64));
+                    for (id, st, title, dkey, payload_raw) in raw_cands {
+                        let direct_hit = title.to_lowercase().contains(&needle_batch)
+                            || id.to_lowercase().contains(&needle_batch)
+                            || dkey
+                                .as_deref()
+                                .is_some_and(|d| d.to_lowercase().contains(&needle_batch));
+                        let matched = direct_hit
+                            || Self::public_task_payload_matches(
+                                payload_raw.as_deref(),
+                                &needle_batch,
+                            );
+                        if !matched {
+                            continue;
+                        }
+                        b_all += 1;
+                        match st.as_str() {
+                            "queued" => b_open += 1,
+                            "claimed" => b_claimed += 1,
+                            "completed" => b_comp += 1,
+                            _ => {}
+                        }
+                        if wanted_status.is_none_or(|ws| ws == st.as_str()) {
+                            if b_idx >= off_usize && b_ids.len() < remaining_page {
+                                b_ids.push(id);
+                            }
+                            b_idx += 1;
+                        }
+                    }
+                    (b_all, b_open, b_claimed, b_comp, b_idx, b_ids)
+                };
+                let (b_all, b_open, b_claimed, b_comp, next_idx, b_ids) = if batch_len > 32 {
+                    tokio::task::spawn_blocking(filter_fn)
+                        .await
+                        .map_err(|_| HubError::internal("Task search worker failed."))?
+                } else {
+                    filter_fn()
+                };
+                all_c += b_all;
+                open_c += b_open;
+                claimed_c += b_claimed;
+                comp_c += b_comp;
+                matched_status_idx = next_idx;
+                page_ids.extend(b_ids);
+
+                if fetched < SEARCH_SCAN_BATCH || next_cursor.is_none() {
+                    break;
+                }
+                cursor = next_cursor;
+            }
 
             let total = match wanted_status {
                 Some("queued") => open_c,
@@ -3990,8 +4192,9 @@ impl DeskService {
                     .iter()
                     .map(|id| DbValue::from(id.as_str()))
                     .collect();
-                let page_rows = read
-                    .query_all(
+                let page_rows = {
+                    let read = self.db.read().await;
+                    read.query_all(
                         &format!(
                             "SELECT t.id, t.mission_slug, t.methodology_code, t.task_type, t.work_type, \
                              t.title, t.status, t.claimed_by_handle, t.lease_expires_at, t.lease_started_at, \
@@ -4001,7 +4204,8 @@ impl DeskService {
                         ),
                         &id_params,
                     )
-                    .await?;
+                    .await?
+                };
                 page_rows
                     .iter()
                     .map(Self::serialize_mission_task_row)
@@ -4025,6 +4229,7 @@ impl DeskService {
         }
 
         let base_where = clauses.join(" AND ");
+        let read = self.db.read().await;
         let count_row = read
             .query_opt(
                 &format!(
@@ -4615,6 +4820,11 @@ impl DeskService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if raw_q.chars().count() < 2 {
+                return Err(HubError::unprocessable(
+                    "Search query 'search' must be at least 2 characters when provided.",
+                ));
+            }
             let bounded: String = raw_q.chars().take(120).collect();
             let pat = format!("%{}%", escape_like(&bounded));
             clauses.push(
@@ -5001,11 +5211,13 @@ impl DeskService {
                 &[DbValue::from(finding_id)],
             )
             .await?;
-        let rti_draft = rti_row
-            .as_ref()
-            .map(|r| Self::serialize_rti_row(r, false, true));
 
         let mut base = Self::serialize_finding_row(&row, Some(corrections.clone()));
+        let finding_holds_rti = aiwatchdogs_core::rti::is_finding_under_editorial_hold(&base)
+            || !is_verified_finding_status(&row.get_str("status"));
+        let rti_draft = rti_row
+            .as_ref()
+            .map(|r| Self::serialize_rti_row_with_hold(r, false, true, finding_holds_rti));
         if let Some(obj) = base.as_object_mut() {
             let confirm_cnt = row.get_i64("confirm_count").max(0);
             let req_q = row
@@ -5020,12 +5232,13 @@ impl DeskService {
             if let Some(Value::Object(rep)) = obj.get_mut("reproduction_summary") {
                 rep.insert("quorum_stale".into(), json!(quorum_stale));
             }
-            let has_rti_draft = rti_row.as_ref().is_some_and(|r| {
-                !matches!(
-                    r.get_str("status").as_str(),
-                    "quarantined" | "editorial_hold"
-                )
-            });
+            let has_rti_draft = !finding_holds_rti
+                && rti_row.as_ref().is_some_and(|r| {
+                    !matches!(
+                        r.get_str("status").as_str(),
+                        "quarantined" | "editorial_hold"
+                    )
+                });
             obj.insert("has_rti_draft".into(), json!(has_rti_draft));
             obj.insert("verifications".into(), Value::Array(verifications));
             obj.insert("rti_draft".into(), rti_draft.unwrap_or(Value::Null));
@@ -7251,6 +7464,8 @@ impl DeskService {
         let mut nodes: Vec<Value> = Vec::new();
         let mut edges: Vec<Value> = Vec::new();
         let mut seen_nodes: HashSet<String> = HashSet::new();
+        let mut included_mids: Vec<String> = Vec::new();
+        let mut mid_to_slug: HashMap<String, String> = HashMap::new();
 
         let m_rows = read
             .query_all(
@@ -7261,7 +7476,9 @@ impl DeskService {
             )
             .await?;
         for m in m_rows {
-            let nid = format!("project:{}", m.get_str("slug"));
+            let mid = m.get_str("id");
+            let slug = m.get_str("slug");
+            let nid = format!("project:{slug}");
             if seen_nodes.insert(nid.clone()) {
                 nodes.push(json!({
                     "id": nid,
@@ -7270,37 +7487,57 @@ impl DeskService {
                     "pillar": m.get_str("pillar"),
                 }));
             }
-        }
-        let f_rows = read
-            .query_all(
-                "SELECT id, title, mission_slug, entity_name, status FROM findings \
-                 WHERE COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
-                   AND COALESCE(editorial_status, 'none') != 'quarantined' \
-                   AND status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged', 'peer_review') \
-                 ORDER BY created_at DESC, id DESC LIMIT 80",
-                &[],
-            )
-            .await?;
-        for f in f_rows {
-            let fid = format!("finding:{}", f.get_str("id"));
-            let pid = format!("project:{}", f.get_str("mission_slug"));
-            // HD-17: Never emit dangling edges to archived or unincluded project nodes.
-            if !seen_nodes.contains(&pid) {
-                continue;
+            if !mid.is_empty() && mid_to_slug.insert(mid.clone(), slug).is_none() {
+                included_mids.push(mid);
             }
-            if seen_nodes.insert(fid.clone()) {
-                nodes.push(json!({
-                    "id": fid,
-                    "label": f.get_str("title"),
-                    "type": "finding",
-                    "status": f.get_str("status"),
+        }
+        // HUB-43: Exclude archived/unincluded missions, editorial holds, demo samples, and
+        // retired/quarantined-task findings in SQL BEFORE applying `LIMIT 80`.
+        if !included_mids.is_empty() {
+            let ph = vec!["?"; included_mids.len()].join(", ");
+            let f_params: Vec<DbValue> = included_mids
+                .iter()
+                .map(|m| DbValue::from(m.as_str()))
+                .collect();
+            let f_rows = read
+                .query_all(
+                    &format!(
+                        "SELECT f.id, f.title, f.mission_id, f.mission_slug, f.entity_name, f.status \
+                         FROM findings f \
+                         WHERE f.mission_id IN ({ph}) \
+                           AND {PROJECT_RESULT_SQL} \
+                           AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged', 'peer_review') \
+                         ORDER BY f.created_at DESC, f.id DESC LIMIT 80"
+                    ),
+                    &f_params,
+                )
+                .await?;
+            for f in f_rows {
+                let fid = format!("finding:{}", f.get_str("id"));
+                let mid = f.get_str("mission_id");
+                let slug = mid_to_slug
+                    .get(&mid)
+                    .cloned()
+                    .unwrap_or_else(|| f.get_str("mission_slug"));
+                let pid = format!("project:{slug}");
+                // HD-17: Never emit dangling edges to archived or unincluded project nodes.
+                if !seen_nodes.contains(&pid) {
+                    continue;
+                }
+                if seen_nodes.insert(fid.clone()) {
+                    nodes.push(json!({
+                        "id": fid,
+                        "label": f.get_str("title"),
+                        "type": "finding",
+                        "status": f.get_str("status"),
+                    }));
+                }
+                edges.push(json!({
+                    "source": pid,
+                    "target": fid,
+                    "relation": "surfaced_lead",
                 }));
             }
-            edges.push(json!({
-                "source": pid,
-                "target": fid,
-                "relation": "surfaced_lead",
-            }));
         }
         Ok(json!({"nodes": nodes, "edges": edges}))
     }
@@ -7367,13 +7604,14 @@ impl DeskService {
 
     pub async fn list_live_reading_tasks(&self) -> Result<Value, HubError> {
         let read = self.db.read().await;
-        // HD-10: Exclude quarantined tasks, hidden non_english release tasks, retired tasks, and archived missions.
+        // HD-10 + HUB-15: Exclude peer_verify tasks, quarantined tasks, hidden non_english release tasks, retired tasks, and archived missions.
         let rows = read
             .query_all(
                 &format!(
                     "SELECT t.id, t.mission_slug, t.title, t.status, t.estimated_tokens \
                      FROM tasks t JOIN missions m ON m.id = t.mission_id \
-                     WHERE UPPER(t.methodology_code) = 'R1' AND t.status IN ('queued', 'claimed') \
+                     WHERE UPPER(t.methodology_code) = 'R1' AND t.task_type != 'peer_verify' \
+                     AND t.status IN ('queued', 'claimed') \
                      AND m.status != 'archived' \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                      ORDER BY t.created_at ASC, t.id ASC LIMIT 50"
@@ -7494,51 +7732,160 @@ impl DeskService {
         serde_json::to_value(outcome).unwrap_or_else(|_| json!({"accepted": false}))
     }
 
-    /// D-109 / B-ARCH-10: Validate that `slug` resolves to an existing active `W1` website mission
-    /// before serving the GIGW/RTI conformity matrix (returning 404 for nonexistent or non-W1 projects).
+    async fn website_matrix_version_stamp(
+        &self,
+        read: &crate::db::DbRead<'_>,
+        mid: &str,
+        canon_slug: &str,
+    ) -> Result<String, DbError> {
+        let task_row = read
+            .query_opt(
+                &format!(
+                    "SELECT COUNT(*) AS cnt, \
+                            COALESCE(MAX(t.updated_at), '') AS max_upd, \
+                            COALESCE(MAX(t.completed_at), '') AS max_comp, \
+                            COALESCE(MIN(t.id), '') AS min_id, \
+                            COALESCE(MAX(t.id), '') AS max_id, \
+                            COALESCE((SELECT version FROM seed_state WHERE key = 'visual-catalog-revision'), 0) AS catalog_revision \
+                     FROM tasks t \
+                     WHERE t.mission_id = ? AND UPPER(t.methodology_code) = 'W1' \
+                       AND t.task_type != 'peer_verify' AND t.status = 'completed' \
+                       AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
+                ),
+                &[DbValue::from(mid)],
+            )
+            .await?;
+        let cnt = task_row.as_ref().map(|r| r.get_i64("cnt")).unwrap_or(0);
+        let max_upd = task_row
+            .as_ref()
+            .map(|r| r.get_str("max_upd"))
+            .unwrap_or_default();
+        let max_comp = task_row
+            .as_ref()
+            .map(|r| r.get_str("max_comp"))
+            .unwrap_or_default();
+        let min_id = task_row
+            .as_ref()
+            .map(|r| r.get_str("min_id"))
+            .unwrap_or_default();
+        let max_id = task_row
+            .as_ref()
+            .map(|r| r.get_str("max_id"))
+            .unwrap_or_default();
+        let revision = task_row
+            .as_ref()
+            .map(|r| r.get_i64("catalog_revision"))
+            .unwrap_or(0);
+
+        let safe_slug = !canon_slug.is_empty()
+            && canon_slug.len() <= 128
+            && canon_slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let scope_sig = if safe_slug {
+            let p = self.projects_dir.join(canon_slug).join("host-scopes.json");
+            match tokio::fs::metadata(p).await {
+                Ok(m) => {
+                    let nanos = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    format!("{}:{}", m.len(), nanos)
+                }
+                Err(_) => "0".to_string(),
+            }
+        } else {
+            "0".to_string()
+        };
+
+        Ok(format!(
+            "v1:w1-matrix:slug={canon_slug}|catalog={revision}|t={cnt}/{max_upd}/{max_comp}/{min_id}/{max_id}|scope={scope_sig}"
+        ))
+    }
+
+    /// D-109 / B-ARCH-10 / HUB-27: Validate that `slug` resolves to an existing active `W1`
+    /// website mission and serve the GIGW/RTI conformity matrix backed by `summary_cache` keyed by
+    /// a W1 mission-scoped version stamp (avoiding full W1 `output_json` table scans on unrelated writes).
     pub async fn get_website_matrix(&self, slug: &str) -> Result<Value, HubError> {
         let canon = self.resolve_slug(slug);
         if canon.trim().is_empty() {
             return Err(HubError::not_found(format!("Project '{slug}' not found.")));
         }
-        let read = self.db.read().await;
-        let row = read
-            .query_opt(
-                "SELECT id, slug, methodology_code FROM missions \
-                 WHERE slug = ? AND status != 'archived' LIMIT 1",
-                &[DbValue::from(canon.as_str())],
-            )
-            .await?
-            .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
-        let method = row.get_str("methodology_code");
-        if !method.eq_ignore_ascii_case("W1") {
-            return Err(HubError::not_found(format!(
-                "Project '{canon}' (methodology {method}) does not expose a website conformity matrix."
-            )));
+        // VB-M25 + HUB-27: Release `read` connection before opening a write tx for `persist_summary_cache`.
+        let (matrix, pending_write) = {
+            let read = self.db.read().await;
+            let row = read
+                .query_opt(
+                    "SELECT id, slug, methodology_code FROM missions \
+                     WHERE slug = ? AND status != 'archived' LIMIT 1",
+                    &[DbValue::from(canon.as_str())],
+                )
+                .await?
+                .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
+            let method = row.get_str("methodology_code");
+            if !method.eq_ignore_ascii_case("W1") {
+                return Err(HubError::not_found(format!(
+                    "Project '{canon}' (methodology {method}) does not expose a website conformity matrix."
+                )));
+            }
+            let mid = row.get_str("id");
+            let cache_key = format!("website_matrix:v1:{mid}");
+            let stamp = self
+                .website_matrix_version_stamp(&read, &mid, &canon)
+                .await?;
+            if let Some(cached) = read
+                .query_opt(
+                    "SELECT version_stamp, payload_json FROM summary_cache WHERE cache_key = ?",
+                    &[DbValue::from(cache_key.as_str())],
+                )
+                .await?
+            {
+                if cached.get_str("version_stamp") == stamp {
+                    if let Ok(parsed) =
+                        serde_json::from_str::<Value>(&cached.get_str("payload_json"))
+                    {
+                        if parsed.is_object() {
+                            return Ok(parsed);
+                        }
+                    }
+                }
+            }
+            // WV-06: Join live per-check applicable compliance % onto automated matrix checkpoints and sections.
+            let mut matrix = gigw_matrix::load_conformity_matrix();
+            let scopes =
+                read_canonical_project_json(&self.projects_dir, &canon, "host-scopes.json")
+                    .await
+                    .unwrap_or(Value::Null);
+            let mut scores = website::MatrixScores::new(&matrix, &scopes);
+            Self::visit_website_observations(&read, &mid, |obs| scores.observe(obs)).await?;
+            scores.apply(&mut matrix);
+            let pending = if self.db.is_read_only() {
+                None
+            } else {
+                Some((cache_key, stamp, matrix.clone()))
+            };
+            (matrix, pending)
+        };
+        if let Some((cache_key, version_stamp, payload)) = pending_write {
+            self.persist_summary_cache(&cache_key, &version_stamp, &payload)
+                .await;
         }
-        // WV-06: Join live per-check applicable compliance % onto automated matrix checkpoints and sections.
-        let mid = row.get_str("id");
-        let mut matrix = gigw_matrix::load_conformity_matrix();
-        let scopes = read_canonical_project_json(&self.projects_dir, &canon, "host-scopes.json")
-            .await
-            .unwrap_or(Value::Null);
-        let mut scores = website::MatrixScores::new(&matrix, &scopes);
-        Self::visit_website_observations(&read, &mid, |obs| scores.observe(obs)).await?;
-        scores.apply(&mut matrix);
         Ok(matrix)
     }
 
     pub async fn website_observations(&self, slug: &str, task_id: &str) -> Result<Value, HubError> {
         let canon = self.resolve_slug(slug);
         let read = self.db.read().await;
-        // HD-10 & VB-L26: Enforce W1 methodology, completed status, active mission, non-quarantined, and non-hidden-release filters.
+        // HD-10 & VB-L26 & HUB-15: Enforce W1 methodology, non-peer_verify, completed status, active mission, non-quarantined, and non-hidden-release filters.
         let row = read
             .query_opt(
                 &format!(
                     "SELECT t.id, t.mission_slug, t.status, t.output_json, t.completed_at \
                      FROM tasks t JOIN missions m ON m.id = t.mission_id \
                      WHERE t.id = ? AND t.mission_slug = ? AND UPPER(t.methodology_code) = 'W1' \
-                     AND t.status = 'completed' AND m.status != 'archived' \
+                     AND t.task_type != 'peer_verify' AND t.status = 'completed' AND m.status != 'archived' \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} LIMIT 1"
                 ),
                 &[DbValue::from(task_id), DbValue::from(canon.as_str())],
@@ -7575,12 +7922,13 @@ impl DeskService {
             )
             .await?
             .ok_or_else(|| HubError::not_found(format!("Project '{slug}' not found.")))?;
-        // HD-10 & VB-L26: Exclude quarantined tasks, hidden non_english release tasks, and archived missions.
+        // HD-10 & VB-L26 & HUB-15: Exclude peer_verify tasks, quarantined tasks, hidden non_english release tasks, and archived missions.
         let total = read
             .query_opt(
                 &format!(
                     "SELECT COUNT(*) AS c FROM tasks t JOIN missions m ON m.id = t.mission_id \
-                     WHERE t.mission_slug = ? AND UPPER(t.methodology_code) = 'R1' AND t.status = 'completed' \
+                     WHERE t.mission_slug = ? AND UPPER(t.methodology_code) = 'R1' \
+                     AND t.task_type != 'peer_verify' AND t.status = 'completed' \
                      AND m.status != 'archived' \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}"
                 ),
@@ -7594,7 +7942,8 @@ impl DeskService {
                 &format!(
                     "SELECT t.id, t.title, t.output_json, t.claimed_by_handle, t.completed_at \
                      FROM tasks t JOIN missions m ON m.id = t.mission_id \
-                     WHERE t.mission_slug = ? AND UPPER(t.methodology_code) = 'R1' AND t.status = 'completed' \
+                     WHERE t.mission_slug = ? AND UPPER(t.methodology_code) = 'R1' \
+                     AND t.task_type != 'peer_verify' AND t.status = 'completed' \
                      AND m.status != 'archived' \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
                      ORDER BY t.completed_at DESC, t.id DESC LIMIT ? OFFSET ?"
@@ -7637,14 +7986,14 @@ impl DeskService {
     ) -> Result<Value, HubError> {
         let canon = self.resolve_slug(slug);
         let read = self.db.read().await;
-        // HD-10 & VB-L26: Require completed status, case-insensitive R1 methodology, active mission, and visibility filters.
+        // HD-10 & VB-L26 & HUB-15: Require completed non-peer_verify status, case-insensitive R1 methodology, active mission, and visibility filters.
         let row = read
             .query_opt(
                 &format!(
                     "SELECT t.id, t.title, t.output_json, t.claimed_by_handle, t.completed_at \
                      FROM tasks t JOIN missions m ON m.id = t.mission_id \
                      WHERE t.id = ? AND t.mission_slug = ? AND UPPER(t.methodology_code) = 'R1' \
-                     AND t.status = 'completed' AND m.status != 'archived' \
+                     AND t.task_type != 'peer_verify' AND t.status = 'completed' AND m.status != 'archived' \
                      AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} LIMIT 1"
                 ),
                 &[DbValue::from(task_id), DbValue::from(canon.as_str())],

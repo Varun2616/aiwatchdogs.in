@@ -334,6 +334,7 @@ pub(super) fn validate_urls_in_json_value(
         "secondary_url",
         "secondary_source_url",
         "archive_url",
+        "secondary_archive_url",
         "portal_url",
         "retrieval_url",
         "canonical_url",
@@ -342,6 +343,11 @@ pub(super) fn validate_urls_in_json_value(
         "ir_url",
         "landing_url",
         "href",
+        "dataset_url",
+        "secondary_dataset_url",
+        "source_evidence_url",
+        "secondary_evidence_url",
+        "release_url",
     ];
     const URL_ARRAY_KEYS: &[&str] = &[
         "urls",
@@ -368,6 +374,8 @@ pub(super) fn validate_urls_in_json_value(
             "dataset_url",
             "source_landing_page",
             "secondary_url",
+            "secondary_dataset_url",
+            "secondary_archive_url",
         ]
         .iter()
         .any(|k| {
@@ -585,8 +593,9 @@ pub(super) fn cleared_record_count(row: &DbRow) -> i64 {
 }
 
 pub(super) fn round2(v: f64) -> f64 {
-    if v.is_finite() {
-        (v * 100.0).round() / 100.0
+    let scaled = v * 100.0;
+    if v.is_finite() && scaled.is_finite() {
+        scaled.round() / 100.0
     } else {
         0.0
     }
@@ -633,7 +642,13 @@ pub fn check_reproduced_metrics_consistency(
     }
 
     let Some(finding) = finding_metrics.as_object() else {
-        return (true, vec![]);
+        if finding_metrics.is_null() {
+            return (true, vec![]);
+        }
+        return (
+            false,
+            vec!["finding anomaly_metrics must be a JSON object".to_string()],
+        );
     };
     let leaves = match metric_leaves(finding) {
         Ok(leaves) => leaves,
@@ -1528,4 +1543,70 @@ pub(super) async fn repoint_agent_instance_on_tx(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod hub_desk_write_helper_tests {
+    use super::*;
+
+    #[test]
+    fn hub_41_round2_overflow_and_non_finite_return_zero() {
+        assert_eq!(round2(12.345), 12.35);
+        assert_eq!(round2(0.0), 0.0);
+        assert_eq!(round2(-4.567), -4.57);
+        assert_eq!(round2(1.8e306), 0.0);
+        assert_eq!(round2(-1.8e306), 0.0);
+        assert_eq!(round2(f64::MAX), 0.0);
+        assert_eq!(round2(f64::INFINITY), 0.0);
+        assert_eq!(round2(f64::NEG_INFINITY), 0.0);
+        assert_eq!(round2(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn hub_37_validate_urls_in_json_value_covers_dataset_secondary_evidence_and_release_keys() {
+        for key in [
+            "dataset_url",
+            "secondary_dataset_url",
+            "secondary_archive_url",
+            "source_evidence_url",
+            "secondary_evidence_url",
+            "release_url",
+        ] {
+            let xss = json!({ key: "javascript:alert(1)" });
+            assert!(
+                validate_urls_in_json_value(&xss, "test", None).is_err(),
+                "HUB-37: {key} must reject javascript: URI"
+            );
+            let ssrf = json!({ key: "http://127.0.0.1:8080/internal" });
+            assert!(
+                validate_urls_in_json_value(&ssrf, "test", None).is_err(),
+                "HUB-37: {key} must reject private loopback URL when not pinned on task"
+            );
+            let ok = json!({ key: "https://www.indiabudget.gov.in/doc/eb/sbe1.pdf" });
+            assert!(
+                validate_urls_in_json_value(&ok, "test", None).is_ok(),
+                "HUB-37: {key} must accept valid public HTTPS URL"
+            );
+        }
+    }
+
+    #[test]
+    fn hub_07_check_reproduced_metrics_consistency_fails_closed_on_non_object_finding_metrics() {
+        let repro = json!({"ok": true});
+        for bad in [json!([123_456_789]), json!("n/a"), json!(42.0), json!(true)] {
+            let (ok, reasons) = check_reproduced_metrics_consistency(&bad, &repro);
+            assert!(
+                !ok && !reasons.is_empty(),
+                "HUB-07: non-object finding_metrics {bad} must fail closed"
+            );
+        }
+        assert_eq!(
+            check_reproduced_metrics_consistency(&Value::Null, &repro),
+            (true, vec![])
+        );
+        assert_eq!(
+            check_reproduced_metrics_consistency(&json!({}), &repro),
+            (true, vec![])
+        );
+    }
 }

@@ -280,9 +280,11 @@ export function MissionsPage({
           setDetail(d);
           setResolvedForSlug(slug);
           // Accept canonical slug redirects (e.g. metro-police-finances -> police-finances)
-          // and replace the browser URL cleanly instead of showing a blank page.
+          // and replace the browser URL cleanly while preserving ?finding= and #hash (WEB-19).
           if (d.slug && d.slug.toLowerCase() !== slug.toLowerCase()) {
-            navigate(`/projects/${encodeURIComponent(d.slug)}`, { replace: true });
+            const curSearch = typeof window !== 'undefined' ? window.location.search : search;
+            const curHash = typeof window !== 'undefined' ? window.location.hash : hash;
+            navigate(`/projects/${encodeURIComponent(d.slug)}${curSearch || ''}${curHash || ''}`, { replace: true });
           }
         })
         .catch((err) => {
@@ -736,7 +738,11 @@ export function MissionsPage({
               <a href="#project-results">Results</a>
               {!isWebsiteAudit && allFindings.length > 0 && <a href="#project-findings">Findings</a>}
               {(hasScopeContent || projectSourcesCount > 0) && <a href="#project-sources">Sources</a>}
-              <a href={`#${PROJECT_TASKS_SECTION_ID}`}>Tasks</a>
+              {(detail.tasks_truncated ||
+                (detail.tasks ?? []).length > 0 ||
+                (detail.planned_tasks ?? []).length > 0) && (
+                <a href={`#${PROJECT_TASKS_SECTION_ID}`}>Tasks</a>
+              )}
             </nav>
 
             {/* 2. INTERACTIVE PROGRESS VISUALISATION (DONUT + 100-TASK MOSAIC) */}
@@ -752,6 +758,7 @@ export function MissionsPage({
             {/* 3. UNIFIED PROJECT PUBLIC LEADERBOARD + 1-LINE JOIN */}
             <div id="project-leaderboard" className="mobile-jump-target">
               <ProjectLeaderboard
+                key={detail.slug}
                 title="Project leaderboard"
                 subtitle={projectLeaderboardSubtitle}
                 allTimeAgents={projectAllAgents}
@@ -1702,13 +1709,15 @@ function TaskPicker({
         name="task_id"
         className="project-task-picker-select"
         value={effectivePickedId}
-        disabled={loading && filteredTasks.length === 0}
+        disabled={Boolean(error) || (loading && filteredTasks.length === 0)}
         onChange={(e) => setPickedTaskId(e.target.value)}
         aria-describedby={showHint ? 'project-task-picker-hint' : undefined}
         {...webMcpFieldAttrs(`Open task ID to claim on ${detail.slug}`)}
       >
         {loading && filteredTasks.length === 0 ? (
           <option value="">Loading open tasks…</option>
+        ) : error && filteredTasks.length === 0 ? (
+          <option value="">Open tasks unavailable</option>
         ) : filteredTasks.length === 0 ? (
           <option value="">No matching open tasks</option>
         ) : (
@@ -2352,11 +2361,19 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         controller.signal,
       )
       .then((res) => {
-        if (!controller.signal.aborted) {
-          setResult(res);
+        if (controller.signal.aborted) return;
+        const nextTotalPages = Math.max(1, Math.ceil(res.total / TASK_TABLE_PAGE_SIZE));
+        const clampedPage = res.total > 0 ? nextTotalPages - 1 : 0;
+        if (page > 0 && res.tasks.length === 0 && clampedPage !== page) {
+          setPage(clampedPage);
           if (!safeQ) {
             setUnfilteredOpenTotal(res.counts.open);
           }
+          return;
+        }
+        setResult(res);
+        if (!safeQ) {
+          setUnfilteredOpenTotal(res.counts.open);
         }
       })
       .catch((err) => {
@@ -2370,11 +2387,14 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
     return () => controller.abort();
   }, [detail, status, debouncedQuery, page, taskRetryTick]);
 
-  const pickerOpenTotal = unfilteredOpenTotal ?? sc?.queued ?? detail.queued_tasks ?? 0;
+  const fallbackOpenTotal =
+    (sc?.queued ?? detail.queued_tasks ?? 0) + (detail.peer_checks_open ?? 0);
+  const pickerOpenTotal = unfilteredOpenTotal ?? fallbackOpenTotal;
+  const hasOpenTasks = pickerOpenTotal > 0;
 
   useEffect(() => {
     const safePickerQ = normalizeServerTaskSearchQuery(debouncedPickerQuery) ?? '';
-    if (pickerOpenTotal <= 0 && !safePickerQ) {
+    if (!hasOpenTasks && !safePickerQ) {
       setPickerResult(null);
       setPickerError(null);
       setPickerLoading(false);
@@ -2405,6 +2425,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
+          setPickerResult(null);
           setPickerError(err instanceof Error ? err.message : 'Could not load open tasks');
         }
       })
@@ -2412,15 +2433,15 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         if (!controller.signal.aborted) setPickerLoading(false);
       });
     return () => controller.abort();
-  }, [detail.slug, detail.completed_tasks, pickerOpenTotal, debouncedPickerQuery, pickerPage, pickerRetryTick]);
+  }, [detail.slug, detail.completed_tasks, hasOpenTasks, debouncedPickerQuery, pickerPage, pickerRetryTick]);
 
   const inlineClaimable = useMemo(
     () => inlineTasks.filter((t) => t.status === 'queued').slice(0, PICKER_MAX_OPTIONS),
     [inlineTasks],
   );
-  const claimableTasks = pickerResult ? pickerResult.tasks : inlineClaimable;
+  const claimableTasks = pickerError ? [] : pickerResult ? pickerResult.tasks : inlineClaimable;
   const effectiveOpenTotal = Math.max(pickerOpenTotal, pickerResult?.counts.open ?? 0, claimableTasks.length);
-  const pickerMatchingTotal = pickerResult ? pickerResult.total : effectiveOpenTotal;
+  const pickerMatchingTotal = pickerError ? 0 : pickerResult ? pickerResult.total : effectiveOpenTotal;
 
   const tabCounts: Record<ProjectTaskStatusFilter, number> = result?.counts ?? {
     all: sc?.total ?? detail.total_tasks,

@@ -486,24 +486,132 @@ fn is_inactive_award_status(status: &str) -> bool {
     )
 }
 
-fn is_inr_or_empty_currency(val: Option<&Value>) -> bool {
+fn is_explicit_inr_currency(val: Option<&Value>) -> bool {
     let s = val_to_clean_str(val).to_ascii_uppercase();
-    s.is_empty()
-        || matches!(
-            s.as_str(),
-            "INR" | "RS" | "RS." | "RUPEES" | "INDIAN RUPEES" | "₹"
-        )
+    matches!(
+        s.as_str(),
+        "INR" | "RS" | "RS." | "RUPEES" | "INDIAN RUPEES" | "₹"
+    )
 }
 
-/// Inspect OCDS `awards[]` or row-level award status to filter cancelled/unsuccessful awards.
-///
-/// Returns:
-/// - `Some(Some(sum))` when an `awards[]` array yields a positive active INR award sum.
-/// - `Some(None)` when `awards[]` or row-level award status indicates all awards are cancelled/unsuccessful.
-/// - `None` when no `awards[]` array or inactive status is present (fall back to scalar fields).
-fn active_awards_override_inr(rec: &Record) -> Option<Option<f64>> {
+fn is_inr_or_empty_currency(val: Option<&Value>) -> bool {
+    let s = val_to_clean_str(val);
+    s.is_empty() || is_explicit_inr_currency(val)
+}
+
+fn currency_assumed_false(rec: &Record) -> bool {
+    matches!(rec.get("currency_assumed_inr"), Some(Value::Bool(false)))
+}
+
+fn tender_status_is_cancelled(rec: &Record) -> bool {
+    let status = first_nonempty_str(rec, &["tender_status", "tender/status"], "");
+    is_inactive_award_status(&status)
+}
+
+fn is_real_vendor(raw: &str) -> bool {
+    let key = norm_key_str(raw, "");
+    if key.is_empty() || !key.chars().any(char::is_alphanumeric) {
+        return false;
+    }
+    !matches!(
+        key.as_str(),
+        "na" | "n/a"
+            | "n.a."
+            | "nil"
+            | "null"
+            | "none"
+            | "unknown"
+            | "unspecified"
+            | "unspecified vendor"
+            | "not available"
+            | "not disclosed"
+            | "not specified"
+            | "not applicable"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AwardInrStatus {
+    Amount(f64),
+    NoAmount,
+    NonInr,
+}
+
+fn extract_award_inr(rec: &Record, awd: &Record) -> AwardInrStatus {
+    let assume_false = currency_assumed_false(rec);
+    match awd.get("value") {
+        Some(Value::Object(vobj)) => {
+            let curr_val = first_non_blank_value(vobj, &["currency"])
+                .or_else(|| first_non_blank_value(awd, &["currency"]));
+            let raw_amt = to_float_opt(vobj.get("amount"));
+            if !is_inr_or_empty_currency(curr_val) {
+                return AwardInrStatus::NonInr;
+            }
+            let Some(amt) = raw_amt else {
+                return AwardInrStatus::NoAmount;
+            };
+            if assume_false && !is_explicit_inr_currency(curr_val) {
+                return AwardInrStatus::NonInr;
+            }
+            AwardInrStatus::Amount(amt)
+        }
+        _ => {
+            let curr_val = first_non_blank_value(awd, &["currency"]);
+            if !is_inr_or_empty_currency(curr_val) {
+                return AwardInrStatus::NonInr;
+            }
+            // ENG-07: When `value_inr` is explicitly present as `null`, never fall through to raw
+            // `value`/`amount` as a positive INR amount. Only classify as `NonInr` when currency is
+            // not explicitly INR; explicit-INR zero/negative awards from OCDS flattening (`value: 0.0`
+            // or `< 0.0`, `currency: "INR"`, `value_inr: null`) must not be misclassified as NonInr.
+            if awd.contains_key("value_inr") {
+                if let Some(v_inr) = to_float_opt(awd.get("value_inr")) {
+                    return AwardInrStatus::Amount(v_inr);
+                }
+                if let Some(raw_val) = first_non_blank_value(awd, &["value", "amount"]) {
+                    if !is_explicit_inr_currency(curr_val) {
+                        return AwardInrStatus::NonInr;
+                    }
+                    if let Some(raw_amt) = to_float_opt(Some(raw_val)) {
+                        if raw_amt < 0.0 {
+                            return AwardInrStatus::Amount(raw_amt);
+                        }
+                    }
+                }
+                return AwardInrStatus::NoAmount;
+            }
+            let raw_amt = to_float_opt(first_non_blank_value(awd, &["value", "amount"]));
+            let Some(amt) = raw_amt else {
+                return AwardInrStatus::NoAmount;
+            };
+            if assume_false && !is_explicit_inr_currency(curr_val) {
+                return AwardInrStatus::NonInr;
+            }
+            AwardInrStatus::Amount(amt)
+        }
+    }
+}
+
+/// Result of inspecting OCDS `awards[]` or row-level award/tender status (ENG-11 / ENG-12).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ActiveAwardsOverride {
+    NoAwards,
+    ActiveInrSum(f64),
+    AllCancelled,
+    NonInrOnly,
+    ActiveNoAmount,
+    ActiveNegative,
+}
+
+fn active_awards_override_inr(rec: &Record) -> ActiveAwardsOverride {
+    if tender_status_is_cancelled(rec) {
+        return ActiveAwardsOverride::AllCancelled;
+    }
     if let Some(Value::Array(raw_awards)) = rec.get("awards") {
         let mut saw_obj = false;
+        let mut saw_active = false;
+        let mut saw_non_inr = false;
+        let mut saw_negative = false;
         let mut active_sum = 0.0_f64;
         let mut has_active_val = false;
         for awd_val in raw_awards {
@@ -515,39 +623,40 @@ fn active_awards_override_inr(rec: &Record) -> Option<Option<f64>> {
             if is_inactive_award_status(&status) {
                 continue;
             }
-            let (amt_opt, is_inr) = match awd.get("value") {
-                Some(Value::Object(vobj)) => (
-                    to_float_opt(vobj.get("amount")),
-                    is_inr_or_empty_currency(
-                        first_non_blank_value(vobj, &["currency"])
-                            .or_else(|| first_non_blank_value(awd, &["currency"])),
-                    ),
-                ),
-                _ => (
-                    to_float_opt(first_non_blank_value(
-                        awd,
-                        &["value_inr", "value", "amount"],
-                    )),
-                    is_inr_or_empty_currency(first_non_blank_value(awd, &["currency"])),
-                ),
-            };
-            if is_inr {
-                if let Some(v) = amt_opt.filter(|&x| x > 0.0) {
-                    let next = active_sum + v;
-                    if !next.is_finite() {
-                        return Some(None);
+            saw_active = true;
+            match extract_award_inr(rec, awd) {
+                AwardInrStatus::Amount(v) => {
+                    if v < 0.0 {
+                        saw_negative = true;
+                    } else if v > 0.0 {
+                        let next = active_sum + v;
+                        if !next.is_finite() {
+                            return ActiveAwardsOverride::NonInrOnly;
+                        }
+                        active_sum = next;
+                        has_active_val = true;
                     }
-                    active_sum = next;
-                    has_active_val = true;
                 }
+                AwardInrStatus::NonInr => {
+                    saw_non_inr = true;
+                }
+                AwardInrStatus::NoAmount => {}
             }
         }
         if saw_obj {
-            return Some(if has_active_val {
-                Some(active_sum)
-            } else {
-                None
-            });
+            if !saw_active {
+                return ActiveAwardsOverride::AllCancelled;
+            }
+            if saw_non_inr {
+                return ActiveAwardsOverride::NonInrOnly;
+            }
+            if saw_negative {
+                return ActiveAwardsOverride::ActiveNegative;
+            }
+            if has_active_val {
+                return ActiveAwardsOverride::ActiveInrSum(active_sum);
+            }
+            return ActiveAwardsOverride::ActiveNoAmount;
         }
     }
 
@@ -562,9 +671,9 @@ fn active_awards_override_inr(rec: &Record) -> Option<Option<f64>> {
         "",
     );
     if is_inactive_award_status(&row_status) {
-        return Some(None);
+        return ActiveAwardsOverride::AllCancelled;
     }
-    None
+    ActiveAwardsOverride::NoAwards
 }
 
 fn extract_real_buyer(rec: &Record) -> Option<String> {
@@ -593,6 +702,7 @@ fn tender_raw_is_inr(rec: &Record) -> bool {
             "tender/value/currency",
             "tender_value_currency",
             "tender_estimate_currency",
+            "estimate_currency",
         ],
     )
     .or_else(|| {
@@ -603,7 +713,11 @@ fn tender_raw_is_inr(rec: &Record) -> bool {
             .and_then(|v| first_non_blank_value(v, &["currency"]))
     })
     .or_else(|| first_non_blank_value(rec, &["currency"]));
-    is_inr_or_empty_currency(currency_val)
+    if currency_assumed_false(rec) {
+        is_explicit_inr_currency(currency_val)
+    } else {
+        is_inr_or_empty_currency(currency_val)
+    }
 }
 
 fn award_raw_is_inr(rec: &Record) -> bool {
@@ -616,7 +730,11 @@ fn award_raw_is_inr(rec: &Record) -> bool {
             "currency",
         ],
     );
-    is_inr_or_empty_currency(currency_val)
+    if currency_assumed_false(rec) {
+        is_explicit_inr_currency(currency_val)
+    } else {
+        is_inr_or_empty_currency(currency_val)
+    }
 }
 
 fn extract_m4_tender_estimate(rec: &Record) -> f64 {
@@ -641,21 +759,11 @@ fn record_is_cancelled_or_unawarded(rec: &Record) -> bool {
     if rec.get("has_award") == Some(&Value::Bool(false)) {
         return true;
     }
-    let row_status = first_nonempty_str(
-        rec,
-        &[
-            "award_status",
-            "awards/0/status",
-            "award/status",
-            "Award Status",
-            "tender_status",
-            "tender/status",
-        ],
-        "",
-    );
-    if is_inactive_award_status(&row_status) {
+    // Check tender-level status independently first so `award_status: "active"` cannot shadow a cancelled tender (ENG-08).
+    if tender_status_is_cancelled(rec) {
         return true;
     }
+    // Prefer structured `awards[]` over raw flat `awards/0/status` columns preserved by OCDS flat normalization (ENG-08).
     if let Some(Value::Array(raw_awards)) = rec.get("awards") {
         let mut saw_obj = false;
         let mut any_active = false;
@@ -670,19 +778,34 @@ fn record_is_cancelled_or_unawarded(rec: &Record) -> bool {
                 break;
             }
         }
-        if saw_obj && !any_active {
-            return true;
+        if saw_obj {
+            return !any_active;
         }
     }
-    false
+    let row_status = first_nonempty_str(
+        rec,
+        &[
+            "award_status",
+            "awards/0/status",
+            "award/status",
+            "Award Status",
+        ],
+        "",
+    );
+    is_inactive_award_status(&row_status)
 }
 
 fn extract_m3_award_value_with_neg(rec: &Record) -> (f64, bool) {
-    if rec.get("has_award") == Some(&Value::Bool(false)) {
+    if rec.get("has_award") == Some(&Value::Bool(false)) || tender_status_is_cancelled(rec) {
         return (0.0, false);
     }
-    if let Some(ov) = active_awards_override_inr(rec) {
-        return (ov.unwrap_or(0.0), false);
+    match active_awards_override_inr(rec) {
+        ActiveAwardsOverride::ActiveInrSum(sum) => return (sum, false),
+        ActiveAwardsOverride::ActiveNegative => return (0.0, true),
+        ActiveAwardsOverride::AllCancelled
+        | ActiveAwardsOverride::NonInrOnly
+        | ActiveAwardsOverride::ActiveNoAmount => return (0.0, false),
+        ActiveAwardsOverride::NoAwards => {}
     }
     let mut keys: Vec<&str> = vec![
         "award_amount_inr",
@@ -690,12 +813,16 @@ fn extract_m3_award_value_with_neg(rec: &Record) -> (f64, bool) {
         "award_value_inr",
         "contract_value_inr",
     ];
+    let amount_type_is_estimate =
+        norm_str(rec.get("amount_type"), "").eq_ignore_ascii_case("tender_estimate");
     if award_raw_is_inr(rec) {
         keys.push("awards/0/value/amount");
-    }
-    if rec.get("has_award") != Some(&Value::Bool(true)) {
-        keys.push("value_inr");
-        keys.push("l1_bid_inr");
+        // ENG-28: Allow value_inr / l1_bid_inr whenever has_award != Some(false) (checked above),
+        // award_raw_is_inr(rec) is true, and amount_type is not tender_estimate.
+        if !amount_type_is_estimate {
+            keys.push("value_inr");
+            keys.push("l1_bid_inr");
+        }
     }
     let mut saw_negative = false;
     for key in &keys {
@@ -720,6 +847,8 @@ struct M3AwardAttribution {
     total_active_inr: f64,
     saw_non_inr: bool,
     saw_negative: bool,
+    saw_unidentified_award: bool,
+    saw_overflow: bool,
 }
 
 fn extract_award_suppliers(awd: &Record) -> Vec<(String, Option<f64>)> {
@@ -732,7 +861,7 @@ fn extract_award_suppliers(awd: &Record) -> Vec<(String, Option<f64>)> {
                         sobj,
                         &["name", "supplier_name", "vendor_name"],
                     ));
-                    if !name.is_empty() {
+                    if is_real_vendor(&name) {
                         let explicit_amt = to_float_opt(first_non_blank_value(
                             sobj,
                             &["award_amount_inr", "amount_inr", "value_inr"],
@@ -743,7 +872,7 @@ fn extract_award_suppliers(awd: &Record) -> Vec<(String, Option<f64>)> {
                 }
                 Value::String(sstr) => {
                     let name = sstr.trim().to_string();
-                    if !name.is_empty() {
+                    if is_real_vendor(&name) {
                         out.push((name, None));
                     }
                 }
@@ -756,7 +885,7 @@ fn extract_award_suppliers(awd: &Record) -> Vec<(String, Option<f64>)> {
             awd,
             &["supplier_name", "vendor_name", "awardee", "supplier"],
         ));
-        if !single.is_empty() {
+        if is_real_vendor(&single) {
             out.push((single, None));
         }
     }
@@ -770,12 +899,14 @@ struct ActiveAward {
 }
 
 fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
-    if rec.get("has_award") == Some(&Value::Bool(false)) {
+    if rec.get("has_award") == Some(&Value::Bool(false)) || tender_status_is_cancelled(rec) {
         return M3AwardAttribution {
             entries: Vec::new(),
             total_active_inr: 0.0,
             saw_non_inr: false,
             saw_negative: false,
+            saw_unidentified_award: false,
+            saw_overflow: false,
         };
     }
 
@@ -786,6 +917,8 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
             let mut total_active_inr = 0.0_f64;
             let mut saw_non_inr = false;
             let mut saw_negative = false;
+            let mut saw_unidentified_award = false;
+            let mut saw_overflow = false;
             let mut any_award_had_suppliers = false;
 
             for (i, awd_val) in raw_awards.iter().enumerate() {
@@ -797,35 +930,26 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
                 if is_inactive_award_status(&status) {
                     continue;
                 }
-                let (amt_opt, is_inr) = match awd.get("value") {
-                    Some(Value::Object(vobj)) => (
-                        to_float_opt(vobj.get("amount")),
-                        is_inr_or_empty_currency(
-                            first_non_blank_value(vobj, &["currency"])
-                                .or_else(|| first_non_blank_value(awd, &["currency"])),
-                        ),
-                    ),
-                    _ => (
-                        to_float_opt(first_non_blank_value(
-                            awd,
-                            &["value_inr", "value", "amount"],
-                        )),
-                        is_inr_or_empty_currency(first_non_blank_value(awd, &["currency"])),
-                    ),
-                };
-                if !is_inr {
-                    saw_non_inr = true;
-                    continue;
-                }
-                if amt_opt.is_some_and(|x| x < 0.0) {
-                    saw_negative = true;
-                    continue;
-                }
-                let Some(val) = amt_opt.filter(|&x| x > 0.0) else {
-                    continue;
+                let val = match extract_award_inr(rec, awd) {
+                    AwardInrStatus::NonInr => {
+                        saw_non_inr = true;
+                        continue;
+                    }
+                    AwardInrStatus::NoAmount => continue,
+                    AwardInrStatus::Amount(x) => {
+                        if x < 0.0 {
+                            saw_negative = true;
+                            continue;
+                        }
+                        if x <= 0.0 {
+                            continue;
+                        }
+                        x
+                    }
                 };
                 let next_total = total_active_inr + val;
                 if !next_total.is_finite() {
+                    saw_overflow = true;
                     continue;
                 }
                 total_active_inr = next_total;
@@ -851,7 +975,7 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
                 if sups.is_empty() {
                     if orig_idx == 0 {
                         let s0 = val_to_clean_str(rec.get("awards/0/suppliers/0/name"));
-                        if !s0.is_empty() {
+                        if is_real_vendor(&s0) {
                             sups.push((s0, None));
                         }
                     }
@@ -861,16 +985,20 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
                             &["vendor_name", "supplier_name", "awardee"],
                             "",
                         );
-                        if !fallback.is_empty() {
+                        if is_real_vendor(&fallback) {
                             sups.push((fallback, None));
                         }
                     }
                 }
                 if sups.is_empty() {
+                    saw_unidentified_award = true;
                     continue;
                 }
                 let explicit_sum: f64 = sups.iter().filter_map(|(_, a)| *a).sum();
-                if sups.iter().all(|(_, a)| a.is_some()) && explicit_sum > 0.0 {
+                if sups.iter().all(|(_, a)| a.is_some())
+                    && explicit_sum.is_finite()
+                    && explicit_sum > 0.0
+                {
                     for (name, amt_opt) in sups {
                         if let Some(a) = amt_opt {
                             entries.push((name, a));
@@ -889,6 +1017,8 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
                 total_active_inr,
                 saw_non_inr,
                 saw_negative,
+                saw_unidentified_award,
+                saw_overflow,
             };
         }
     }
@@ -909,13 +1039,22 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
             total_active_inr: 0.0,
             saw_non_inr: false,
             saw_negative: false,
+            saw_unidentified_award: false,
+            saw_overflow: false,
         };
     }
 
     let saw_non_inr = !award_raw_is_inr(rec)
-        && to_float_opt(rec.get("awards/0/value/amount"))
-            .filter(|&v| v > 0.0)
-            .is_some();
+        && first_non_blank_value(
+            rec,
+            &[
+                "awards/0/value/amount",
+                "award_value_original",
+                "value_inr",
+                "l1_bid_inr",
+            ],
+        )
+        .is_some();
     let (val, saw_negative) = extract_m3_award_value_with_neg(rec);
     let vendor_raw = first_nonempty_str(
         rec,
@@ -928,49 +1067,68 @@ fn extract_m3_award_attributions(rec: &Record) -> M3AwardAttribution {
         "",
     );
     let mut entries = Vec::new();
-    if val > 0.0 && !vendor_raw.is_empty() {
-        entries.push((vendor_raw, val));
+    let mut saw_unidentified_award = false;
+    if val > 0.0 {
+        if is_real_vendor(&vendor_raw) {
+            entries.push((vendor_raw, val));
+        } else {
+            saw_unidentified_award = true;
+        }
     }
     M3AwardAttribution {
         entries,
         total_active_inr: val,
         saw_non_inr,
         saw_negative,
+        saw_unidentified_award,
+        saw_overflow: false,
     }
 }
 
 fn extract_typed_value(rec: &Record) -> (f64, String) {
+    if tender_status_is_cancelled(rec) {
+        return (0.0, "unrecorded".to_string());
+    }
     let has_award_false = rec.get("has_award") == Some(&Value::Bool(false));
     let mut award_suppressed = has_award_false;
 
     if !has_award_false {
-        if let Some(ov) = active_awards_override_inr(rec) {
-            if let Some(val) = ov.filter(|&v| v > 0.0) {
-                return (val, "award_value".to_string());
+        match active_awards_override_inr(rec) {
+            ActiveAwardsOverride::ActiveInrSum(val) => {
+                if val > 0.0 {
+                    return (val, "award_value".to_string());
+                }
+                award_suppressed = true;
             }
-            award_suppressed = true;
-        } else {
-            for key in [
-                "awarded_value_inr",
-                "award_amount_inr",
-                "contract_value_inr",
-            ] {
-                if let Some(val) = to_float_opt(rec.get(key)) {
-                    if val > 0.0 {
-                        return (val, "award_value".to_string());
+            ActiveAwardsOverride::AllCancelled
+            | ActiveAwardsOverride::NonInrOnly
+            | ActiveAwardsOverride::ActiveNoAmount
+            | ActiveAwardsOverride::ActiveNegative => {
+                award_suppressed = true;
+            }
+            ActiveAwardsOverride::NoAwards => {
+                for key in [
+                    "awarded_value_inr",
+                    "award_amount_inr",
+                    "contract_value_inr",
+                ] {
+                    if let Some(val) = to_float_opt(rec.get(key)) {
+                        if val > 0.0 {
+                            return (val, "award_value".to_string());
+                        }
                     }
                 }
-            }
-            if award_raw_is_inr(rec) {
-                if let Some(val) = to_float_opt(rec.get("awards/0/value/amount")) {
-                    if val > 0.0 {
-                        return (val, "award_value".to_string());
+                if award_raw_is_inr(rec) {
+                    if let Some(val) = to_float_opt(rec.get("awards/0/value/amount")) {
+                        if val > 0.0 {
+                            return (val, "award_value".to_string());
+                        }
                     }
                 }
-            }
-            if let Some(aw_val) = to_float_opt(rec.get("award_value_inr")) {
-                if aw_val > 0.0 {
-                    return (aw_val, "award_value".to_string());
+                if let Some(aw_val) = to_float_opt(rec.get("award_value_inr")) {
+                    if aw_val > 0.0 {
+                        return (aw_val, "award_value".to_string());
+                    }
                 }
             }
         }
@@ -999,6 +1157,9 @@ fn extract_typed_value(rec: &Record) -> (f64, String) {
                     if !explicit.is_empty() && !explicit.eq_ignore_ascii_case("award_value") {
                         return (val, explicit);
                     }
+                    continue;
+                }
+                if !award_raw_is_inr(rec) {
                     continue;
                 }
                 return (
@@ -1133,6 +1294,9 @@ fn cap_leads_deterministically(
             .total_cmp(&a.monetary_exposure_inr)
             .then_with(|| a.entity_name.cmp(&b.entity_name))
             .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.source_locator.cmp(&b.source_locator))
+            .then_with(|| a.fiscal_year.cmp(&b.fiscal_year))
+            .then_with(|| a.jurisdiction.cmp(&b.jurisdiction))
     });
     let total_detected = leads.len();
     let max_leads = match to_int_opt(ctx.get("max_leads")) {
@@ -1143,6 +1307,26 @@ fn cap_leads_deterministically(
         leads.truncate(max_leads);
     }
     (leads, total_detected)
+}
+
+fn bounded_ctx_float(
+    ctx: &Context,
+    key: &str,
+    default: f64,
+    min_inclusive: Option<f64>,
+    min_exclusive: Option<f64>,
+    max_inclusive: Option<f64>,
+    max_exclusive: Option<f64>,
+) -> f64 {
+    to_float_opt(ctx.get(key))
+        .filter(|&v| {
+            v.is_finite()
+                && min_inclusive.is_none_or(|lo| v >= lo)
+                && min_exclusive.is_none_or(|lo| v > lo)
+                && max_inclusive.is_none_or(|hi| v <= hi)
+                && max_exclusive.is_none_or(|hi| v < hi)
+        })
+        .unwrap_or(default)
 }
 
 struct ThresholdSchedule {
@@ -1263,6 +1447,7 @@ fn has_explicit_m4_item_and_unit(rec: &Record) -> bool {
         &[
             "item_category",
             "tenderclassification/description",
+            "tender/classification/description",
             "sku_category",
             "item_name",
         ],
@@ -1286,6 +1471,7 @@ fn m4_sku_key(rec: &Record, unit_price: f64) -> ((String, String), String, Strin
         &[
             "item_category",
             "tenderclassification/description",
+            "tender/classification/description",
             "sku_category",
             "item_name",
         ],
@@ -1327,19 +1513,26 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     let min_tenders = to_int_opt(ctx.get("min_tenders")).unwrap_or(4).max(1) as usize;
-    let single_bid_share_threshold = to_float(ctx.get("single_bid_share_threshold"), 0.35);
-    let short_window_limit = to_int_opt(ctx.get("short_window_days")).unwrap_or(14);
+    let single_bid_share_threshold = bounded_ctx_float(
+        ctx,
+        "single_bid_share_threshold",
+        0.35,
+        None,
+        Some(0.0),
+        None,
+        Some(1.0),
+    );
+    let short_window_limit = to_int_opt(ctx.get("short_window_days"))
+        .filter(|&d| d > 0)
+        .unwrap_or(14);
 
     let mut total_audited = 0.0_f64;
-    let mut all_amount_types: Vec<String> = Vec::with_capacity(records.len());
+    let mut all_amount_types: Vec<String> = Vec::new();
     let mut by_buyer: BTreeMap<String, Vec<(usize, &Record)>> = BTreeMap::new();
     let mut buyer_label_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut missing_buyer_unevaluable: usize = 0;
 
     for (idx, rec) in records.iter().enumerate() {
-        let (val, vtype) = extract_typed_value(rec);
-        add_audited_finite(&mut total_audited, val);
-        all_amount_types.push(vtype);
         let Some(buyer_raw) = extract_real_buyer(rec) else {
             missing_buyer_unevaluable += 1;
             continue;
@@ -1368,14 +1561,24 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .unwrap_or_else(|| "Unspecified Public Buyer".to_string());
 
         let mut competitive: Vec<(usize, &Record)> = Vec::new();
-        let mut non_competitive_count: usize = 0;
+        let mut non_competitive_rows: Vec<(usize, &Record)> = Vec::new();
         let mut unknown_method_count: usize = 0;
 
         for &(idx, rec) in indexed_rows {
             match classify_m1_procurement_method(rec) {
                 MethodClass::Competitive => competitive.push((idx, rec)),
-                MethodClass::NonCompetitive => non_competitive_count += 1,
+                MethodClass::NonCompetitive => non_competitive_rows.push((idx, rec)),
                 MethodClass::Unknown => unknown_method_count += 1,
+            }
+        }
+        let non_competitive_count = non_competitive_rows.len();
+
+        // Credit cleared non-competitive records (excluding cancelled/unawarded tenders, ENG-29).
+        for &(_, rec) in &non_competitive_rows {
+            if !record_is_cancelled_or_unawarded(rec) {
+                let (val, vtype) = extract_typed_value(rec);
+                add_audited_finite(&mut total_audited, val);
+                all_amount_types.push(vtype);
             }
         }
 
@@ -1390,7 +1593,7 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             continue;
         }
 
-        let mut positive_bid_count: usize = 0;
+        let mut positive_bid_rows: Vec<(usize, &Record)> = Vec::new();
         let mut multi_bid_count: usize = 0;
         let mut zero_bid_count: usize = 0;
         let mut unknown_bid_count: usize = 0;
@@ -1423,7 +1626,7 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 continue;
             }
 
-            positive_bid_count += 1;
+            positive_bid_rows.push((idx, rec));
             let window_days = extract_bid_window_days(rec);
             if bc == 1 {
                 single_bid_rows.push((idx, rec));
@@ -1437,8 +1640,8 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     ],
                     "",
                 );
-                let vendor_key = norm_key_str(&vendor_raw, "");
-                if !vendor_key.is_empty() && vendor_key != "unspecified vendor" {
+                if is_real_vendor(&vendor_raw) {
+                    let vendor_key = norm_key_str(&vendor_raw, "");
                     vendor_single_rows
                         .entry(vendor_key.clone())
                         .or_default()
@@ -1458,6 +1661,7 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 multi_bid_count += 1;
             }
         }
+        let positive_bid_count = positive_bid_rows.len();
 
         if positive_bid_count == 0 {
             let uncounted_competitive = unknown_bid_count + zero_bid_count;
@@ -1481,12 +1685,18 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         }
 
-        let share_triggered =
-            positive_bid_count >= min_tenders && single_share > single_bid_share_threshold;
+        let share_triggered = !single_bid_rows.is_empty()
+            && positive_bid_count >= min_tenders
+            && single_share > single_bid_share_threshold;
         let repeat_triggered = !repeat_vendors.is_empty();
         let short_window_triggered = short_window_single_rows.len() >= 2;
 
         if !(share_triggered || repeat_triggered || short_window_triggered) {
+            for &(_, rec) in &positive_bid_rows {
+                let (val, vtype) = extract_typed_value(rec);
+                add_audited_finite(&mut total_audited, val);
+                all_amount_types.push(vtype);
+            }
             cleared_count += positive_bid_count + non_competitive_count + cancelled_unawarded_count;
             unevaluable_count += unknown_bid_count + zero_bid_count + unknown_method_count;
             continue;
@@ -1503,6 +1713,11 @@ pub fn run_m1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             unevaluable_count += single_bid_rows.len() + multi_bid_count;
             unevaluable_buyer_groups += 1;
             continue;
+        }
+        for &(_, rec) in &positive_bid_rows {
+            let (val, vtype) = extract_typed_value(rec);
+            add_audited_finite(&mut total_audited, val);
+            all_amount_types.push(vtype);
         }
         let lead_amount_type = summarize_amount_type(
             &typed_single
@@ -1876,21 +2091,24 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         return Ok(fail);
     }
 
-    let lower_ratio = to_float(ctx.get("lower_ratio"), 0.85);
-    let upper_ratio = to_float(ctx.get("upper_ratio"), 0.999);
+    let raw_lower = bounded_ctx_float(ctx, "lower_ratio", 0.85, None, Some(0.0), None, Some(1.0));
+    let raw_upper = bounded_ctx_float(ctx, "upper_ratio", 0.999, None, Some(0.0), Some(1.0), None);
+    let (lower_ratio, upper_ratio) = if raw_lower < raw_upper {
+        (raw_lower, raw_upper)
+    } else {
+        (0.85, 0.999)
+    };
     let window_days_limit = to_int_opt(ctx.get("window_days")).unwrap_or(60).max(0);
     let min_cluster_count = to_int_opt(ctx.get("min_cluster_count")).unwrap_or(3).max(1) as usize;
 
     let mut total_audited = 0.0_f64;
-    let mut all_amount_types: Vec<String> = Vec::with_capacity(records.len());
+    let mut all_amount_types: Vec<String> = Vec::new();
 
     // Store val_type strings in a Vec indexed by record idx so M2Row can borrow cleanly
     let mut record_types: Vec<String> = Vec::with_capacity(records.len());
     let mut record_vals: Vec<f64> = Vec::with_capacity(records.len());
     for rec in records {
         let (val, vtype) = extract_typed_value(rec);
-        add_audited_finite(&mut total_audited, val);
-        all_amount_types.push(vtype.clone());
         record_vals.push(val);
         record_types.push(vtype);
     }
@@ -1900,12 +2118,26 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut m2_cat_labels: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut flagged_record_indices: HashSet<usize> = HashSet::new();
     let mut unevaluable_indices: HashSet<usize> = HashSet::new();
+    let mut cancelled_tender_indices: HashSet<usize> = HashSet::new();
+    let mut cancelled_award_indices: HashSet<usize> = HashSet::new();
 
     for (idx, rec) in records.iter().enumerate() {
         let Some(buyer_raw) = extract_real_buyer(rec) else {
             unevaluable_indices.insert(idx);
             continue;
         };
+        // ENG-12: Exclude cancelled tenders and all-cancelled awards from both Track A and Track B.
+        if tender_status_is_cancelled(rec) {
+            cancelled_tender_indices.insert(idx);
+            continue;
+        }
+        if matches!(
+            active_awards_override_inr(rec),
+            ActiveAwardsOverride::AllCancelled
+        ) {
+            cancelled_award_indices.insert(idx);
+            continue;
+        }
         let cat_raw = first_nonempty_str(
             rec,
             &[
@@ -2493,12 +2725,26 @@ pub fn run_m2(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     for (idx, val) in record_vals.iter().enumerate() {
-        if flagged_record_indices.contains(&idx) {
+        if flagged_record_indices.contains(&idx)
+            || cancelled_tender_indices.contains(&idx)
+            || cancelled_award_indices.contains(&idx)
+        {
             continue;
         }
         if *val <= 0.0 {
             unevaluable_indices.insert(idx);
         }
+    }
+    // Credit monetary_audited_inr only for evaluated records (not unevaluable or cancelled, ENG-29).
+    for (idx, val) in record_vals.iter().enumerate() {
+        if unevaluable_indices.contains(&idx)
+            || cancelled_tender_indices.contains(&idx)
+            || cancelled_award_indices.contains(&idx)
+        {
+            continue;
+        }
+        add_audited_finite(&mut total_audited, *val);
+        all_amount_types.push(record_types[idx].clone());
     }
 
     let cleared_count = records
@@ -2553,8 +2799,17 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         return Ok(fail);
     }
 
-    let hhi_threshold = to_float(ctx.get("hhi_threshold"), 0.35);
-    let share_threshold = to_float(ctx.get("share_threshold"), 0.40);
+    let hhi_threshold =
+        bounded_ctx_float(ctx, "hhi_threshold", 0.35, None, Some(0.0), None, Some(1.0));
+    let share_threshold = bounded_ctx_float(
+        ctx,
+        "share_threshold",
+        0.40,
+        None,
+        Some(0.0),
+        None,
+        Some(1.0),
+    );
     let min_group_tenders = to_int_opt(ctx.get("min_group_tenders")).unwrap_or(4).max(1) as usize;
 
     let mut total_audited = 0.0_f64;
@@ -2594,9 +2849,15 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .or_insert(0) += 1;
 
         let attr = extract_m3_award_attributions(rec);
-        add_audited_finite(&mut total_audited, attr.total_active_inr);
+        // ENG-13: Quarantine any record where an active award fails attribution (unidentified supplier,
+        // non-INR currency, negative value, or overflow) so partial subsets cannot inflate HHI/share.
+        if attr.saw_non_inr || attr.saw_negative || attr.saw_unidentified_award || attr.saw_overflow
+        {
+            unevaluable_count += 1;
+            continue;
+        }
         if attr.entries.is_empty() {
-            if attr.saw_non_inr || attr.saw_negative || attr.total_active_inr > 0.0 {
+            if attr.total_active_inr > 0.0 {
                 unevaluable_count += 1;
             } else {
                 unawarded_cleared += 1;
@@ -2639,8 +2900,8 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             let val = attr.total_active_inr;
             let mut row_seen_vendors: HashSet<String> = HashSet::new();
             for (vendor_raw, awd_val) in attr.entries {
-                let vendor_key = norm_key_str(&vendor_raw, "");
-                if awd_val > 0.0 && !vendor_key.is_empty() {
+                if awd_val > 0.0 && is_real_vendor(&vendor_raw) {
+                    let vendor_key = norm_key_str(&vendor_raw, "");
                     *vendor_totals.entry(vendor_key.clone()).or_insert(0.0) += awd_val;
                     if row_seen_vendors.insert(vendor_key.clone()) {
                         *vendor_counts.entry(vendor_key.clone()).or_insert(0) += 1;
@@ -2693,6 +2954,7 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             cleared_count += rows.len();
             continue;
         }
+        add_audited_finite(&mut total_audited, group_value);
 
         let shares: Vec<(String, f64)> = vendor_totals
             .iter()
@@ -3012,15 +3274,63 @@ pub fn run_m3(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     })
 }
 
+fn m4_record_is_non_inr(rec: &Record) -> bool {
+    match active_awards_override_inr(rec) {
+        ActiveAwardsOverride::NonInrOnly => true,
+        ActiveAwardsOverride::ActiveInrSum(_)
+        | ActiveAwardsOverride::ActiveNoAmount
+        | ActiveAwardsOverride::ActiveNegative
+        | ActiveAwardsOverride::AllCancelled => false,
+        ActiveAwardsOverride::NoAwards => {
+            let flat_curr = first_non_blank_value(
+                rec,
+                &[
+                    "awards/0/value/currency",
+                    "award_value_currency",
+                    "award_currency",
+                    "currency",
+                ],
+            );
+            !is_inr_or_empty_currency(flat_curr)
+                || (currency_assumed_false(rec)
+                    && !is_explicit_inr_currency(flat_curr)
+                    && first_non_blank_value(
+                        rec,
+                        &["award_value_original", "awards/0/value/amount", "value_inr"],
+                    )
+                    .is_some())
+        }
+    }
+}
+
 fn get_m4_award_val(rec: &Record, unit_price: f64, qty: f64) -> (f64, bool) {
-    if rec.get("has_award") == Some(&Value::Bool(false)) {
+    if rec.get("has_award") == Some(&Value::Bool(false)) || tender_status_is_cancelled(rec) {
         return (0.0, false);
     }
-    if let Some(ov) = active_awards_override_inr(rec) {
-        if let Some(val) = ov.filter(|&v| v > 0.0) {
-            return (val, true);
+    match active_awards_override_inr(rec) {
+        ActiveAwardsOverride::ActiveInrSum(val) => {
+            if val > 0.0 {
+                return (val, true);
+            }
+            return (0.0, false);
         }
-        return (0.0, false);
+        ActiveAwardsOverride::AllCancelled
+        | ActiveAwardsOverride::NonInrOnly
+        | ActiveAwardsOverride::ActiveNegative => {
+            return (0.0, false);
+        }
+        ActiveAwardsOverride::ActiveNoAmount => {
+            // ENG-11: Price-omitted active INR award allows BOQ Check 4A unit_price * qty
+            // while keeping has_explicit_award = false so Check 4B/4C cannot trigger falsely.
+            if unit_price > 0.0 {
+                let prod = unit_price * qty;
+                if prod.is_finite() {
+                    return (prod, false);
+                }
+            }
+            return (0.0, false);
+        }
+        ActiveAwardsOverride::NoAwards => {}
     }
     for key in [
         "awarded_value_inr",
@@ -3060,38 +3370,62 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         return Ok(fail);
     }
 
-    let mad_cutoff = to_float(ctx.get("mad_cutoff"), 2.5);
-    let median_ratio_cutoff = to_float(ctx.get("median_ratio_cutoff"), 1.75);
-    let escalation_cutoff_pct = to_float(ctx.get("escalation_cutoff_pct"), 20.0);
-    let min_tender_estimate_inr = to_float(ctx.get("min_tender_estimate_inr"), 10_000.0);
-    let min_escalation_inr = to_float(ctx.get("min_escalation_inr"), 100_000.0);
+    let mad_cutoff = bounded_ctx_float(ctx, "mad_cutoff", 2.5, None, Some(0.0), None, None);
+    let median_ratio_cutoff = bounded_ctx_float(
+        ctx,
+        "median_ratio_cutoff",
+        1.75,
+        None,
+        Some(1.0),
+        None,
+        None,
+    );
+    let escalation_cutoff_pct = bounded_ctx_float(
+        ctx,
+        "escalation_cutoff_pct",
+        20.0,
+        None,
+        Some(0.0),
+        None,
+        None,
+    );
+    let min_tender_estimate_inr = bounded_ctx_float(
+        ctx,
+        "min_tender_estimate_inr",
+        10_000.0,
+        Some(0.0),
+        None,
+        None,
+        None,
+    );
+    let min_escalation_inr = bounded_ctx_float(
+        ctx,
+        "min_escalation_inr",
+        100_000.0,
+        Some(0.0),
+        None,
+        None,
+        None,
+    );
 
     let mut total_audited = 0.0_f64;
     let mut by_sku: HashMap<(String, String), Vec<f64>> = HashMap::new();
 
     for rec in records {
         let is_cancelled = record_is_cancelled_or_unawarded(rec);
-        let is_non_inr = !award_raw_is_inr(rec)
-            || (!is_cancelled && matches!(active_awards_override_inr(rec), Some(None)));
+        let is_non_inr = !is_cancelled && m4_record_is_non_inr(rec);
+        let is_neg_award = !is_cancelled
+            && matches!(
+                active_awards_override_inr(rec),
+                ActiveAwardsOverride::ActiveNegative
+            );
         let raw_qty_opt = to_float_opt(rec.get("quantity"));
         let bad_qty = raw_qty_opt.is_some_and(|q| q <= 0.0);
         let unit_price = to_float(rec.get("unit_price_inr"), 0.0);
-        let qty = raw_qty_opt.filter(|&q| q > 0.0).unwrap_or(1.0);
-        let tender_est = extract_m4_tender_estimate(rec);
-        let (awarded, _) = if is_cancelled || is_non_inr || bad_qty {
-            (0.0, false)
-        } else {
-            get_m4_award_val(rec, unit_price, qty)
-        };
-        let final_val = if is_cancelled || is_non_inr {
-            0.0
-        } else {
-            first_num(rec, &["final_value_inr", "revised_value_inr"], 0.0)
-        };
-        add_audited_finite(&mut total_audited, tender_est.max(awarded).max(final_val));
 
         if !is_cancelled
             && !is_non_inr
+            && !is_neg_award
             && !bad_qty
             && extract_real_buyer(rec).is_some()
             && unit_price > 0.0
@@ -3125,9 +3459,12 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             cleared_count += 1;
             continue;
         }
-        let is_non_inr =
-            !award_raw_is_inr(rec) || matches!(active_awards_override_inr(rec), Some(None));
-        if is_non_inr {
+        if m4_record_is_non_inr(rec)
+            || matches!(
+                active_awards_override_inr(rec),
+                ActiveAwardsOverride::ActiveNegative
+            )
+        {
             unevaluable_count += 1;
             continue;
         }
@@ -3285,6 +3622,7 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         let row_evaluable = check_4a_evaluable || check_4b_evaluable || check_4c_evaluable;
         if !(price_outlier || escalation_flag) {
             if row_evaluable {
+                add_audited_finite(&mut total_audited, tender_est.max(awarded).max(final_val));
                 cleared_count += 1;
             } else {
                 unevaluable_count += 1;
@@ -3292,6 +3630,7 @@ pub fn run_m4(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             continue;
         }
 
+        add_audited_finite(&mut total_audited, tender_est.max(awarded).max(final_val));
         flagged_indices.insert(idx);
         let jurisdiction = norm_str(rec.get("jurisdiction"), "Union of India");
         let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
@@ -4302,7 +4641,9 @@ mod tests {
         }
         let out_m2 = run_m2(&cancelled_rows, &Context::new()).expect("m2 #15 cancelled");
         assert!(out_m2.leads.is_empty());
-        assert_eq!(out_m2.unevaluable_count, 3);
+        assert_eq!(out_m2.cleared_count, 3);
+        assert_eq!(out_m2.unevaluable_count, 0);
+        assert_eq!(out_m2.monetary_audited_inr, 0.0);
 
         let no_award_row = rec(json!({
             "buyer_name": "Union Ministry",
@@ -4313,6 +4654,10 @@ mod tests {
             extract_typed_value(&no_award_row),
             (0.0, "unrecorded".to_string())
         );
+        let out_no_award = run_m2(&[no_award_row], &Context::new()).expect("m2 #15 no_award");
+        assert!(out_no_award.leads.is_empty());
+        assert_eq!(out_no_award.unevaluable_count, 1);
+        assert_eq!(out_no_award.cleared_count, 0);
 
         // Explicit non-award amount_type is still honored when award is suppressed
         let explicit_est = rec(json!({
@@ -4979,5 +5324,585 @@ mod tests {
             "bid_window_days": 13
         }));
         assert_eq!(extract_bid_window_days(&precomputed), Some(13));
+    }
+
+    #[test]
+    fn eng07_foreign_and_unconverted_ocds_currencies_blocked_across_m1_to_m4() {
+        // Exact shape produced by ocds::flatten_ocds_release on a non-Indian OCDS release with empty currency
+        let foreign_rows: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "Foreign Dept",
+                    "item_category": "Roads",
+                    "procurement_method": "open",
+                    "bid_count": 1,
+                    "currency_assumed_inr": false,
+                    "currency": "",
+                    "estimate_currency": "",
+                    "award_currency": "",
+                    "tender_estimate_inr": null,
+                    "award_value_inr": null,
+                    "total_award_value_inr": null,
+                    "tender/value/amount": 500_000.0,
+                    "awards": [{
+                        "id": format!("AF-{i}"),
+                        "status": "active",
+                        "value": 450_000.0,
+                        "currency": "",
+                        "value_inr": null,
+                        "suppliers": [{"name": "Foreign Co"}]
+                    }],
+                    "award_date": format!("2024-08-0{}", i + 1)
+                }))
+            })
+            .collect();
+
+        // extract_typed_value must never resurrect 450,000 or 500,000 as INR
+        for r in &foreign_rows {
+            assert_eq!(extract_typed_value(r), (0.0, "unrecorded".to_string()));
+            assert!(!tender_raw_is_inr(r));
+        }
+
+        // M2: must not emit threshold-hugging leads from foreign currency
+        let m2 = run_m2(&foreign_rows, &Context::new()).unwrap();
+        assert!(m2.leads.is_empty());
+        assert_eq!(m2.unevaluable_count, 4);
+        assert_eq!(m2.monetary_audited_inr, 0.0);
+
+        // M3: must quarantine as unevaluable, not emit Foreign Co monopoly lead
+        let m3 = run_m3(&foreign_rows, &Context::new()).unwrap();
+        assert!(m3.leads.is_empty());
+        assert_eq!(m3.unevaluable_count, 4);
+        assert_eq!(m3.monetary_audited_inr, 0.0);
+
+        // M4: must quarantine as unevaluable
+        let m4 = run_m4(&foreign_rows, &Context::new()).unwrap();
+        assert!(m4.leads.is_empty());
+        assert_eq!(m4.unevaluable_count, 4);
+        assert_eq!(m4.monetary_audited_inr, 0.0);
+
+        // estimate_currency: "USD" must block raw tender/value/amount
+        let usd_est = rec(json!({
+            "estimate_currency": "USD",
+            "tender/value/amount": 500_000.0
+        }));
+        assert!(!tender_raw_is_inr(&usd_est));
+        assert_eq!(extract_m4_tender_estimate(&usd_est), 0.0);
+    }
+
+    #[test]
+    fn eng08_active_award_in_awards_array_survives_flat_awards0_and_cancelled_tender_wins() {
+        // 1. Flat OCDS row with awards/0/status=cancelled but awards[] containing active award A1 -> active in M1 & M4!
+        let m1_rows: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "Assam PWD",
+                    "procurement_method": "open",
+                    "bid_count": 1,
+                    "vendor_name": "Active Flat Co",
+                    "awards/0/status": "cancelled",
+                    "awards/0/value/currency": "USD",
+                    "awards": [{
+                        "id": format!("A1-{i}"),
+                        "status": "active",
+                        "value": 550_000.0,
+                        "currency": "INR",
+                        "value_inr": 550_000.0
+                    }],
+                    "award_value_inr": 550_000.0
+                }))
+            })
+            .collect();
+        let out_m1 = run_m1(&m1_rows, &Context::new()).unwrap();
+        assert_eq!(out_m1.leads.len(), 1);
+        assert_eq!(out_m1.cleared_count, 0);
+
+        // 2. award_status: "active" MUST NOT shadow tender_status: "cancelled"
+        let shadowed = rec(json!({
+            "buyer_name": "Assam PWD",
+            "procurement_method": "open",
+            "bid_count": 1,
+            "award_status": "active",
+            "tender_status": "cancelled",
+            "award_value_inr": 550_000.0
+        }));
+        assert!(record_is_cancelled_or_unawarded(&shadowed));
+    }
+
+    #[test]
+    fn eng10_placeholder_vendors_do_not_trigger_m1_repeat_or_m3_monopoly() {
+        // 1. M3: 5 awarded tenders with vendor_name="NA" / "N/A" / "-" -> 0 leads, 5 unevaluable, 0 audited
+        let m3_placeholders: Vec<Record> = ["NA", "N/A", "-", "--", "Not Available"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                rec(json!({
+                    "tender_id": format!("T-PH-{i}"),
+                    "buyer_name": "State PWD",
+                    "item_category": "Civil Works",
+                    "vendor_name": v,
+                    "award_value_inr": 5_000_000.0
+                }))
+            })
+            .collect();
+        let out_m3 = run_m3(&m3_placeholders, &Context::new()).unwrap();
+        assert!(out_m3.leads.is_empty());
+        assert_eq!(out_m3.unevaluable_count, 5);
+        assert_eq!(out_m3.monetary_audited_inr, 0.0);
+
+        // 2. M1: 3 single-bid tenders with vendor_name="NA" out of 10 total (30% <= 35%) -> 0 leads (no repeat vendor)
+        let mut m1_rows: Vec<Record> = (0..3)
+            .map(|i| {
+                rec(json!({
+                    "tender_id": format!("SB-{i}"),
+                    "buyer_name": "State PWD",
+                    "procurement_method": "open",
+                    "bid_count": 1,
+                    "vendor_name": "NA",
+                    "award_value_inr": 1_000_000.0
+                }))
+            })
+            .collect();
+        for i in 0..7 {
+            m1_rows.push(rec(json!({
+                "tender_id": format!("MB-{i}"),
+                "buyer_name": "State PWD",
+                "procurement_method": "open",
+                "bid_count": 4,
+                "vendor_name": format!("Real Vendor {i}"),
+                "award_value_inr": 1_000_000.0
+            })));
+        }
+        let out_m1 = run_m1(&m1_rows, &Context::new()).unwrap();
+        assert!(
+            out_m1.leads.is_empty(),
+            "placeholder 'NA' must not trigger M1 repeat-winner lead"
+        );
+        assert_eq!(out_m1.cleared_count, 10);
+    }
+
+    #[test]
+    fn eng11_m4_evaluates_boq_check_4a_on_price_omitted_active_inr_awards() {
+        let boq_row = rec(json!({
+            "buyer_name": "State Health Dept",
+            "item_category": "Surgical Gloves",
+            "unit": "box",
+            "quantity": 100.0,
+            "unit_price_inr": 500.0,
+            "benchmark_unit_price_inr": 100.0,
+            "awards": [{
+                "id": "AW-NOPRICE",
+                "status": "active",
+                "value": null,
+                "currency": "INR",
+                "value_inr": null,
+                "suppliers": [{"name": "MedSupply Co"}]
+            }]
+        }));
+        assert_eq!(
+            active_awards_override_inr(&boq_row),
+            ActiveAwardsOverride::ActiveNoAmount
+        );
+        let out = run_m4(&[boq_row], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1, "Check 4A 5x outlier must fire");
+        assert_eq!(out.unevaluable_count, 0);
+        assert_eq!(out.leads[0].monetary_exposure_inr, 40_000.0);
+        assert_eq!(out.monetary_audited_inr, 50_000.0);
+    }
+
+    #[test]
+    fn eng12_cancelled_tenders_and_awards_excluded_from_m2_and_m3() {
+        // 1. M2 Track A: 3 records with tender_status="cancelled" and award_value_inr=480_000 -> 0 leads
+        let m2_cancelled_tenders: Vec<Record> = (0..3)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "Union Ministry",
+                    "item_category": "IT Hardware",
+                    "tender_status": "cancelled",
+                    "award_value_inr": 480_000.0,
+                    "award_date": format!("2024-08-0{}", i + 1)
+                }))
+            })
+            .collect();
+        let out_m2_a = run_m2(&m2_cancelled_tenders, &Context::new()).unwrap();
+        assert!(out_m2_a.leads.is_empty());
+        assert_eq!(out_m2_a.cleared_count, 3);
+        assert_eq!(out_m2_a.monetary_audited_inr, 0.0);
+
+        // 2. M2 Track B: 3 records with award_status="cancelled" and tender_estimate_inr=480_000 -> 0 leads
+        let m2_cancelled_awards: Vec<Record> = (0..3)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "Union Ministry",
+                    "item_category": "IT Hardware",
+                    "award_status": "cancelled",
+                    "tender_estimate_inr": 480_000.0,
+                    "tender_published_date": format!("2024-08-0{}", i + 1)
+                }))
+            })
+            .collect();
+        let out_m2_b = run_m2(&m2_cancelled_awards, &Context::new()).unwrap();
+        assert!(out_m2_b.leads.is_empty());
+        assert_eq!(out_m2_b.monetary_audited_inr, 0.0);
+
+        // 3. M3: 4 cancelled tenders with vendor_name="Alpha" -> 0 leads, 4 cleared
+        let m3_cancelled: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "tender_id": format!("TC-{i}"),
+                    "buyer_name": "Union Ministry",
+                    "item_category": "IT Hardware",
+                    "tender_status": "cancelled",
+                    "vendor_name": "Alpha Corp",
+                    "award_value_inr": 480_000.0
+                }))
+            })
+            .collect();
+        let out_m3 = run_m3(&m3_cancelled, &Context::new()).unwrap();
+        assert!(out_m3.leads.is_empty());
+        assert_eq!(out_m3.cleared_count, 4);
+        assert_eq!(out_m3.monetary_audited_inr, 0.0);
+    }
+
+    #[test]
+    fn eng13_m3_quarantines_multi_award_records_with_any_unattributed_or_non_inr_award() {
+        // 4 tenders where Small Co has 1 Cr and an unidentified Award 2 has 9 Cr -> MUST quarantine as unevaluable
+        let rows: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "tender_id": format!("T-MA-{i}"),
+                    "buyer_name": "Urban Dept",
+                    "item_category": "Water Supply",
+                    "awards": [
+                        {"id": "A1", "status": "active", "value": {"amount": 10_000_000.0, "currency": "INR"}, "suppliers": [{"name": "Small Co"}]},
+                        {"id": "A2", "status": "active", "value": {"amount": 90_000_000.0, "currency": "INR"}, "suppliers": []}
+                    ]
+                }))
+            })
+            .collect();
+        let out = run_m3(&rows, &Context::new()).unwrap();
+        assert!(
+            out.leads.is_empty(),
+            "partial award drop must not fabricate 100% HHI"
+        );
+        assert_eq!(out.unevaluable_count, 4);
+        assert_eq!(out.monetary_audited_inr, 0.0);
+
+        // Multi-award with 1 INR award and 1 USD award -> also quarantined
+        let mixed_curr = rec(json!({
+            "tender_id": "T-MIX-CURR",
+            "buyer_name": "Urban Dept",
+            "item_category": "Water Supply",
+            "awards": [
+                {"id": "A1", "status": "active", "value": {"amount": 10_000_000.0, "currency": "INR"}, "suppliers": [{"name": "Local Co"}]},
+                {"id": "A2", "status": "active", "value": {"amount": 90_000.0, "currency": "USD"}, "suppliers": [{"name": "Foreign Co"}]}
+            ]
+        }));
+        let out_mix = run_m3(&[mixed_curr], &Context::new()).unwrap();
+        assert!(out_mix.leads.is_empty());
+        assert_eq!(out_mix.unevaluable_count, 1);
+        assert_eq!(out_mix.monetary_audited_inr, 0.0);
+    }
+
+    #[test]
+    fn eng28_m3_honors_value_inr_and_l1_bid_inr_when_has_award_is_true() {
+        let rows: Vec<Record> = (0..4)
+            .map(|i| {
+                rec(json!({
+                    "tender_id": format!("T-HA-{i}"),
+                    "buyer_name": "State Roads",
+                    "item_category": "Surfacing",
+                    "has_award": true,
+                    "vendor_name": "Dominant Builders",
+                    "value_inr": 5_000_000.0
+                }))
+            })
+            .collect();
+        let out = run_m3(&rows, &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.monetary_audited_inr, 20_000_000.0);
+        assert_eq!(out.unevaluable_count, 0);
+
+        // amount_type="tender_estimate" still prevents value_inr from being treated as an award
+        let est_row = rec(json!({
+            "buyer_name": "State Roads",
+            "has_award": true,
+            "vendor_name": "Dominant Builders",
+            "value_inr": 5_000_000.0,
+            "amount_type": "tender_estimate"
+        }));
+        assert_eq!(extract_m3_award_value(&est_row), 0.0);
+    }
+
+    #[test]
+    fn eng29_monetary_audited_inr_excludes_unevaluable_records_across_m1_to_m4() {
+        // M1: missing buyer + unknown method + missing bid_count -> 0 audited
+        let m1_uneval = vec![
+            rec(
+                json!({"procurement_method": "open", "bid_count": 2, "award_value_inr": 10_000_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "mystery", "bid_count": 2, "award_value_inr": 20_000_000.0}),
+            ),
+            rec(
+                json!({"buyer_name": "PWD", "procurement_method": "open", "award_value_inr": 30_000_000.0}),
+            ),
+        ];
+        let out_m1 = run_m1(&m1_uneval, &Context::new()).unwrap();
+        assert_eq!(out_m1.unevaluable_count, 3);
+        assert_eq!(out_m1.monetary_audited_inr, 0.0);
+
+        // M2: missing buyer with huge award -> 0 audited
+        let m2_uneval = vec![rec(json!({"award_value_inr": 50_000_000.0}))];
+        let out_m2 = run_m2(&m2_uneval, &Context::new()).unwrap();
+        assert_eq!(out_m2.unevaluable_count, 1);
+        assert_eq!(out_m2.monetary_audited_inr, 0.0);
+
+        // M4: inverted dates -> unevaluable_count=1 and monetary_audited_inr=0.0
+        let m4_inv = vec![rec(json!({
+            "buyer_name": "PWD",
+            "tender_estimate_inr": 50_000_000.0,
+            "award_value_inr": 80_000_000.0,
+            "tender_published_date": "2025-06-01",
+            "award_date": "2025-05-01"
+        }))];
+        let out_m4 = run_m4(&m4_inv, &Context::new()).unwrap();
+        assert!(out_m4.leads.is_empty());
+        assert_eq!(out_m4.cleared_count, 0);
+        assert_eq!(out_m4.unevaluable_count, 1);
+        assert_eq!(out_m4.monetary_audited_inr, 0.0);
+    }
+
+    #[test]
+    fn eng30_invalid_context_float_thresholds_fall_back_to_safe_defaults() {
+        // M1: single_bid_share_threshold = -0.1 on 0% single-bid tenders -> 0 leads!
+        let m1_clean: Vec<Record> = (0..5)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "Clean Dept",
+                    "procurement_method": "open",
+                    "bid_count": 4,
+                    "award_value_inr": 1_000_000.0,
+                    "tender_id": format!("C-{i}")
+                }))
+            })
+            .collect();
+        let mut m1_ctx = Context::new();
+        m1_ctx.insert("single_bid_share_threshold".into(), json!(-0.1));
+        let out_m1 = run_m1(&m1_clean, &m1_ctx).unwrap();
+        assert!(out_m1.leads.is_empty());
+        assert_eq!(out_m1.cleared_count, 5);
+
+        // M4: median_ratio_cutoff = 0.5 must NOT flag an 80-vs-100 discount
+        let m4_discount = rec(json!({
+            "buyer_name": "Clean Dept",
+            "item_category": "Desk Lamp",
+            "unit": "piece",
+            "quantity": 10.0,
+            "unit_price_inr": 80.0,
+            "benchmark_unit_price_inr": 100.0
+        }));
+        let mut m4_ctx = Context::new();
+        m4_ctx.insert("median_ratio_cutoff".into(), json!(0.5));
+        let out_m4 = run_m4(&[m4_discount], &m4_ctx).unwrap();
+        assert!(out_m4.leads.is_empty());
+        assert_eq!(out_m4.cleared_count, 1);
+    }
+
+    #[test]
+    fn eng51_m4_accepts_standard_ocds_classification_and_tie_breaks_deterministically() {
+        // 1. Standard OCDS "tender/classification/description" recognized by has_explicit_m4_item_and_unit & m4_sku_key
+        let ocds_boq = rec(json!({
+            "buyer_name": "Public Works",
+            "tender/classification/description": "Portland Cement",
+            "unit": "bag",
+            "quantity": 50.0,
+            "unit_price_inr": 800.0,
+            "benchmark_unit_price_inr": 350.0
+        }));
+        assert!(has_explicit_m4_item_and_unit(&ocds_boq));
+        let out_ocds = run_m4(&[ocds_boq], &Context::new()).unwrap();
+        assert_eq!(out_ocds.leads.len(), 1);
+        assert!(out_ocds.leads[0].summary.contains("Portland Cement"));
+
+        // 2. Same exposure/entity/title BOQ leads tie-break deterministically by source_locator/fiscal_year/jurisdiction
+        let r_b = rec(json!({
+            "tender_id": "SAME-TID",
+            "buyer_name": "Public Works",
+            "item_category": "Bitumen",
+            "unit": "ton",
+            "quantity": 10.0,
+            "unit_price_inr": 200_000.0,
+            "benchmark_unit_price_inr": 100_000.0,
+            "jurisdiction": "Maharashtra",
+            "fiscal_year": "FY 2024-25",
+            "source_row_index": 20
+        }));
+        let r_a = rec(json!({
+            "tender_id": "SAME-TID",
+            "buyer_name": "Public Works",
+            "item_category": "Bitumen",
+            "unit": "ton",
+            "quantity": 10.0,
+            "unit_price_inr": 200_000.0,
+            "benchmark_unit_price_inr": 100_000.0,
+            "jurisdiction": "Assam",
+            "fiscal_year": "FY 2024-25",
+            "source_row_index": 10
+        }));
+        let mut ctx = Context::new();
+        ctx.insert("max_leads".into(), json!(1));
+        let out_ba = run_m4(&[r_b.clone(), r_a.clone()], &ctx).unwrap();
+        let out_ab = run_m4(&[r_a, r_b], &ctx).unwrap();
+        assert_eq!(out_ba.leads.len(), 1);
+        assert_eq!(out_ab.leads.len(), 1);
+        assert_eq!(out_ba.leads[0].source_locator, Some("row=10".to_string()));
+        assert_eq!(out_ab.leads[0].source_locator, Some("row=10".to_string()));
+    }
+
+    #[test]
+    fn rev_r07_run_m2_clears_cancelled_awards_with_or_without_tender_estimate() {
+        // 1. All-cancelled awards[] without tender_estimate_inr (*val == 0.0) -> cleared, not unevaluable
+        let cancelled_without_est: Vec<Record> = (0..3)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "State PWD",
+                    "item_category": "Road Works",
+                    "awards": [{
+                        "id": format!("C-{i}"),
+                        "status": "cancelled",
+                        "value": {"amount": 480_000.0, "currency": "INR"}
+                    }],
+                    "award_date": format!("2024-08-0{}", i + 1)
+                }))
+            })
+            .collect();
+        let out_no_est = run_m2(&cancelled_without_est, &Context::new()).unwrap();
+        assert!(out_no_est.leads.is_empty());
+        assert_eq!(out_no_est.cleared_count, 3);
+        assert_eq!(out_no_est.unevaluable_count, 0);
+        assert_eq!(out_no_est.monetary_audited_inr, 0.0);
+
+        // 2. Identical all-cancelled awards[] WITH tender_estimate_inr > 0 -> identically cleared & 0 audited
+        let cancelled_with_est: Vec<Record> = (0..3)
+            .map(|i| {
+                rec(json!({
+                    "buyer_name": "State PWD",
+                    "item_category": "Road Works",
+                    "tender_estimate_inr": 480_000.0,
+                    "awards": [{
+                        "id": format!("C-{i}"),
+                        "status": "cancelled",
+                        "value": {"amount": 480_000.0, "currency": "INR"}
+                    }],
+                    "award_date": format!("2024-08-0{}", i + 1)
+                }))
+            })
+            .collect();
+        let out_with_est = run_m2(&cancelled_with_est, &Context::new()).unwrap();
+        assert!(out_with_est.leads.is_empty());
+        assert_eq!(out_with_est.cleared_count, 3);
+        assert_eq!(out_with_est.unevaluable_count, 0);
+        assert_eq!(out_with_est.monetary_audited_inr, 0.0);
+    }
+
+    #[test]
+    fn ocds_zero_inr_mixed_currency_negative_awards_and_flat_award_value_inr_parity() {
+        // 1. OCDS flattened zero-value active INR award (`value: 0.0, currency: "INR", value_inr: null`)
+        //    must NOT be misclassified as NonInr; BOQ Check 4A still evaluates cleanly.
+        let zero_inr_boq = rec(json!({
+            "buyer_name": "State Health Dept",
+            "item_category": "Surgical Gloves",
+            "unit": "box",
+            "quantity": 100.0,
+            "unit_price_inr": 500.0,
+            "benchmark_unit_price_inr": 100.0,
+            "awards": [{
+                "id": "AW-ZERO",
+                "status": "active",
+                "value": 0.0,
+                "currency": "INR",
+                "value_inr": null
+            }]
+        }));
+        assert_eq!(
+            active_awards_override_inr(&zero_inr_boq),
+            ActiveAwardsOverride::ActiveNoAmount
+        );
+        assert!(!m4_record_is_non_inr(&zero_inr_boq));
+        let out_zero = run_m4(&[zero_inr_boq], &Context::new()).unwrap();
+        assert_eq!(out_zero.leads.len(), 1);
+        assert_eq!(out_zero.unevaluable_count, 0);
+
+        // Zero-value active INR award alongside a positive active INR award preserves the positive sum.
+        let zero_plus_pos = rec(json!({
+            "awards": [
+                {"id": "A1", "status": "active", "value": 500_000.0, "currency": "INR", "value_inr": 500_000.0},
+                {"id": "A2", "status": "active", "value": 0.0, "currency": "INR", "value_inr": null}
+            ]
+        }));
+        assert_eq!(
+            active_awards_override_inr(&zero_plus_pos),
+            ActiveAwardsOverride::ActiveInrSum(500_000.0)
+        );
+
+        // 2. Mixed INR + USD active awards[] must quarantine as NonInrOnly (matching M3 ENG-13).
+        let mixed_curr = rec(json!({
+            "buyer_name": "Urban Dept",
+            "tender_estimate_inr": 500_000.0,
+            "awards": [
+                {"id": "A1", "status": "active", "value": 900_000.0, "currency": "INR", "value_inr": 900_000.0},
+                {"id": "A2", "status": "active", "value": 50_000.0, "currency": "USD", "value_inr": null}
+            ]
+        }));
+        assert_eq!(
+            active_awards_override_inr(&mixed_curr),
+            ActiveAwardsOverride::NonInrOnly
+        );
+        assert!(m4_record_is_non_inr(&mixed_curr));
+        let out_mixed = run_m4(&[mixed_curr], &Context::new()).unwrap();
+        assert!(out_mixed.leads.is_empty());
+        assert_eq!(out_mixed.unevaluable_count, 1);
+        assert_eq!(out_mixed.monetary_audited_inr, 0.0);
+
+        // 3. Negative active INR award must NOT silently fall into ActiveNoAmount / BOQ Check 4A.
+        let neg_award_boq = rec(json!({
+            "buyer_name": "State Health Dept",
+            "item_category": "Surgical Gloves",
+            "unit": "box",
+            "quantity": 100.0,
+            "unit_price_inr": 500.0,
+            "benchmark_unit_price_inr": 100.0,
+            "awards": [{
+                "id": "AW-NEG",
+                "status": "active",
+                "value": -50_000.0,
+                "currency": "INR",
+                "value_inr": null
+            }]
+        }));
+        assert_eq!(
+            active_awards_override_inr(&neg_award_boq),
+            ActiveAwardsOverride::ActiveNegative
+        );
+        assert_eq!(get_m4_award_val(&neg_award_boq, 500.0, 100.0), (0.0, false));
+        let out_neg = run_m4(&[neg_award_boq], &Context::new()).unwrap();
+        assert!(out_neg.leads.is_empty());
+        assert_eq!(out_neg.unevaluable_count, 1);
+        assert_eq!(out_neg.monetary_audited_inr, 0.0);
+
+        // 4. Flat record with currency_assumed_inr: false, empty currency, and explicit award_value_inr
+        //    is already INR and must NOT be treated as an unconverted non-INR raw column in M4.
+        let flat_inr = rec(json!({
+            "buyer_name": "State PWD",
+            "currency_assumed_inr": false,
+            "currency": "",
+            "tender_estimate_inr": 500_000.0,
+            "award_value_inr": 800_000.0
+        }));
+        assert!(!m4_record_is_non_inr(&flat_inr));
+        let out_flat = run_m4(&[flat_inr], &Context::new()).unwrap();
+        assert_eq!(out_flat.leads.len(), 1);
+        assert_eq!(out_flat.unevaluable_count, 0);
     }
 }

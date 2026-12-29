@@ -729,11 +729,13 @@ fn is_whole(n: f64) -> bool {
     n >= 100.0 && ((n % 1.0) - 0.5).abs() > 1e-6
 }
 
+const MAX_CRORE: f64 = 1e12;
+
 fn amount_crore(crore: Option<f64>, exact: bool) -> String {
     let Some(n) = crore else {
         return String::new();
     };
-    if !n.is_finite() || n < 0.0 {
+    if !n.is_finite() || n < 0.0 || n >= MAX_CRORE {
         return String::new();
     }
     if n < 1.0 {
@@ -747,7 +749,11 @@ fn amount_crore(crore: Option<f64>, exact: bool) -> String {
     format!("₹{num_s} crore")
 }
 
-fn figures(budget: Option<f64>, other: Option<f64>, gap: Option<f64>) -> (String, String, String) {
+fn figures(
+    budget: Option<f64>,
+    other: Option<f64>,
+    gap: Option<f64>,
+) -> (String, String, String, bool) {
     let mut exact = false;
     if let (Some(b), Some(o), Some(g)) = (budget, other, gap) {
         let shown_b = if is_whole(b) { b.round() } else { b };
@@ -761,6 +767,7 @@ fn figures(budget: Option<f64>, other: Option<f64>, gap: Option<f64>) -> (String
         amount_crore(budget, exact),
         amount_crore(other, exact),
         amount_crore(gap, exact),
+        exact,
     )
 }
 
@@ -1004,6 +1011,13 @@ fn positive(value: Option<&Value>) -> Option<f64> {
     num(value).filter(|&n| n > 0.0)
 }
 
+fn checked_crore(value: Option<&Value>) -> Result<Option<f64>, ()> {
+    match num(value) {
+        Some(n) if !n.is_finite() || n.abs() >= MAX_CRORE => Err(()),
+        other => Ok(other),
+    }
+}
+
 fn dedup_vec(items: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     for s in items {
@@ -1015,15 +1029,17 @@ fn dedup_vec(items: Vec<String>) -> Vec<String> {
 }
 
 fn actual_texts(m: &Map<String, Value>, year: &str) -> Option<(Vec<String>, Vec<String>, String)> {
-    let budget = positive(m.get("budget_estimate"));
-    let actual = num(m.get("actual"));
-    let revised = num(m.get("revised_estimate"));
-    let mut unspent = num(m.get("unspent"));
+    let budget = checked_crore(m.get("budget_estimate"))
+        .ok()?
+        .filter(|&n| n > 0.0);
+    let actual = checked_crore(m.get("actual")).ok()?;
+    let revised = checked_crore(m.get("revised_estimate")).ok()?;
+    let mut unspent = checked_crore(m.get("unspent")).ok()?;
     if let (Some(b), Some(a)) = (budget, actual) {
-        unspent = Some(round_to(b - a, 2));
+        unspent = Some(round_to(b - a, 6));
     }
     let pct = share(unspent, budget, m.get("unspent_pct"));
-    if actual.is_some_and(|a| a < 0.0) || pct.is_some_and(|p| p <= 0.0) {
+    if actual.is_some_and(|a| a < 0.0) || pct.is_some_and(|p| !p.is_finite() || p <= 0.0) {
         return None;
     }
     let printed = m.get("actual_printed").and_then(Value::as_bool) != Some(false)
@@ -1039,7 +1055,7 @@ fn actual_texts(m: &Map<String, Value>, year: &str) -> Option<(Vec<String>, Vec<
         format!(" for {year}")
     };
     let nothing_spent = !printed || actual == Some(0.0);
-    let (b_text, a_text, u_text) = figures(
+    let (b_text, a_text, u_text, exact) = figures(
         budget,
         if nothing_spent { None } else { actual },
         if nothing_spent { None } else { unspent },
@@ -1080,10 +1096,18 @@ fn actual_texts(m: &Map<String, Value>, year: &str) -> Option<(Vec<String>, Vec<
     };
 
     let mut r_text = match (revised, budget) {
-        (Some(r), Some(b)) if r != 0.0 && (r - b).abs() >= 0.005 => amount_crore(Some(r), false),
+        (Some(r), Some(b)) if r != 0.0 && (r - b).abs() >= 0.005 => {
+            let r_exact = exact
+                || actual.is_some_and(|a| {
+                    let r_shown = if is_whole(r) { r.round() } else { r };
+                    let a_shown = if exact || !is_whole(a) { a } else { a.round() };
+                    (r > a && r_shown <= a_shown) || (r < a && r_shown >= a_shown)
+                });
+            amount_crore(Some(r), r_exact)
+        }
         _ => String::new(),
     };
-    if !r_text.is_empty() && (r_text == b_round || r_text == b_text) {
+    if !r_text.is_empty() && (r_text == b_text || (!exact && r_text == b_round)) {
         r_text.clear();
     }
     let opening = if b_text.is_empty() {
@@ -1132,14 +1156,16 @@ fn actual_texts(m: &Map<String, Value>, year: &str) -> Option<(Vec<String>, Vec<
 }
 
 fn revised_texts(m: &Map<String, Value>, year: &str) -> Option<(Vec<String>, Vec<String>, String)> {
-    let budget = positive(m.get("budget_estimate"));
-    let revised = num(m.get("revised_estimate"));
-    let mut cut = num(m.get("revised_cut"));
+    let budget = checked_crore(m.get("budget_estimate"))
+        .ok()?
+        .filter(|&n| n > 0.0);
+    let revised = checked_crore(m.get("revised_estimate")).ok()?;
+    let mut cut = checked_crore(m.get("revised_cut")).ok()?;
     if let (Some(b), Some(r)) = (budget, revised) {
-        cut = Some(round_to(b - r, 2));
+        cut = Some(round_to(b - r, 6));
     }
     let pct = share(cut, budget, m.get("revised_cut_pct"));
-    if revised.is_some_and(|r| r < 0.0) || pct.is_some_and(|p| p <= 0.0) {
+    if revised.is_some_and(|r| r < 0.0) || pct.is_some_and(|p| !p.is_finite() || p <= 0.0) {
         return None;
     }
     let printed = m.get("revised_printed").and_then(Value::as_bool) != Some(false)
@@ -1155,7 +1181,7 @@ fn revised_texts(m: &Map<String, Value>, year: &str) -> Option<(Vec<String>, Vec
         format!(" for {year}")
     };
     let nil = !printed || revised == Some(0.0);
-    let (b_text, r_text, c_text) = figures(
+    let (b_text, r_text, c_text, _exact) = figures(
         budget,
         if nil { None } else { revised },
         if nil { None } else { cut },

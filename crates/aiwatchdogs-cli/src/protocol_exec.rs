@@ -26,7 +26,9 @@ use sha2::{Digest, Sha256};
 use tempfile::Builder as TempfileBuilder;
 use thiserror::Error;
 
-use aiwatchdogs_connectors::loader::{load_dataset, load_dataset_from_bytes, LoadDatasetOptions};
+use aiwatchdogs_connectors::loader::{
+    load_dataset, load_dataset_from_bytes, load_dataset_from_staged_bytes, LoadDatasetOptions,
+};
 use aiwatchdogs_connectors::ConnectorError;
 use aiwatchdogs_core::coding_agents::{
     detect_coding_agent, detect_coding_agent_model_for, normalize_coding_agent,
@@ -211,20 +213,6 @@ pub fn atomic_write_json_no_follow(
         )
     })?;
     Ok(clean_target)
-}
-
-fn write_private_new_file(path: &Path, bytes: &[u8]) -> Result<(), ConnectorError> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path).map_err(ConnectorError::Io)?;
-    file.write_all(bytes).map_err(ConnectorError::Io)?;
-    file.flush().map_err(ConnectorError::Io)?;
-    Ok(())
 }
 
 /// Resolve, open (`O_NOFOLLOW | O_NONBLOCK`), regular-file-check, and SHA-256-verify a staged file
@@ -1046,9 +1034,10 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                     enum StagedLoadResult {
                         NotUsed,
                         LoadedDirect(LoadedDataset),
-                        Materialized {
-                            _stage_guard: tempfile::TempDir,
-                            mat_primary: PathBuf,
+                        InMemorySecondary {
+                            primary_bytes: Vec<u8>,
+                            primary_source_ref: String,
+                            secondary_staged: Option<(Vec<u8>, String)>,
                             load_opts: LoadDatasetOptions,
                             dedup: Vec<(String, String)>,
                             canonical_ref: Option<String>,
@@ -1286,6 +1275,20 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                 })
                                 .map(ToString::to_string);
 
+                            let sec_fmt = payload_for_stage
+                                .get("secondary_format")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    payload_for_stage
+                                        .get("secondary_file_format")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .map(ToString::to_string);
+
                             let needs_secondary =
                                 opts_sec_url.is_some() || staged_secondary_data.is_some();
 
@@ -1301,64 +1304,16 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                 dedup
                             };
 
-                            // Finding #44 & VB-H51: Never re-open anything inside $CSC_INPUTS_DIR,
-                            // offload heavy file/parse work off Tokio workers, and drop `primary_bytes`
-                            // immediately after materializing `mat_primary` so peak RAM never doubles.
+                            // Finding #44, VB-H51, & CONN-01: Never re-open anything inside
+                            // $CSC_INPUTS_DIR and never materialize raw unscrubbed staged bytes
+                            // onto `/tmp`. Pass verified bytes in-memory with full primary and
+                            // secondary URL/format hints.
                             if needs_secondary {
-                                let stage_dir = TempfileBuilder::new()
-                                    .prefix("aiw-staged-")
-                                    .tempdir()
-                                    .map_err(ConnectorError::Io)?;
-                                #[cfg(unix)]
-                                {
-                                    crate::config::ensure_private_dir(stage_dir.path(), true)
-                                        .map_err(|e| ConnectorError::AccessDenied(e.to_string()))?;
-                                }
-                                let stage_root = fs::canonicalize(stage_dir.path())
-                                    .map_err(ConnectorError::Io)?;
-                                let mat_primary = stage_root.join("primary-source");
-                                write_private_new_file(&mat_primary, &primary_bytes)?;
-                                drop(primary_bytes);
-
-                                staged_pairs.push((
-                                    mat_primary.to_string_lossy().to_string(),
-                                    primary_repl.clone(),
-                                ));
-                                staged_pairs.push((
-                                    stage_dir
-                                        .path()
-                                        .join("primary-source")
-                                        .to_string_lossy()
-                                        .to_string(),
-                                    primary_repl,
-                                ));
-                                if let Some((_rsec, sec_bytes)) = staged_secondary_data {
-                                    let mat_sec = stage_root.join("secondary-source");
-                                    write_private_new_file(&mat_sec, &sec_bytes)?;
-                                    drop(sec_bytes);
-                                    opts_sec_url = Some(mat_sec.to_string_lossy().to_string());
-                                    staged_pairs.push((
-                                        mat_sec.to_string_lossy().to_string(),
-                                        secondary_repl.clone(),
-                                    ));
-                                    staged_pairs.push((
-                                        stage_dir
-                                            .path()
-                                            .join("secondary-source")
-                                            .to_string_lossy()
-                                            .to_string(),
-                                        secondary_repl,
-                                    ));
-                                }
-                                staged_pairs.push((
-                                    stage_root.to_string_lossy().to_string(),
-                                    "[staged-inputs]".to_string(),
-                                ));
-                                staged_pairs.push((
-                                    stage_dir.path().to_string_lossy().to_string(),
-                                    "[staged-inputs]".to_string(),
-                                ));
-
+                                let secondary_staged =
+                                    staged_secondary_data.map(|(rsec, bytes)| {
+                                        opts_sec_url = None;
+                                        (bytes, rsec.to_string_lossy().to_string())
+                                    });
                                 let dedup = materialize_dedup(staged_pairs);
                                 let load_opts = LoadDatasetOptions {
                                     expected_sha256: Some(exp_norm),
@@ -1367,22 +1322,30 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                                         .as_deref()
                                         .map(|s| s.trim().to_ascii_lowercase())
                                         .filter(|s| !s.is_empty()),
-                                    allow_local_files: true,
-                                    allowed_local_dir: Some(stage_root),
+                                    allow_local_files: false,
+                                    allowed_local_dir: None,
                                     use_cache: false,
                                     source_url_hint: canonical_ref
                                         .as_ref()
                                         .filter(|u| is_http_url(u))
                                         .cloned(),
+                                    secondary_source_url_hint: canonical_sec_url
+                                        .as_ref()
+                                        .filter(|u| is_http_url(u))
+                                        .cloned(),
                                     context: local_ctx,
                                     file_format: fmt,
+                                    secondary_file_format: sec_fmt,
                                     allow_private_urls: false,
                                     require_https: true,
                                     ..LoadDatasetOptions::default()
                                 };
-                                Ok(StagedLoadResult::Materialized {
-                                    _stage_guard: stage_dir,
-                                    mat_primary,
+                                Ok(StagedLoadResult::InMemorySecondary {
+                                    primary_bytes,
+                                    primary_source_ref: resolved_primary
+                                        .to_string_lossy()
+                                        .to_string(),
+                                    secondary_staged,
                                     load_opts,
                                     dedup,
                                     canonical_ref,
@@ -1440,17 +1403,23 @@ pub async fn run_protocol_exec(args: ProtocolExecArgs) -> Result<Value, Protocol
                     match staged_outcome {
                         StagedLoadResult::NotUsed => {}
                         StagedLoadResult::LoadedDirect(ds) => return Ok(ds),
-                        StagedLoadResult::Materialized {
-                            _stage_guard,
-                            mat_primary,
+                        StagedLoadResult::InMemorySecondary {
+                            primary_bytes,
+                            primary_source_ref,
+                            secondary_staged,
                             load_opts,
                             dedup,
                             canonical_ref,
                             canonical_sec_url,
                             used_staged_secondary,
                         } => {
-                            let mut ds =
-                                load_dataset(&mat_primary.to_string_lossy(), &load_opts).await?;
+                            let mut ds = load_dataset_from_staged_bytes(
+                                primary_bytes,
+                                &primary_source_ref,
+                                secondary_staged,
+                                &load_opts,
+                            )
+                            .await?;
                             rewrite_staged_dataset_urls(
                                 &mut ds,
                                 canonical_ref.as_deref(),
@@ -2424,13 +2393,106 @@ TND-2025-007,Public Works Division Alpha,Apex Infra Builders,open,1,26000000,202
         std::fs::write(inputs.join("secondary-source"), secondary_csv).unwrap();
         let out_ok = run_protocol_exec(ProtocolExecArgs {
             unit_path,
-            output_path: out_path,
-            inputs_dir: Some(inputs),
+            output_path: out_path.clone(),
+            inputs_dir: Some(inputs.clone()),
             hub_url: Some("https://aiwatchdogs.in".to_string()),
             allow_insecure_http: false,
         })
         .await
         .expect("protocol_exec valid staged-only secondary");
         assert_eq!(out_ok["outcome"], json!("result"));
+        let staged_only_finding = out_ok
+            .pointer("/artifact/findings/0")
+            .or_else(|| out_ok.pointer("/artifact/finding"))
+            .expect("staged-only result must emit finding under /artifact");
+        assert_eq!(staged_only_finding["artifact_sha256"], json!(sha_p));
+        assert_eq!(staged_only_finding["secondary_sha256"], json!(sha_s));
+        assert_eq!(
+            staged_only_finding["agent_trace"]["secondary_sha256_matched"],
+            json!(true)
+        );
+        assert_eq!(
+            staged_only_finding["anomaly_metrics"]["matched_csr_cin"],
+            json!("L12345MH2000PLC000001")
+        );
+
+        // CONN-01: Fixture with canonical primary `dataset_url` + `secondary_url` and staged
+        // primary/secondary files must preserve canonical provenance under `/artifact`, never
+        // degrade `mirror_name` to "local_file", and never leak local `inputs_dir` paths.
+        let canonical_primary_url = "https://data.gov.in/files/bonds.csv";
+        let canonical_secondary_url = "https://eprocure.gov.in/files/csr.csv";
+        let canonical_unit_path = tmp.path().join("unit-canonical-sec.json");
+        std::fs::write(
+            &canonical_unit_path,
+            serde_json::to_vec(&json!({
+                "unit": {
+                    "id": "u-sec-canonical",
+                    "kind": "execute",
+                    "program": "M8",
+                    "inputs": [
+                        {"name": "primary-source", "sha256": sha_p},
+                        {"name": "secondary-source", "sha256": sha_s}
+                    ],
+                    "payload": {
+                        "format": "csv",
+                        "secondary_format": "csv",
+                        "dataset_url": canonical_primary_url,
+                        "secondary_url": canonical_secondary_url
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let out_canonical = run_protocol_exec(ProtocolExecArgs {
+            unit_path: canonical_unit_path,
+            output_path: out_path,
+            inputs_dir: Some(inputs.clone()),
+            hub_url: Some("https://aiwatchdogs.in".to_string()),
+            allow_insecure_http: false,
+        })
+        .await
+        .expect("protocol_exec canonical staged primary + secondary");
+        assert_eq!(out_canonical["outcome"], json!("result"));
+        let canonical_finding = out_canonical
+            .pointer("/artifact/findings/0")
+            .or_else(|| out_canonical.pointer("/artifact/finding"))
+            .expect("CONN-01: canonical staged fixture must emit finding under /artifact");
+        assert_eq!(canonical_finding["artifact_sha256"], json!(sha_p));
+        assert_eq!(canonical_finding["secondary_sha256"], json!(sha_s));
+        assert_eq!(
+            canonical_finding["dataset_url"],
+            json!(canonical_primary_url)
+        );
+        assert_eq!(
+            canonical_finding["secondary_url"],
+            json!(canonical_secondary_url)
+        );
+        assert_eq!(
+            canonical_finding["agent_trace"]["secondary_url"],
+            json!(canonical_secondary_url)
+        );
+        assert_eq!(
+            canonical_finding["agent_trace"]["secondary_sha256"],
+            json!(sha_s)
+        );
+        assert_eq!(
+            canonical_finding["agent_trace"]["secondary_sha256_matched"],
+            json!(true)
+        );
+        assert_eq!(
+            canonical_finding["official_publisher"],
+            json!("Open Government Data (OGD) Platform India, NIC")
+        );
+        assert_ne!(
+            canonical_finding.get("mirror_name").and_then(Value::as_str),
+            Some("local_file"),
+            "CONN-01: staged canonical finding must not degrade mirror_name to local_file: {canonical_finding:?}"
+        );
+        let serialized = serde_json::to_string(&out_canonical).expect("serialize");
+        assert!(
+            !serialized.contains(inputs.to_string_lossy().as_ref()),
+            "CONN-01: local staged inputs_dir path must not leak into output: {serialized}"
+        );
     }
 }

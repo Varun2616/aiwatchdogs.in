@@ -834,8 +834,11 @@ fn eval_mplads(
     });
 
     // Strictly deterministic: NEVER fall back to wall clock!
+    // Completed works must not compute stale `as_of_date - sanction_date` as `months_elapsed` (ENG-27).
     let (months_elapsed, basis) = if let Some(ee) = explicit_elapsed {
         (ee, "months_elapsed")
+    } else if is_completed_status {
+        (None, date_basis)
     } else {
         (
             start
@@ -956,7 +959,7 @@ fn eval_mplads(
             .max(0.0),
     );
     let severity = if triggers.len() >= 2
-        || months_elapsed.unwrap_or(0.0) >= 24.0
+        || (delay_fired && months_elapsed.unwrap_or(0.0) >= 24.0)
         || exposure >= 5_000_000.0
     {
         Severity::High
@@ -2541,5 +2544,55 @@ mod tests {
         let out_bad_elapsed = run_m7(&[mplads_bad_elapsed], &Context::new()).unwrap();
         assert!(out_bad_elapsed.leads.is_empty());
         assert_eq!(out_bad_elapsed.unevaluable_count, 1);
+    }
+
+    #[test]
+    fn eng27_completed_mplads_work_does_not_escalate_to_high_on_stale_months_elapsed() {
+        let completed_missing_geotag = rec(json!({
+            "scheme": "MPLADS",
+            "work_id": "MP-DONE-2020",
+            "work_status": "completed",
+            "sanction_date": "2020-01-01",
+            "sanctioned_inr": 1_000_000.0,
+            "released_inr": 900_000.0,
+            "has_geotag_photo": false
+        }));
+        let mut ctx = Context::new();
+        ctx.insert("as_of_date".into(), json!("2025-01-01"));
+        let out = run_m7(&[completed_missing_geotag], &ctx).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        let lead = &out.leads[0];
+        assert_eq!(lead.severity, Severity::Medium);
+        assert_eq!(lead.anomaly_metrics["months_elapsed"], Value::Null);
+        assert_eq!(lead.anomaly_metrics["elapsed_basis"], Value::Null);
+        assert!(!lead.summary.contains("60 months"));
+
+        // Even with explicit months_elapsed >= 24, a completed work (delay_fired == false) must stay Medium when exposure < 5M.
+        let completed_explicit_me = rec(json!({
+            "scheme": "MPLADS",
+            "work_id": "MP-DONE-EXP",
+            "work_status": "completed",
+            "months_elapsed": 30.0,
+            "sanctioned_inr": 1_000_000.0,
+            "released_inr": 900_000.0,
+            "has_geotag_photo": false
+        }));
+        let out_exp = run_m7(&[completed_explicit_me], &ctx).unwrap();
+        assert_eq!(out_exp.leads.len(), 1);
+        assert_eq!(out_exp.leads[0].severity, Severity::Medium);
+
+        // Ongoing work with delay_fired == true and >= 24 months MUST still escalate to High.
+        let ongoing_delayed = rec(json!({
+            "scheme": "MPLADS",
+            "work_id": "MP-ONGOING-2020",
+            "work_status": "ongoing",
+            "sanction_date": "2020-01-01",
+            "sanctioned_inr": 1_000_000.0,
+            "released_inr": 900_000.0,
+            "has_geotag_photo": true
+        }));
+        let out_ongoing = run_m7(&[ongoing_delayed], &ctx).unwrap();
+        assert_eq!(out_ongoing.leads.len(), 1);
+        assert_eq!(out_ongoing.leads[0].severity, Severity::High);
     }
 }

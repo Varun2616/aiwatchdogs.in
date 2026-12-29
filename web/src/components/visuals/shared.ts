@@ -214,22 +214,29 @@ export function resolveMissionDataUrl(
   return pathOnly.endsWith('.csv') || pathOnly.endsWith('.json') ? clean : fallbackPath;
 }
 
-/** Finding statuses excluded from public active lead/extraction lists (WV-22). */
+/** Finding statuses excluded from public active lead/extraction lists (WV-22, WEB-05). */
 export const EXCLUDED_EDITORIAL_FINDING_STATUSES: ReadonlySet<string> = new Set([
   'quarantined',
   'retracted',
   'retracted_false_positive',
+  'under_review',
   'under_editorial_review',
   'editorial_review',
+  'withheld',
+  'disputed',
 ]);
 
 export function isExcludedEditorialFinding(finding: {
   quarantined?: boolean;
+  is_demo_sample?: boolean;
   status?: string | null;
+  editorial_status?: string | null;
 }): boolean {
-  if (finding.quarantined) return true;
+  if (finding.quarantined || finding.is_demo_sample) return true;
   const status = safeStr(finding.status).trim().toLowerCase();
-  return EXCLUDED_EDITORIAL_FINDING_STATUSES.has(status);
+  if (EXCLUDED_EDITORIAL_FINDING_STATUSES.has(status)) return true;
+  const editorial = safeStr(finding.editorial_status).trim().toLowerCase();
+  return EXCLUDED_EDITORIAL_FINDING_STATUSES.has(editorial);
 }
 
 export function formatReasonLabel(key: string): string {

@@ -245,8 +245,16 @@ static PARTIAL_PAYMENT_QUALIFIER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:only|part|partly|partially)\b").expect("valid partial qualifier")
 });
 static ZERO_ARREARS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:arrears?|dues?|pending|outstanding|backlog|shortfall|deficit)\b(?:\s+(?:amount|payments?|claims?|dues?|arrears?))?(?:\s+(?:are|is|was|were|of|stood at))?[\s:=]+(?:(?:rs\.?|inr|₹)\s*)?0+(?:\.0+)?\b")
-        .expect("valid zero balance")
+    Regex::new(
+        r"(?i)\b(?:arrears?|dues?|pending|outstanding|backlog|shortfall|deficit|unpaid)\b(?:\s+(?:grant|grants|fund|funds|scheme|pension|wage|material|amount|payments?|claims?|dues?|arrears?|liabilit(?:y|ies)|balance)){0,3}(?:\s+(?:for|in|of|to|during|under|as\s+on|as\s+of)\s+(?:[A-Za-z0-9&/-]+\s+){1,6})?(?:\s*(?:are|is|was|were|of|stood\s+at|remained?))?[\s:=]+(?:(?:rs\.?|inr|₹)\s*)?0+(?:\.0+)?\b",
+    )
+    .expect("valid zero balance")
+});
+static ZERO_UNSPENT_BALANCE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:unspent|closing|opening|unutili[sz]ed|carry[\s-]?forward)\s+(?:balance|amount|funds?|grants?)(?:\s+(?:for|in|of|to|during|under|as\s+on|as\s+of)\s+(?:[A-Za-z0-9&/-]+\s+){1,6})?(?:\s*(?:are|is|was|were|of|stood\s+at|remained?))?[\s:=]+(?:(?:rs\.?|inr|₹)\s*)?0+(?:\.0+)?\b",
+    )
+    .expect("valid zero unspent balance")
 });
 static SETTLED_OR_NEGATED_ARREARS_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -310,7 +318,7 @@ static MONTH_YEAR_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static ANNOUNCED_END_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:(?:valid|effective|approved|notified|sanctioned|operational|scheduled|extended|applicable|open|active)?\s*(?:up\s*to|upto|until|till|through|ending\s+on|valid\s+till|valid\s+until|valid\s+up\s*to|scheduled\s+(?:to\s+end|expiry|closure|sunset|completion)\s*(?:on|of|:)?|originally\s+(?:notified|scheduled|approved|valid)\s*(?:up\s*to|upto|until|till|to)?|sunset\s+(?:date|on|of)?)\s*|(?:from\s+\d{1,2}(?:st|nd|rd|th)?\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?,?\s+\d{4}\s*(?:to|–|—|-)\s*)|(?:from\s+\d{1,2}[./-]\d{1,2}[./-]\d{4}\s*(?:to|–|—|-)\s*)|(?:\(\s*\d{1,2}(?:st|nd|rd|th)?\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?,?\s+\d{4}\s*(?:to|–|—|-)\s*))",
+        r"(?i)(?:(?:\b(?:valid|effective|approved|notified|sanctioned|operational|scheduled|extended|applicable|open|active)\s+)?\b(?:(?:up\s*to|upto|until|till|through|ending\s+on|valid\s+till|valid\s+until|valid\s+up\s*to|originally\s+(?:notified|scheduled|approved|valid)(?:\s+(?:up\s*to|upto|until|till|to))?|sunset(?:\s+(?:date|on|of))?)\b|scheduled\s+(?:to\s+end|expiry|closure|sunset|completion)\b(?:\s*(?:on\b|of\b|:))?)\s*|(?:\bfrom\s+\d{1,2}(?:st|nd|rd|th)?\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?,?\s+\d{4}\s*(?:to|–|—|-)\s*)|(?:\bfrom\s+\d{1,2}[./-]\d{1,2}[./-]\d{4}\s*(?:to|–|—|-)\s*)|(?:\(\s*\d{1,2}(?:st|nd|rd|th)?\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?,?\s+\d{4}\s*(?:to|–|—|-)\s*))",
     )
     .expect("valid static regex")
 });
@@ -322,9 +330,23 @@ static FY_RANGE_END_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static DISCONTINUATION_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:discontinu\w*|terminat\w*|wound\s+up|wind\s+up|suspend\w*|clos(?:ed|ing|ure)|stopp(?:ed|ing)|ended|ending|lapsed|expir(?:ed|y|ing)|abolish\w*|withdrawn|withdrew|ceas(?:ed|ing)|curtail\w*|scrapp\w*|halted|cancel(?:led|ed)|sunset)\b",
+        r"(?i)\b(?:discontinu\w*|terminat\w*|wound\s+up|wind\s+up|suspend\w*|clos(?:ed|ing|ure)|stopp(?:ed|ing)|ended|lapsed|expir(?:ed|y|ing)|abolish\w*|withdrawn|withdrew|ceas(?:ed|ing)|curtail\w*|scrapp\w*|halted|cancel(?:led|ed)|sunset)\b",
     )
     .expect("valid static regex")
+});
+
+static DISCONTINUATION_NEGATION_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:not|never|no|neither|nor|without|cannot|can\s+not|(?:has|have|had)\s+not\s+been|(?:is|are|was|were)\s+not|(?:will|shall|would|should)\s+not\s+be|refus(?:ed|es|ing)\s+to|declin(?:ed|es|ing)\s+to)\s+(?:(?:being|been|to\s+be|prematurely|yet|officially|formally|further)\s+){0,2}$",
+    )
+    .expect("valid discontinuation negation prefix")
+});
+
+static TRAILING_TOTAL_COL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^[\s|:/\-–—]*(?:\([^)]{0,40}\)[\s|:/\-–—]*)?\b(?:grand\s+)?total(?:\s+(?:funds?|releases?|released|disbursed|allocation|amount|expenditure|outlay|grants?|central\s+share))?(?:\s*\([^)]{0,40}\))?[\s|*†‡.:]*$",
+    )
+    .expect("valid trailing total column")
 });
 
 // Keep zero rates, beneficiary counts and issuance counts separate from claims
@@ -369,7 +391,7 @@ static NON_TRANSFER_ZERO_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid non-transfer figure")
 });
 static CLAIM_BREAK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:[;\n]|,\s+(?:with|while|but|reflecting)\s+|\b(?:(?:up|down)\s+from|compared\s+(?:to|with)|versus|vs\.?)\s+)")
+    Regex::new(r"(?i)(?:[;\n]|,\s+(?:with|while|whereas|but|reflecting)\s+|\b(?:(?:up|down)\s+from|compared\s+(?:to|with)|versus|vs\.?)\s+)")
         .expect("valid comparison boundary")
 });
 
@@ -1061,6 +1083,27 @@ fn is_launch_date_span(text: &str, ds: usize) -> bool {
     LAUNCH_DATE_PREFIX_RE.is_match(text[start..ds].trim_end())
 }
 
+fn affirmative_discontinuation_cue_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for m in DISCONTINUATION_CUE_RE.find_iter(text) {
+        let mut ctx_s = m.start().saturating_sub(80);
+        while ctx_s < m.start() && !text.is_char_boundary(ctx_s) {
+            ctx_s += 1;
+        }
+        let raw_before = &text[ctx_s..m.start()];
+        let local_before = raw_before
+            .rsplit(['\n', ';', '!'])
+            .next()
+            .unwrap_or(raw_before);
+        let local_before = local_before.rsplit(". ").next().unwrap_or(local_before);
+        if DISCONTINUATION_NEGATION_PREFIX_RE.is_match(local_before) {
+            continue;
+        }
+        out.push((m.start(), m.end()));
+    }
+    out
+}
+
 fn extract_actual_end_date(
     spec: &Map<String, Value>,
     walkback_segments: &[TextSegment],
@@ -1071,7 +1114,8 @@ fn extract_actual_end_date(
         .map(|s| s.raw_text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    if walkback_text.is_empty() || !DISCONTINUATION_CUE_RE.is_match(&walkback_text) {
+    let cue_spans = affirmative_discontinuation_cue_spans(&walkback_text);
+    if walkback_text.is_empty() || cue_spans.is_empty() {
         return (None, "missing_discontinuation_evidence");
     }
 
@@ -1089,10 +1133,6 @@ fn extract_actual_end_date(
         return (None, "actual_end_date_not_in_document");
     }
 
-    let cue_spans: Vec<(usize, usize)> = DISCONTINUATION_CUE_RE
-        .find_iter(&walkback_text)
-        .map(|m| (m.start(), m.end()))
-        .collect();
     // Collect (dt, appears_after_cue, distance_to_cue) excluding launch dates.
     let mut scored_dates: Vec<(NaiveDate, bool, usize)> = Vec::new();
     for (dt, ds, de) in extract_dates_with_spans(&walkback_text) {
@@ -1136,8 +1176,16 @@ fn extract_actual_end_date(
         } else {
             scored_dates
         };
+        let min_dist = pool
+            .iter()
+            .map(|&(_, _, dist)| dist)
+            .min()
+            .unwrap_or(usize::MAX);
         if let Some(wb_dt) = parse_iso_date(spec.get("walkback_date")) {
-            if pool.iter().any(|&(d, _, _)| d == wb_dt) {
+            if pool
+                .iter()
+                .any(|&(d, _, dist)| d == wb_dt && dist == min_dist)
+            {
                 return (Some(wb_dt), "document_extracted_matching_walkback");
             }
         }
@@ -1194,15 +1242,36 @@ fn is_numeric_cell_token(tok: &str) -> bool {
 fn extract_num_or_nil_cells(text: &str) -> Vec<String> {
     // Prefer contiguous trailing numeric/nil cell runs so prose hyphens (e.g.
     // "Sikkim - Special Category  12.50  18.40  25.00") never shift FY columns!
-    let ws_tokens: Vec<&str> = text.split_whitespace().collect();
+    // Rust's `Iterator::max_by_key` returns the *last* (rightmost) maximum on ties.
+    let ws_tokens: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c == '|')
+        .filter(|t| !t.is_empty())
+        .collect();
     if !ws_tokens.is_empty() {
         let mut runs: Vec<Vec<String>> = Vec::new();
         let mut cur: Vec<String> = Vec::new();
         for tok in ws_tokens {
-            let cleaned =
-                tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '*' | ','));
+            let cleaned = tok
+                .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '*' | '†' | ','))
+                .trim_start_matches('₹');
+            let unit_cleaned = cleaned.trim_end_matches('.');
             if !cleaned.is_empty() && is_numeric_cell_token(cleaned) {
                 cur.push(cleaned.to_string());
+            } else if !cur.is_empty()
+                && matches!(
+                    unit_cleaned.to_ascii_lowercase().as_str(),
+                    "cr" | "crs"
+                        | "crore"
+                        | "crores"
+                        | "lakh"
+                        | "lakhs"
+                        | "lac"
+                        | "lacs"
+                        | "rs"
+                        | "inr"
+                )
+            {
+                continue;
             } else if !cur.is_empty() {
                 runs.push(std::mem::take(&mut cur));
             }
@@ -1212,7 +1281,6 @@ fn extract_num_or_nil_cells(text: &str) -> Vec<String> {
         }
         if let Some(best) = runs
             .into_iter()
-            .rev()
             .max_by_key(|run| run.len())
             .filter(|run| !run.is_empty())
         {
@@ -1250,7 +1318,11 @@ fn monetary_metric_unit_multiplier(unit: &str) -> Option<f64> {
 
 /// In text, require a currency marker or an Indian monetary scale. Check
 /// the entire amount, including compound scales such as lakh crore.
-fn inline_exposure(text: &str, matches_val: impl Fn(f64) -> bool) -> bool {
+fn inline_exposure_inner(
+    text: &str,
+    require_explicit_scale: bool,
+    matches_val: impl Fn(f64) -> bool,
+) -> bool {
     EXPOSURE_CURRENCY_RE.captures_iter(text).any(|caps| {
         let Some(full) = caps.get(0) else {
             return false;
@@ -1269,6 +1341,9 @@ fn inline_exposure(text: &str, matches_val: impl Fn(f64) -> bool) -> bool {
                     .starts_with(|c: char| c.is_ascii_digit())
             || suffix.trim_start().starts_with('%')
         {
+            return false;
+        }
+        if require_explicit_scale && caps.get(3).is_none() {
             return false;
         }
         if caps.get(1).is_none() && caps.get(3).is_none() {
@@ -1303,6 +1378,10 @@ fn inline_exposure(text: &str, matches_val: impl Fn(f64) -> bool) -> bool {
     })
 }
 
+fn inline_exposure(text: &str, matches_val: impl Fn(f64) -> bool) -> bool {
+    inline_exposure_inner(text, false, matches_val)
+}
+
 /// A scaled column is one amount. Never retry the same cell as unscaled
 /// rupees. An explicit unit inside the cell takes precedence.
 fn exposure_cell_value(value: &Value, multiplier: f64) -> Option<f64> {
@@ -1319,9 +1398,11 @@ fn exposure_cell_value(value: &Value, multiplier: f64) -> Option<f64> {
             .trim_end()
             .trim_end_matches("/-")
             .trim_end();
-        if scalar.len() >= 4 && scalar[scalar.len() - 4..].eq_ignore_ascii_case("only") {
-            let cut = scalar.len() - 4;
-            if cut > 0 && !scalar[..cut].ends_with(|c: char| c.is_ascii_alphabetic()) {
+        if let Some(cut) = scalar.len().checked_sub(4) {
+            if scalar.as_bytes()[cut..].eq_ignore_ascii_case(b"only")
+                && cut > 0
+                && !scalar[..cut].ends_with(|c: char| c.is_ascii_alphabetic())
+            {
                 scalar = scalar[..cut].trim_end();
             }
         }
@@ -1614,6 +1695,32 @@ fn state_matches_exact(val_norm: &str, target_norm: &str) -> bool {
     }
 }
 
+fn mask_new_delhi_preserving_len(norm_text: &str) -> std::borrow::Cow<'_, str> {
+    if !norm_text.contains("new delhi") {
+        return std::borrow::Cow::Borrowed(norm_text);
+    }
+    let mut masked = norm_text.to_string();
+    let mut search_from = 0usize;
+    while let Some(rel) = masked[search_from..].find("new delhi") {
+        let start = search_from + rel;
+        let end = start + "new delhi".len();
+        let left_ok = masked[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = masked[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            // Both "new delhi" and 9 spaces are 9 ASCII bytes, keeping every byte offset identical.
+            masked.replace_range(start..end, "         ");
+        }
+        search_from = end;
+    }
+    std::borrow::Cow::Owned(masked)
+}
+
 fn find_state_in_norm(norm_state: &str, norm_text: &str) -> Option<(usize, usize)> {
     if norm_state.is_empty() || norm_text.is_empty() {
         return None;
@@ -1621,13 +1728,23 @@ fn find_state_in_norm(norm_state: &str, norm_text: &str) -> Option<(usize, usize
     let aliases = state_aliases(norm_state);
     if !aliases.is_empty() {
         for &alias in aliases {
-            if let Some(span) = find_token_in_norm(alias, norm_text) {
+            let haystack = if alias == "delhi" {
+                mask_new_delhi_preserving_len(norm_text)
+            } else {
+                std::borrow::Cow::Borrowed(norm_text)
+            };
+            if let Some(span) = find_token_in_norm(alias, haystack.as_ref()) {
                 return Some(span);
             }
         }
         return None;
     }
-    find_token_in_norm(norm_state, norm_text)
+    let haystack = if norm_state == "delhi" {
+        mask_new_delhi_preserving_len(norm_text)
+    } else {
+        std::borrow::Cow::Borrowed(norm_text)
+    };
+    find_token_in_norm(norm_state, haystack.as_ref())
 }
 
 fn mentions_other_indian_state(norm_text: &str, target_norm_state: &str) -> bool {
@@ -1779,7 +1896,7 @@ fn page_has_exposure(text: &str, state: &str, matches_val: impl Fn(f64) -> bool 
             if inline_state_ok && inline_exposure(line, matches_val) {
                 return true;
             }
-            state_table = state_header;
+            state_table |= state_header;
             scale = if headers.next().is_none() && !OTHER_CURRENCY_RE.is_match(line) {
                 try_amount_unit_cell(&header[1])
             } else {
@@ -1881,13 +1998,13 @@ fn page_has_exposure(text: &str, state: &str, matches_val: impl Fn(f64) -> bool 
         }
         let normalized = norm_search(label);
         if !state.is_empty() {
-            if state_table {
-                if find_state_in_norm(state, &normalized).is_none() {
-                    continue;
-                }
-            } else if mentions_other_indian_state(&normalized, state)
+            if mentions_other_indian_state(&normalized, state)
                 && find_state_in_norm(state, &normalized).is_none()
             {
+                state_table = true;
+                continue;
+            }
+            if state_table && find_state_in_norm(state, &normalized).is_none() {
                 continue;
             }
         }
@@ -1973,17 +2090,21 @@ fn verify_state_exposure(
                 }
                 continue;
             }
-            if v.as_str()
-                .is_some_and(|text| inline_exposure(text, matches_val))
-            {
-                return true;
-            }
             if col_mult.is_none() && (SCALE_IN_LABEL_RE.is_match(&k_spaced) || invalid_metric_unit)
             {
                 continue;
             }
             let effective_mult = col_mult.or(unit_mult).unwrap_or(1.0);
-            if exposure_cell_value(v, effective_mult).is_some_and(matches_val) {
+            if let Some(cell_val) = exposure_cell_value(v, effective_mult) {
+                if matches_val(cell_val) {
+                    return true;
+                }
+                continue;
+            }
+            let require_explicit_scale = effective_mult > 1.0;
+            if v.as_str().is_some_and(|text| {
+                inline_exposure_inner(text, require_explicit_scale, matches_val)
+            }) {
                 return true;
             }
         }
@@ -1996,6 +2117,32 @@ fn is_bare_extension_token(tok: &str) -> bool {
         tok.trim().to_ascii_lowercase().as_str(),
         "extended" | "extension" | "extend" | "extensions" | "continued" | "continuation"
     )
+}
+
+fn mask_byte_spans_with_spaces(text: &str, spans: &[(usize, usize)]) -> String {
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut sorted = spans.to_vec();
+    sorted.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (s, e) in sorted {
+        let s = s.min(text.len());
+        let e = e.min(text.len());
+        if e <= cursor {
+            continue;
+        }
+        if s > cursor {
+            out.push_str(&text[cursor..s]);
+        }
+        out.push(' ');
+        cursor = e;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
 }
 
 fn has_positive_arrears_cue(text: &str) -> bool {
@@ -2011,15 +2158,18 @@ fn has_positive_arrears_cue(text: &str) -> bool {
                 excluded_spans.push((m.start(), m.end()));
             }
         }
-        for m in ZERO_ARREARS_RE.find_iter(clause) {
-            if !clause[m.end()..]
-                .strip_prefix('.')
-                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
-            {
-                excluded_spans.push((m.start(), m.end()));
+        for re in [&*ZERO_ARREARS_RE, &*ZERO_UNSPENT_BALANCE_RE] {
+            for m in re.find_iter(clause) {
+                if !clause[m.end()..]
+                    .strip_prefix('.')
+                    .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+                {
+                    excluded_spans.push((m.start(), m.end()));
+                }
             }
         }
-        if prose_zero_funding_years(clause).is_some() {
+        let masked_clause = mask_byte_spans_with_spaces(clause, &excluded_spans);
+        if prose_zero_funding_years(&masked_clause).is_some() {
             return true;
         }
         ARREARS_DOCUMENTARY_CUE_RE.find_iter(clause).any(|cue| {
@@ -2177,7 +2327,24 @@ fn has_nonzero_currency_amount(text: &str) -> bool {
 }
 
 fn find_zero_rupee_match(clause: &str) -> Option<regex::Match<'_>> {
+    let mut non_release_zero_spans: Vec<(usize, usize)> = Vec::new();
+    for re in [&*ZERO_ARREARS_RE, &*ZERO_UNSPENT_BALANCE_RE] {
+        for m in re.find_iter(clause) {
+            if !clause[m.end()..]
+                .strip_prefix(['.', ','])
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                non_release_zero_spans.push((m.start(), m.end()));
+            }
+        }
+    }
     ZERO_RUPEE_RE.find_iter(clause).find(|m| {
+        if non_release_zero_spans
+            .iter()
+            .any(|&(s, e)| m.start() < e && m.end() > s)
+        {
+            return false;
+        }
         let before = &clause[..m.start()];
         let after = &clause[m.end()..];
         // A word boundary also occurs at the decimal point in INR 0.10.
@@ -2207,9 +2374,14 @@ fn matches_official_prose_zero_funding(clause: &str) -> bool {
     PROSE_DID_NOT_RELEASE_RE.is_match(clause) || PROSE_NOT_BEEN_RELEASED_RE.is_match(clause)
 }
 
-fn zero_funding_years_inner(claim_text: &str, allow_prose_phrasings: bool) -> Option<Vec<String>> {
+fn zero_funding_years_inner(
+    claim_text: &str,
+    allow_prose_phrasings: bool,
+    target_norm_state: Option<&str>,
+) -> Option<Vec<String>> {
     let mut found = false;
     let mut years = Vec::new();
+    let mut eligible_clauses: Vec<&str> = Vec::new();
     let financial_context = FUNDING_DOMAIN_RE.is_match(claim_text)
         || (allow_prose_phrasings && PROSE_SCHEME_OR_ASSISTANCE_RE.is_match(claim_text));
 
@@ -2220,18 +2392,43 @@ fn zero_funding_years_inner(claim_text: &str, allow_prose_phrasings: bool) -> Op
             ZERO_FUNDING_CLAIM_RE.is_match(seg)
         }
     };
+    let active_state = target_norm_state.filter(|s| !s.is_empty());
+    let belongs_to_other_state = |seg: &str| -> bool {
+        let Some(t_state) = active_state else {
+            return false;
+        };
+        let norm_seg = norm_search(seg);
+        mentions_other_indian_state(&norm_seg, t_state)
+            && find_state_in_norm(t_state, &norm_seg).is_none()
+    };
 
     for clause in CLAIM_BREAK_RE.split(claim_text) {
+        if belongs_to_other_state(clause) {
+            continue;
+        }
+        eligible_clauses.push(clause);
         // When a clause pairs nonzero earlier-year figures with a zero figure
-        // (e.g. "INR 311.29 Cr in FY 2023-24 and FY 2024-25 INR 0.00 Cr"),
-        // split on `and`/`&` so only FY labels attached to the zero sub-segment are extracted.
-        let sub_segments: Vec<&str> = if has_nonzero_currency_amount(clause) {
-            AND_SPLIT_RE.split(clause).collect()
-        } else {
-            vec![clause]
-        };
+        // (e.g. "INR 311.29 Cr in FY 2023-24 and FY 2024-25 INR 0.00 Cr"), or
+        // mentions both the target state and another distinct Indian state/UT
+        // (e.g. "Kerala received full allocation and Goa received zero funds in FY 2024-25."),
+        // split on `and`/`&` so only FY labels attached to the target's zero sub-segment are extracted.
+        let mentions_target_and_other_state = active_state.is_some_and(|t_state| {
+            let norm_clause = norm_search(clause);
+            find_state_in_norm(t_state, &norm_clause).is_some()
+                && mentions_other_indian_state(&norm_clause, t_state)
+        });
+        let sub_segments: Vec<&str> =
+            if has_nonzero_currency_amount(clause) || mentions_target_and_other_state {
+                AND_SPLIT_RE.split(clause).collect()
+            } else {
+                vec![clause]
+            };
         let mut in_zero_segment = false;
         for sub in sub_segments {
+            if belongs_to_other_state(sub) {
+                in_zero_segment = false;
+                continue;
+            }
             let mut scope = sub;
             let is_claim = match_zero_claim(sub);
             if !is_claim {
@@ -2272,17 +2469,29 @@ fn zero_funding_years_inner(claim_text: &str, allow_prose_phrasings: bool) -> Op
     // Some manifests put the period only in the phase label. Retain it
     // when the zero claim itself has no fiscal-year qualifier.
     if years.is_empty() {
-        years = extract_fy_labels(claim_text);
+        let fallback_src = if active_state.is_some() {
+            eligible_clauses.join(" ")
+        } else {
+            claim_text.to_string()
+        };
+        years = extract_fy_labels(&fallback_src);
     }
     Some(years)
 }
 
 fn zero_funding_years(claim_text: &str) -> Option<Vec<String>> {
-    zero_funding_years_inner(claim_text, false)
+    zero_funding_years_inner(claim_text, false, None)
 }
 
 fn prose_zero_funding_years(claim_text: &str) -> Option<Vec<String>> {
-    zero_funding_years_inner(claim_text, true)
+    zero_funding_years_inner(claim_text, true, None)
+}
+
+fn prose_zero_funding_years_for_state(
+    claim_text: &str,
+    target_norm_state: &str,
+) -> Option<Vec<String>> {
+    zero_funding_years_inner(claim_text, true, Some(target_norm_state))
 }
 
 fn is_explicit_fy_col_label(label: &str) -> bool {
@@ -2402,10 +2611,16 @@ fn funding_columns(
     if PROSE_FY_RANGE_RE.is_match(line) {
         return None;
     }
-    let years = FY_TOKEN_RE
-        .captures_iter(line)
-        .filter_map(|c| normalize_fy_label(&c[1], &c[2]))
-        .collect::<Vec<_>>();
+    let mut years = Vec::new();
+    let mut last_fy_end = 0usize;
+    for caps in FY_TOKEN_RE.captures_iter(line) {
+        if let (Some(full), Some(m1), Some(m2)) = (caps.get(0), caps.get(1), caps.get(2)) {
+            if let Some(label) = normalize_fy_label(m1.as_str(), m2.as_str()) {
+                years.push(label);
+                last_fy_end = full.end();
+            }
+        }
+    }
     let funding = |s: &str| {
         FUNDING_DOMAIN_RE.is_match(s)
             || MONETARY_COL_KEY_RE.is_match(s)
@@ -2440,7 +2655,8 @@ fn funding_columns(
             break;
         }
     }
-    Some((years, line.to_ascii_lowercase().contains("total")))
+    let has_trailing_total = TRAILING_TOTAL_COL_RE.is_match(&line[last_fy_end..]);
+    Some((years, has_trailing_total))
 }
 
 fn verify_numeric_funding_binding_with_state(
@@ -2885,7 +3101,7 @@ fn verify_numeric_funding_binding_with_state(
                 {
                     continue;
                 }
-                if let Some(years) = prose_zero_funding_years(sentence) {
+                if let Some(years) = prose_zero_funding_years_for_state(sentence, &norm_state) {
                     has_undated_statement |= years.is_empty();
                     for year in years {
                         pdf_bound_vals
@@ -2918,7 +3134,7 @@ fn verify_numeric_funding_binding_with_state(
                     {
                         continue;
                     }
-                    if let Some(years) = prose_zero_funding_years(sentence) {
+                    if let Some(years) = prose_zero_funding_years_for_state(sentence, &norm_state) {
                         statement = true;
                         has_undated_statement |= years.is_empty();
                         for year in years {
@@ -3000,14 +3216,12 @@ fn verify_numeric_funding_binding_with_state(
 
     let clean_pdf_zero_fys = pdf_zero_fys.difference(&pdf_nonzero_fys).collect();
     let mut detail = Map::new();
-    detail.insert(
-        "entity".into(),
-        json!(if state_or_ut.is_empty() {
-            "Union of India"
-        } else {
-            state_or_ut.as_str()
-        }),
-    );
+    let safe_entity = if state_or_ut.is_empty() {
+        "Union of India".to_string()
+    } else {
+        clean_scheme_text(&state_or_ut, Some(120))
+    };
+    detail.insert("entity".into(), json!(safe_entity));
     detail.insert("claimed_fys".into(), json!(claimed_fys));
     if claimed_fys.iter().any(|fy| pdf_nonzero_fys.contains(fy)) {
         return (false, "numeric_funding_nonzero_in_claimed_fy", detail);
@@ -3352,15 +3566,19 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     meta.insert("unevaluable_count".into(), json!(0));
 
     let case_key = val_to_str(spec.get("case_key")).trim().to_string();
+    let safe_case_key = clean_scheme_text(&case_key, Some(160));
 
     let uneval = |mut meta: Map<String, Value>, reason: &str, summary: String| {
         meta.insert("verdict".into(), json!("unevaluable"));
         meta.insert("unevaluable_count".into(), json!(1));
         meta.insert("reason".into(), json!(reason));
-        if !case_key.is_empty() {
-            meta.insert("case_key".into(), json!(case_key));
+        if !safe_case_key.is_empty() {
+            meta.insert("case_key".into(), json!(safe_case_key));
         }
-        meta.insert("summary".into(), json!(summary));
+        meta.insert(
+            "summary".into(),
+            json!(clean_scheme_text(&summary, Some(1200))),
+        );
         Ok(EngineOutput {
             leads: Vec::new(),
             cleared_count: 0,
@@ -3684,19 +3902,26 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     }
 
     if !promise_ver.all_matched || !walkback_ver.all_matched {
-        meta.insert(
-            "missing_promise_tokens".into(),
-            json!(promise_ver.missing_tokens),
-        );
+        let safe_missing_promise: Vec<String> = promise_ver
+            .missing_tokens
+            .iter()
+            .map(|t| clean_scheme_text(t, Some(120)))
+            .collect();
+        let safe_missing_walkback: Vec<String> = walkback_ver
+            .missing_tokens
+            .iter()
+            .map(|t| clean_scheme_text(t, Some(120)))
+            .collect();
+        meta.insert("missing_promise_tokens".into(), json!(safe_missing_promise));
         meta.insert(
             "missing_walkback_tokens".into(),
-            json!(walkback_ver.missing_tokens),
+            json!(safe_missing_walkback),
         );
         return uneval(
             meta,
             "evidence_tokens_not_verified",
             format!(
-                "P8 unevaluable ({case_key}): downloaded official bytes did not verify all required evidence tokens (missing promise={}, missing walkback={}).",
+                "P8 unevaluable ({safe_case_key}): downloaded official bytes did not verify all required evidence tokens (missing promise={}, missing walkback={}).",
                 promise_ver.missing_tokens.len(),
                 walkback_ver.missing_tokens.len()
             ),
@@ -3714,7 +3939,7 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 meta,
                 "secondary_document_uncorroborated",
                 format!(
-                    "P8 unevaluable ({case_key}): each corroborating document must contain both sets of required evidence tokens."
+                    "P8 unevaluable ({safe_case_key}): each corroborating document must contain both sets of required evidence tokens."
                 ),
             );
         }
@@ -3736,6 +3961,7 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             s
         }
     };
+    let safe_scheme_slug = clean_scheme_text(&scheme_slug, Some(160));
     let tranche_or_phase = {
         let s = clean_scheme_text(&val_to_str(spec.get("tranche_or_phase")), Some(160));
         if s.is_empty() {
@@ -4087,13 +4313,13 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     if !flagged {
         let cleared_summary = clean_scheme_text(
             &format!(
-                "P8 cleared ({case_key}, grandfathered_or_honored): {scheme_name} ({jurisdiction}) — launch promise ({promise_date_iso}, {promise_document_ref}) verified in official record and confirmed honored or grandfathered intact ({walkback_document_ref}): {walkback_summary}"
+                "P8 cleared ({safe_case_key}, grandfathered_or_honored): {scheme_name} ({jurisdiction}) — launch promise ({promise_date_iso}, {promise_document_ref}) verified in official record and confirmed honored or grandfathered intact ({walkback_document_ref}): {walkback_summary}"
             ),
             Some(1200),
         );
         meta.insert("verdict".into(), json!("cleared_honored_or_grandfathered"));
-        meta.insert("case_key".into(), json!(case_key));
-        meta.insert("scheme_slug".into(), json!(scheme_slug));
+        meta.insert("case_key".into(), json!(safe_case_key));
+        meta.insert("scheme_slug".into(), json!(safe_scheme_slug));
         meta.insert("walkback_mechanism".into(), json!(walkback_mechanism));
         meta.insert("retroactive_impact".into(), json!(retroactive_impact));
         meta.insert("promise_tokens_matched".into(), json!(safe_promise_tokens));
@@ -4357,9 +4583,7 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     }
 
-    let safe_case_key = neutral_text(&case_key);
-    let safe_scheme_slug = neutral_text(&scheme_slug);
-    let safe_authority_key = neutral_text(&authority_key);
+    let safe_authority_key = clean_scheme_text(&authority_key, Some(120));
     let safe_promise_date_iso = neutral_text(&promise_date_iso);
     let safe_walkback_date_iso = walkback_date_iso.as_deref().map(neutral_text);
 
@@ -4471,14 +4695,17 @@ pub fn run_p8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         ..Default::default()
     };
 
-    let run_summary = format!(
-        "P8 flagged {case_key} ({scheme_name}, {jurisdiction}): {rule_triggered} ({walkback_mechanism} / {retroactive_impact}, severity={severity})."
+    let run_summary = clean_scheme_text(
+        &format!(
+            "P8 flagged {safe_case_key} ({scheme_name}, {jurisdiction}): {rule_triggered} ({walkback_mechanism} / {retroactive_impact}, severity={severity})."
+        ),
+        Some(1200),
     );
     meta.insert("verdict".into(), json!("flagged_walkback"));
     meta.insert("signal_category".into(), json!(signal_category));
     meta.insert("rule_triggered".into(), json!(rule_triggered));
-    meta.insert("case_key".into(), json!(case_key));
-    meta.insert("scheme_slug".into(), json!(scheme_slug));
+    meta.insert("case_key".into(), json!(safe_case_key));
+    meta.insert("scheme_slug".into(), json!(safe_scheme_slug));
     meta.insert("unevaluable_count".into(), json!(0));
     meta.insert("summary".into(), json!(run_summary));
 
@@ -6907,6 +7134,431 @@ mod tests {
         assert_eq!(
             exposure_cell_value(&json!("Rs. 12.50 crore only"), 1.0),
             Some(125_000_000.0)
+        );
+    }
+
+    #[test]
+    fn eng01_exposure_cell_value_hindi_utf8_no_panic() {
+        // 3-byte UTF-8 Hindi units ("करोड़", "लाख", "निल") and double em-dashes must never panic.
+        for cell in ["12.50 करोड़", "5.00 लाख", "निल", "——", "₹ 12.50 करोड़"]
+        {
+            let _ = exposure_cell_value(&json!(cell), 1.0);
+        }
+        assert_eq!(
+            exposure_cell_value(&json!("12.50 only"), 1e7),
+            Some(125_000_000.0)
+        );
+    }
+
+    #[test]
+    fn eng17_zero_arrears_and_unspent_balance_do_not_trigger_zero_funding_or_arrears_cue() {
+        let zero_arrears = "Pending grant arrears for Goa in FY 2024-25 are Rs. 0.00 crore.";
+        assert!(
+            !has_positive_arrears_cue(zero_arrears),
+            "zero arrears sentence must not trigger positive arrears cue"
+        );
+        assert!(
+            prose_zero_funding_years(zero_arrears).is_none(),
+            "zero arrears sentence must not certify zero funding"
+        );
+
+        let zero_unspent = "Unspent balance for Goa in FY 2024-25 is Rs. 0.00 crore.";
+        assert!(
+            !has_positive_arrears_cue(zero_unspent),
+            "zero unspent balance must not trigger positive arrears cue"
+        );
+        assert!(
+            prose_zero_funding_years(zero_unspent).is_none(),
+            "zero unspent balance must not certify zero funding"
+        );
+
+        let spec: Map<String, Value> = serde_json::from_value(json!({
+            "state_or_ut": "Goa",
+            "walkback_summary": "Zero funding in FY 2024-25."
+        }))
+        .unwrap();
+        let segs = vec![TextSegment {
+            archive_member: None,
+            doc_role: "secondary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: zero_arrears.into(),
+            norm_text: norm_search(zero_arrears),
+        }];
+        let (ok, _, _) = verify_numeric_funding_binding_with_state(&spec, &[], &segs, Some("Goa"));
+        assert!(!ok, "zero arrears prose must not bind zero funding for Goa");
+    }
+
+    #[test]
+    fn eng18_leading_total_column_does_not_pop_rightmost_fy_value() {
+        let table = "State/UT  Total  2023-24  2024-25\nSikkim  50.00  0.00  50.00\n";
+        let spec: Map<String, Value> = serde_json::from_value(json!({
+            "state_or_ut": "Sikkim",
+            "walkback_summary": "Zero funding in FY 2024-25."
+        }))
+        .unwrap();
+        let segs = vec![TextSegment {
+            archive_member: None,
+            doc_role: "secondary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: table.into(),
+            norm_text: norm_search(table),
+        }];
+        let (ok, reason, _) =
+            verify_numeric_funding_binding_with_state(&spec, &[], &segs, Some("Sikkim"));
+        assert!(
+            !ok,
+            "leading Total column must not pop 50.00 from FY 2024-25 and falsely certify zero funding (reason={reason})"
+        );
+
+        // Trailing Total column still works as expected.
+        let trailing_table =
+            "State/UT  2023-24  2024-25  Grand Total\nSikkim  50.00  0.00  50.00\n";
+        let segs_ok = vec![TextSegment {
+            archive_member: None,
+            doc_role: "secondary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: trailing_table.into(),
+            norm_text: norm_search(trailing_table),
+        }];
+        let (ok2, reason2, _) =
+            verify_numeric_funding_binding_with_state(&spec, &[], &segs_ok, Some("Sikkim"));
+        assert!(
+            ok2,
+            "trailing Grand Total column must still align: {reason2}"
+        );
+    }
+
+    #[test]
+    fn eng19_extract_num_or_nil_cells_picks_rightmost_run_and_handles_pipes_and_units() {
+        assert_eq!(
+            extract_num_or_nil_cells("- Special Category  0.00"),
+            vec!["0.00".to_string()],
+            "equal-length tie must pick rightmost run '0.00', not prose hyphen '-'"
+        );
+        assert_eq!(
+            extract_num_or_nil_cells("| 0.00 | 50.00"),
+            vec!["0.00".to_string(), "50.00".to_string()],
+            "pipe-delimited cells must remain a single run"
+        );
+        assert_eq!(
+            extract_num_or_nil_cells("0.00 Cr  50.00 Cr"),
+            vec!["0.00".to_string(), "50.00".to_string()],
+            "unit tokens inside numeric runs must not break the run"
+        );
+
+        // 1-FY + extra column pipe table must fail closed as ambiguous rather than dropping 50.00.
+        let pipe_table = "Funds | 2024-25 | State Share\nSikkim | 0.00 | 50.00\n";
+        let spec: Map<String, Value> = serde_json::from_value(json!({
+            "state_or_ut": "Sikkim",
+            "walkback_summary": "Zero funding in FY 2024-25."
+        }))
+        .unwrap();
+        let segs = vec![TextSegment {
+            archive_member: None,
+            doc_role: "secondary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: pipe_table.into(),
+            norm_text: norm_search(pipe_table),
+        }];
+        let (ok, reason, _) =
+            verify_numeric_funding_binding_with_state(&spec, &[], &segs, Some("Sikkim"));
+        assert!(!ok);
+        assert_eq!(reason, "numeric_funding_ambiguous_columns");
+    }
+
+    #[test]
+    fn eng20_verify_state_exposure_enforces_scale_and_conflicting_unit_guards_before_inline() {
+        let crore_row = rec(json!({"state": "Goa", "amount_inr_crore": "Rs. 12.5"}));
+        assert!(
+            verify_state_exposure(
+                125_000_000.0,
+                &[],
+                std::slice::from_ref(&crore_row),
+                "",
+                Some("Goa")
+            ),
+            "Rs. 12.5 in amount_inr_crore must verify 12.5 Cr"
+        );
+        assert!(
+            !verify_state_exposure(12.5, &[], &[crore_row], "", Some("Goa")),
+            "Rs. 12.5 in amount_inr_crore must NOT also verify 12.5 INR via inline_exposure"
+        );
+
+        let conflict_row = rec(json!({"state": "Goa", "amount_inr_lakh_million": "Rs. 25"}));
+        assert!(
+            !verify_state_exposure(25.0, &[], &[conflict_row], "", Some("Goa")),
+            "conflicting-scale column amount_inr_lakh_million must reject Rs. 25"
+        );
+    }
+
+    #[test]
+    fn eng41_page_has_exposure_preserves_state_table_across_currency_subheader() {
+        let annexure = "\
+State/UT       2023-24   2024-25
+(Rs. in Crore)
+Goa            5.00      5.00
+Kerala         100.00    200.00
+Grand Total    6000.00   6000.00
+";
+        let segs = vec![TextSegment {
+            archive_member: None,
+            doc_role: "secondary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: annexure.into(),
+            norm_text: norm_search(annexure),
+        }];
+        assert!(
+            verify_state_exposure(50_000_000.0, &segs, &[], "", Some("Goa")),
+            "Goa row 5.00 Cr must verify"
+        );
+        assert!(
+            !verify_state_exposure(60_000_000_000.0, &segs, &[], "", Some("Goa")),
+            "All-India Grand Total 6000.00 Cr must NOT verify for Goa after (Rs. in Crore) sub-header"
+        );
+    }
+
+    #[test]
+    fn eng42_cross_state_prose_and_new_delhi_dateline_do_not_leak_zero_funding() {
+        // 1. Cross-state prose: Kerala got 500 Cr while Goa got 0 -> must NOT certify zero for Kerala!
+        let cross_prose = "In FY 2024-25, Kerala received Rs. 500 crore, while Goa received zero funds in FY 2024-25.";
+        let spec_kl: Map<String, Value> = serde_json::from_value(json!({
+            "state_or_ut": "Kerala",
+            "walkback_summary": "Zero funding in FY 2024-25."
+        }))
+        .unwrap();
+        let segs_kl = vec![TextSegment {
+            archive_member: None,
+            doc_role: "secondary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: cross_prose.into(),
+            norm_text: norm_search(cross_prose),
+        }];
+        let (ok_kl, _, _) =
+            verify_numeric_funding_binding_with_state(&spec_kl, &[], &segs_kl, Some("Kerala"));
+        assert!(
+            !ok_kl,
+            "Goa's zero funding clause must not leak into Kerala"
+        );
+
+        // 2. "New Delhi" dateline must NOT match UT of Delhi!
+        let dateline =
+            "New Delhi, 12 March 2025: No funds were released to West Bengal in FY 2024-25.";
+        assert!(
+            find_state_in_norm("delhi", &norm_search(dateline)).is_none(),
+            "New Delhi dateline must not match UT of Delhi"
+        );
+        let spec_dl: Map<String, Value> = serde_json::from_value(json!({
+            "state_or_ut": "Delhi",
+            "walkback_summary": "Zero funding in FY 2024-25."
+        }))
+        .unwrap();
+        let segs_dl = vec![TextSegment {
+            archive_member: None,
+            doc_role: "secondary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: dateline.into(),
+            norm_text: norm_search(dateline),
+        }];
+        let (ok_dl, _, _) =
+            verify_numeric_funding_binding_with_state(&spec_dl, &[], &segs_dl, Some("Delhi"));
+        assert!(
+            !ok_dl,
+            "New Delhi dateline + West Bengal zero funding must not verify Delhi"
+        );
+
+        // Genuine NCT of Delhi / Delhi mention still matches.
+        let real_dl = "New Delhi, 12 March 2025: No funds were released to Delhi in FY 2024-25.";
+        assert!(find_state_in_norm("delhi", &norm_search(real_dl)).is_some());
+    }
+
+    #[test]
+    fn eng43_announced_end_and_discontinuation_cues_respect_boundaries_negation_and_distance() {
+        let p_dt = NaiveDate::from_ymd_opt(2021, 4, 1);
+        let empty_spec = Map::new();
+
+        // 1. "still open as on 31 March 2026" must NOT match "till" inside "still".
+        let seg_still = vec![TextSegment {
+            archive_member: None,
+            doc_role: "primary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: "The scheme is still open as on 31 March 2026 with a major breakthrough on 30 June 2026.".into(),
+            norm_text: norm_search("The scheme is still open as on 31 March 2026 with a major breakthrough on 30 June 2026."),
+        }];
+        assert_eq!(
+            extract_announced_end_date(&empty_spec, &seg_still, &seg_still, p_dt).0,
+            None,
+            "ANNOUNCED_END_CUE_RE must not match 'till' inside 'still' or 'through' inside 'breakthrough'"
+        );
+
+        // 2. "quarter ending 30 September 2024" and negated "has not been discontinued on 30 September 2024"
+        //    must NOT extract actual_end_date.
+        for benign in [
+            "Progress report for the quarter ending 30 September 2024 shows ongoing enrolment.",
+            "The scheme has not been discontinued on 30 September 2024 and remains active.",
+        ] {
+            let seg = vec![TextSegment {
+                archive_member: None,
+                doc_role: "secondary".into(),
+                locator: "p.1".into(),
+                page: Some(1),
+                is_page_text: true,
+                raw_text: benign.into(),
+                norm_text: norm_search(benign),
+            }];
+            assert_eq!(
+                extract_actual_end_date(&empty_spec, &seg, p_dt).0,
+                None,
+                "must not extract discontinuation end date from: {benign}"
+            );
+        }
+
+        // 3. Closer date to discontinuation cue beats farther walkback_date.
+        let mut spec_wb = Map::new();
+        spec_wb.insert("walkback_date".into(), json!("2024-09-15"));
+        let seg_dist = vec![TextSegment {
+            archive_member: None,
+            doc_role: "secondary".into(),
+            locator: "p.1".into(),
+            page: Some(1),
+            is_page_text: true,
+            raw_text: "The scheme shall be discontinued on 31 March 2026 as per departmental review held on 15 September 2024.".into(),
+            norm_text: norm_search("The scheme shall be discontinued on 31 March 2026 as per departmental review held on 15 September 2024."),
+        }];
+        assert_eq!(
+            extract_actual_end_date(&spec_wb, &seg_dist, p_dt).0,
+            NaiveDate::from_ymd_opt(2026, 3, 31),
+            "closer date (31 March 2026) must beat farther walkback_date (15 September 2024)"
+        );
+    }
+
+    #[test]
+    fn eng56_direct_run_p8_sanitizes_engine_meta_identifiers_and_summary() {
+        let recs = vec![rec(json!({
+            "document": "primary",
+            "page": 1,
+            "raw_text": "Official notice for Citizen Benefit Scheme with verified launch terms and revised eligibility criteria."
+        }))];
+        let mut ctx = Context::new();
+        ctx.insert(
+            "sovereign_lies".into(),
+            json!({
+                "case_key": "fraud-case user@example.com",
+                "scheme_slug": "corrupt-slug user@example.com",
+                "scheme_name": "Citizen Benefit Scheme",
+                "walkback_mechanism": "eligibility_narrowing",
+                "retroactive_impact": "eligibility_narrowing",
+                "promise_date": "2023-04-01",
+                "walkback_date": "2024-09-15",
+                "promise_evidence_tokens": ["missing fraud token user@example.com", "another missing token"],
+                "walkback_evidence_tokens": ["revised eligibility", "criteria"]
+            }),
+        );
+        let out_uneval = run_p8(&recs, &ctx).expect("eng56 uneval");
+        assert_eq!(
+            out_uneval.engine_meta.get("reason"),
+            Some(&json!("evidence_tokens_not_verified"))
+        );
+        let meta_str = serde_json::to_string(&out_uneval.engine_meta).unwrap();
+        assert!(
+            !meta_str.contains("user@example.com"),
+            "email PII leaked into direct run_p8 engine_meta: {meta_str}"
+        );
+        assert!(
+            aiwatchdogs_core::safety::scan_forbidden_terms(&meta_str).is_empty(),
+            "forbidden terms leaked into direct run_p8 uneval engine_meta: {meta_str}"
+        );
+
+        // Also test flagged direct run_p8 path.
+        ctx.get_mut("sovereign_lies")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert(
+                "promise_evidence_tokens".into(),
+                json!(["Citizen Benefit Scheme", "verified launch terms"]),
+            );
+        let out_flag = run_p8(&recs, &ctx).expect("eng56 flagged");
+        assert_eq!(out_flag.leads.len(), 1);
+        let flag_meta_str = serde_json::to_string(&out_flag.engine_meta).unwrap();
+        assert!(
+            !flag_meta_str.contains("user@example.com"),
+            "email PII leaked into flagged run_p8 engine_meta: {flag_meta_str}"
+        );
+        assert!(
+            aiwatchdogs_core::safety::scan_forbidden_terms(&flag_meta_str).is_empty(),
+            "forbidden terms leaked into flagged run_p8 engine_meta: {flag_meta_str}"
+        );
+    }
+
+    #[test]
+    fn eng20_eng42_and_lac_tokens_prevent_unscaled_fallthrough_and_cross_state_and_whereas_leaks() {
+        // 1. ENG-42: `, whereas ` and `and` cross-state clauses without numeric amounts must not leak.
+        for prose in [
+            "Kerala received full allocation, whereas Goa received zero funds in FY 2024-25.",
+            "Kerala received full allocation and Goa received zero funds in FY 2024-25.",
+        ] {
+            assert_eq!(
+                prose_zero_funding_years_for_state(prose, "kerala"),
+                None,
+                "Goa's zero funding must not leak to Kerala: {prose}"
+            );
+            assert_eq!(
+                prose_zero_funding_years_for_state(prose, "goa"),
+                Some(vec!["2024-25".to_string()]),
+                "Goa's own zero funding must still extract: {prose}"
+            );
+        }
+
+        // 2. ENG-20: scaled column / metric_unit must NOT fall through to unscaled inline_exposure
+        //    on bare currency values with trailing annotations ("Rs. 12.50 (provisional)").
+        let prov_crore_row = rec(json!({
+            "state": "Goa",
+            "amount_inr_crore": "Rs. 12.50 (provisional)"
+        }));
+        assert!(
+            !verify_state_exposure(12.5, &[], &[prov_crore_row], "", Some("Goa")),
+            "Rs. 12.50 (provisional) in amount_inr_crore must NOT match unscaled 12.5 INR"
+        );
+        let prov_unit_row = rec(json!({
+            "state": "Goa",
+            "released_amount": "Rs. 12.50 (provisional)"
+        }));
+        assert!(
+            !verify_state_exposure(12.5, &[], &[prov_unit_row], "INR crore", Some("Goa")),
+            "Rs. 12.50 (provisional) under metric_unit='INR crore' must NOT match unscaled 12.5 INR"
+        );
+        // Explicit scale unit inside annotated cell still verifies at its declared scale.
+        let explicit_unit_row = rec(json!({
+            "state": "Goa",
+            "amount_inr_crore": "Rs. 12.50 crore (provisional)"
+        }));
+        assert!(verify_state_exposure(
+            125_000_000.0,
+            &[],
+            &[explicit_unit_row],
+            "",
+            Some("Goa")
+        ));
+
+        // 3. "lac" / "lacs" unit tokens inside numeric runs must not break extract_num_or_nil_cells.
+        assert_eq!(
+            extract_num_or_nil_cells("0.00 Lac  50.00 Lacs"),
+            vec!["0.00".to_string(), "50.00".to_string()]
         );
     }
 }

@@ -85,9 +85,15 @@ static MONTH_MAY_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PENDING_ASSURANCE_LABEL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bpending\s+assurances?(?:\s*[:\-–—])?").unwrap());
+static MINISTER_LINE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^\s*ANSWER\b[\s\S]{0,260}?\(\s*((?:SHRI|SMT\.?|SHRIMATI|DR\.?|PROF\.?|MS\.?|MR\.?|KM\.?|KUMARI|SUSHRI)\s+[A-Za-z][A-Za-z.\s'\-]{2,80}?)\s*\)",
+    )
+    .expect("valid static regex")
+});
 static MINISTER_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)ANSWER[\s\S]{0,260}?\(\s*((?:SHRI|SMT\.?|SHRIMATI|DR\.?|PROF\.?|MS\.?|MR\.?|KM\.?|KUMARI|SUSHRI)\s+[A-Za-z][A-Za-z.\s'\-]{2,80}?)\s*\)",
+        r"(?i)\bANSWER\b[\s\S]{0,260}?\(\s*((?:SHRI|SMT\.?|SHRIMATI|DR\.?|PROF\.?|MS\.?|MR\.?|KM\.?|KUMARI|SUSHRI)\s+[A-Za-z][A-Za-z.\s'\-]{2,80}?)\s*\)",
     )
     .expect("valid static regex")
 });
@@ -124,8 +130,10 @@ static ALPHA_4_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z]{4,}").expect("valid static regex"));
 static SUBJ_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9]{4,}").expect("valid static regex"));
+static ANSWER_LINE_HEADING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*ANSWER\b").expect("valid static regex"));
 static ANSWER_HEADING_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)ANSWER").expect("valid static regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\bANSWER\b").expect("valid static regex"));
 
 const DEPT_WITHOUT_MINISTRY_PREFIX: &[&str] = &["atomic energy", "space"];
 
@@ -368,7 +376,10 @@ fn extract_minister_from_pdf(pdf_pages: &[Record]) -> Option<String> {
     if combined.trim().is_empty() {
         return None;
     }
-    let m = MINISTER_HEADER_RE.captures(&combined)?.get(1)?;
+    let m = MINISTER_LINE_HEADER_RE
+        .captures(&combined)
+        .or_else(|| MINISTER_HEADER_RE.captures(&combined))?
+        .get(1)?;
     let name = title_case_person(m.as_str());
     let clean = clean_parliament_text(&name, Some(120));
     if clean.is_empty() {
@@ -390,7 +401,8 @@ fn extract_question_pdf_excerpt(pdf_pages: &[Record], subject: &str) -> (u32, St
         return (1, String::new(), 0);
     }
     let mut total_chars = 0_usize;
-    let mut answer_match: Option<(u32, String)> = None;
+    let mut answer_line_match: Option<(u32, String)> = None;
+    let mut answer_word_match: Option<(u32, String)> = None;
     let mut subject_fallback: Option<(u32, String)> = None;
     let mut first_nonempty: Option<(u32, String)> = None;
     let subj_tokens: Vec<String> = SUBJ_TOKEN_RE
@@ -409,17 +421,31 @@ fn extract_question_pdf_excerpt(pdf_pages: &[Record], subject: &str) -> (u32, St
         if compact.is_empty() {
             continue;
         }
-        let scrubbed = scrub_pii(&compact);
+        let scrubbed_raw = scrub_pii(raw_txt);
+        let scrubbed = MULTI_SPACE_RE
+            .replace_all(&scrubbed_raw, " ")
+            .trim()
+            .to_string();
         if first_nonempty.is_none() {
             first_nonempty = Some((page_num, slice_scrubbed_char_window(&scrubbed, 0, 380)));
         }
-        if answer_match.is_none() {
+        if answer_line_match.is_none() {
+            if let Some(m) = ANSWER_LINE_HEADING_RE.find(&scrubbed_raw) {
+                let tail_compact = MULTI_SPACE_RE
+                    .replace_all(&scrubbed_raw[m.start()..], " ")
+                    .trim()
+                    .to_string();
+                answer_line_match =
+                    Some((page_num, slice_scrubbed_char_window(&tail_compact, 0, 380)));
+                continue;
+            }
+        }
+        if answer_word_match.is_none() {
             if let Some(m) = ANSWER_HEADING_RE.find(&scrubbed) {
-                answer_match = Some((
+                answer_word_match = Some((
                     page_num,
                     slice_scrubbed_char_window(&scrubbed[m.start()..], 0, 380),
                 ));
-                continue;
             }
         }
         if subject_fallback.is_none() && !subj_tokens.is_empty() {
@@ -430,7 +456,8 @@ fn extract_question_pdf_excerpt(pdf_pages: &[Record], subject: &str) -> (u32, St
         }
     }
 
-    let (best_page, best_text) = answer_match
+    let (best_page, best_text) = answer_line_match
+        .or(answer_word_match)
         .or(subject_fallback)
         .or(first_nonempty)
         .unwrap_or((1, String::new()));
@@ -1417,6 +1444,22 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             }
         };
 
+    let mut explicit_rs_date: Option<NaiveDate> = None;
+    for dkey in [
+        "implDate",
+        "impDate",
+        "fulfilledDate",
+        "fulfilmentDate",
+        "dateOfFulfilment",
+        "laidDate",
+        "laidOn",
+    ] {
+        if let Some(d) = parse_parliament_date(row.get(dkey)) {
+            explicit_rs_date = Some(d);
+            break;
+        }
+    }
+
     let (followup_text_status, followup_answer) = if recorded_status == "pending" {
         let elapsed_clause = match days_elapsed {
             Some(de) => format!("{de} days elapsed since {promise_date_iso}"),
@@ -1451,6 +1494,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         )
     } else if recorded_status == "partly_implemented" {
         followup_date = imp_laid_date
+            .or(explicit_rs_date)
             .or(ir.date)
             .or_else(|| parse_remarks_date(remarks, promise_dt));
         fulfillment_days = compute_fulfillment_days(followup_date, &mut chronology_error);
@@ -1533,21 +1577,6 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             format!("Digital Sansad records the assurance as {status_lbl}{remark_clause}."),
         )
     } else if recorded_status == "fully_implemented" {
-        let mut explicit_rs_date: Option<NaiveDate> = None;
-        for dkey in [
-            "implDate",
-            "impDate",
-            "fulfilledDate",
-            "fulfilmentDate",
-            "dateOfFulfilment",
-            "laidDate",
-            "laidOn",
-        ] {
-            if let Some(d) = parse_parliament_date(row.get(dkey)) {
-                explicit_rs_date = Some(d);
-                break;
-            }
-        }
         followup_date = imp_laid_date
             .or(explicit_rs_date)
             .or(ir.date)
@@ -1928,7 +1957,7 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         extra.insert(
             "document".into(),
             json!(format!(
-                "Lok Sabha {safe_question_type} {safe_question_no} Official Answer PDF"
+                "{house} {safe_question_type} {safe_question_no} Official Answer PDF"
             )),
         );
         extra.insert("landing_url".into(), json!(portal_url));
@@ -2016,16 +2045,16 @@ pub fn run_p6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         );
         let is_ir_pdf = safe_secondary_url.is_some() && has_ir_pdf_followup;
         let doc_title = if has_ir_pdf_followup {
-            format!("Rajya Sabha Implementation Report PDF ({safe_assurance_ref})")
+            format!("{house} Implementation Report PDF ({safe_assurance_ref})")
         } else if let Some(ref imp) = safe_imp_record_no {
-            format!("Lok Sabha Implementation Statement {imp}")
+            format!("{house} Implementation Statement {imp}")
         } else {
             format!("Digital Sansad Follow-Up Status ({safe_assurance_ref})")
         };
         let loc = if has_ir_pdf_followup {
             let page = ir.page.map(|n| format!(", p.{n}")).unwrap_or_default();
             format!(
-                "RS Implementation Report PDF ({safe_assurance_ref}, {secondary_pdf_pages}p{page})"
+                "{safe_house_code} Implementation Report PDF ({safe_assurance_ref}, {secondary_pdf_pages}p{page})"
             )
         } else if let Some(ref imp) = safe_imp_record_no {
             format!("Implementation Statement {imp}")
@@ -3758,6 +3787,176 @@ mod tests {
         assert!(
             scan_forbidden_terms(&exc).is_empty(),
             "forbidden term leaked: {exc}"
+        );
+    }
+
+    #[test]
+    fn eng05_question_pdf_skips_to_be_answered_on_and_extracts_page2_answer_and_minister() {
+        let pages = vec![
+            rec(json!({
+                "page": 1,
+                "raw_text": "GOVERNMENT OF INDIA\nLOK SABHA\nUNSTARRED QUESTION NO. 1234\nTO BE ANSWERED ON 12.03.2024\n(DR. B.R. AMBEDKAR MEMORIAL SCHEME)\nWill the Minister of Health be pleased to state whether the answer is available for rural hospitals?"
+            })),
+            rec(json!({
+                "page": 2,
+                "raw_text": "ANSWER\nTHE MINISTER OF STATE IN THE MINISTRY OF HEALTH AND FAMILY WELFARE\n(DR. BHARATI PRAVIN PAWAR)\n(a) to (d): A statement is laid on the Table of the House detailing district hospital upgrades."
+            })),
+        ];
+        let minister = extract_minister_from_pdf(&pages);
+        assert_eq!(minister.as_deref(), Some("Dr. Bharati Pravin Pawar"));
+
+        let (page, excerpt, _chars) = extract_question_pdf_excerpt(&pages, "Rural Hospitals");
+        assert_eq!(
+            page, 2,
+            "must pick page 2 ANSWER heading, not page 1 TO BE ANSWERED ON"
+        );
+        assert!(
+            excerpt.starts_with("ANSWER"),
+            "excerpt must begin at page 2 ANSWER heading: {excerpt}"
+        );
+        assert!(
+            excerpt.contains("laid on the Table of the House"),
+            "excerpt must contain actual ministerial reply: {excerpt}"
+        );
+    }
+
+    #[test]
+    fn eng54_partly_implemented_reads_explicit_followup_date_and_enforces_chronology() {
+        let rows = vec![rec(json!({
+            "oassuNo": "RS-ENG54",
+            "status": "PARTLY IMPLEMENTED",
+            "date": "2023-01-10",
+            "implDate": "2023-07-10"
+        }))];
+        let mut ctx = Context::new();
+        ctx.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "RS-ENG54",
+                "house_code": "RS",
+                "ministry": "Health"
+            }),
+        );
+        let out = run_p6(&rows, &ctx).expect("p6 eng54");
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("followup_date"),
+            Some(&json!("2023-07-10"))
+        );
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("fulfillment_days"),
+            Some(&json!(181))
+        );
+
+        // Chronology check must reject explicit implDate after as_of_date even on partly_implemented.
+        let mut ctx_early = ctx.clone();
+        ctx_early.insert("as_of_date".into(), json!("2023-05-01"));
+        let out_early = run_p6(&rows, &ctx_early).expect("p6 eng54 chronology");
+        assert!(out_early.leads.is_empty());
+        assert_eq!(out_early.unevaluable_count, 1);
+    }
+
+    #[test]
+    fn eng55_citations_interpolate_actual_chamber_names() {
+        // Lok Sabha assurance with IR PDF must label Lok Sabha / LS, not Rajya Sabha / RS.
+        let ls_rows = vec![
+            rec(json!({
+                "assuNo": "LS-ENG55",
+                "status": "PARTLY IMPLEMENTED",
+                "date": "2023-02-10"
+            })),
+            rec(json!({
+                "document": "secondary",
+                "text": "Implementation Report\nStatus of implementation: fulfilled on 15/11/2023."
+            })),
+        ];
+        let mut ctx_ls = Context::new();
+        ctx_ls.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx_ls.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "LS-ENG55",
+                "house_code": "LS",
+                "ministry": "Health",
+                "secondary_role": "implementation_report_pdf"
+            }),
+        );
+        let out_ls = run_p6(&ls_rows, &ctx_ls).expect("p6 eng55 ls");
+        let cit3 = out_ls.leads[0]
+            .citations
+            .iter()
+            .find(|c| c.extra.get("title") == Some(&json!("Follow-Up / Implementation Statement")))
+            .expect("citation 3");
+        assert_eq!(
+            cit3.extra.get("document").and_then(Value::as_str),
+            Some("Lok Sabha Implementation Report PDF (LS-ENG55)")
+        );
+        assert!(
+            cit3.extra
+                .get("source_locator")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .starts_with("LS Implementation Report PDF"),
+            "locator must use LS: {:?}",
+            cit3.extra.get("source_locator")
+        );
+
+        // Rajya Sabha assurance with question_pdf must label Rajya Sabha, not Lok Sabha.
+        let rs_rows = vec![
+            rec(json!({
+                "oassuNo": "RS-ENG55",
+                "status": "PENDING",
+                "date": "2023-02-10",
+                "qno": "42",
+                "qtype": "USQ",
+                "impRecordNo": "IS-99"
+            })),
+            rec(json!({
+                "document": "secondary",
+                "page": 1,
+                "raw_text": "ANSWER\n(DR. TEST MINISTER)\nReply text for assurance."
+            })),
+        ];
+        let mut ctx_rs = Context::new();
+        ctx_rs.insert("as_of_date".into(), json!("2025-01-01"));
+        ctx_rs.insert(
+            "secondary_url".into(),
+            json!("https://sansad.in/getFile/annex/260/AU42.pdf"),
+        );
+        ctx_rs.insert(
+            "parliaments_to_do_list".into(),
+            json!({
+                "assurance_ref": "RS-ENG55",
+                "house_code": "RS",
+                "ministry": "Health",
+                "secondary_role": "question_pdf"
+            }),
+        );
+        let out_rs = run_p6(&rs_rows, &ctx_rs).expect("p6 eng55 rs");
+        let cit1b = out_rs.leads[0]
+            .citations
+            .iter()
+            .find(|c| c.role.as_deref() == Some("original_question_pdf"))
+            .expect("citation 1b");
+        assert!(
+            cit1b
+                .extra
+                .get("document")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .starts_with("Rajya Sabha "),
+            "citation 1b document must use Rajya Sabha: {:?}",
+            cit1b.extra.get("document")
+        );
+        let rs_cit3 = out_rs.leads[0]
+            .citations
+            .iter()
+            .find(|c| c.extra.get("title") == Some(&json!("Follow-Up / Implementation Statement")))
+            .expect("rs citation 3");
+        assert_eq!(
+            rs_cit3.extra.get("document").and_then(Value::as_str),
+            Some("Rajya Sabha Implementation Statement IS-99")
         );
     }
 }

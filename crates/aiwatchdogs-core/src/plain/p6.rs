@@ -282,6 +282,35 @@ fn opening(min_s: &str, house_s: &str, subj: &str, promise_date: &str, headline:
     format!("{min_s} gave this assurance{where_s}{when_s}.")
 }
 
+/// Resolve the canonical P6 assurance status from `recorded_status` (never letting legacy
+/// rule/category fallbacks override an explicit register label).
+pub(crate) fn resolved_status(finding: &Value, raw_m: &Map<String, Value>) -> &'static str {
+    let rule = clean_val(finding.get("rule_triggered")).to_ascii_uppercase();
+    let category = raw_m
+        .get("signal_category")
+        .filter(|v| matches!(v, Value::String(_) | Value::Number(_)))
+        .map(|v| clean_val(Some(v)).to_ascii_lowercase())
+        .unwrap_or_default();
+    let recorded = raw_m
+        .get("recorded_status")
+        .filter(|v| matches!(v, Value::String(_) | Value::Number(_)))
+        .map(|v| clean_val(Some(v)))
+        .unwrap_or_default();
+    if recorded.is_empty() {
+        match (rule.as_str(), category.as_str()) {
+            ("P6-OVERDUE-PENDING", _) | (_, "overdue_pending_assurance") => "pending",
+            ("P6-DROPPED-ASSURANCE", _) | (_, "dropped_without_fulfillment") => "dropped",
+            ("P6-PARTLY-IMPLEMENTED", _) | (_, "partly_implemented_assurance") => {
+                "partly_implemented"
+            }
+            ("P6-FOLLOWUP-GAP", _) | (_, "delayed_or_unreadable_followup") => "fully_implemented",
+            _ => "unknown",
+        }
+    } else {
+        crate::parliament::canonical_recorded_status(&recorded)
+    }
+}
+
 fn render_inner(finding: &Value) -> (String, String) {
     let Some(raw_m) = metrics(finding) else {
         return (String::new(), String::new());
@@ -298,24 +327,7 @@ fn render_inner(finding: &Value) -> (String, String) {
         }
     }
 
-    let rule = clean_val(finding.get("rule_triggered")).to_ascii_uppercase();
-    let category = clean_val(m.get("signal_category")).to_ascii_lowercase();
-    let recorded = clean_val(m.get("recorded_status"));
-    // Legacy reports may have a rule without a register label. Never let an
-    // old rule or a numeric duration override an explicit register decision.
-    let status = if recorded.is_empty() {
-        match (rule.as_str(), category.as_str()) {
-            ("P6-OVERDUE-PENDING", _) | (_, "overdue_pending_assurance") => "pending",
-            ("P6-DROPPED-ASSURANCE", _) | (_, "dropped_without_fulfillment") => "dropped",
-            ("P6-PARTLY-IMPLEMENTED", _) | (_, "partly_implemented_assurance") => {
-                "partly_implemented"
-            }
-            ("P6-FOLLOWUP-GAP", _) | (_, "delayed_or_unreadable_followup") => "fully_implemented",
-            _ => "unknown",
-        }
-    } else {
-        crate::parliament::canonical_recorded_status(&recorded)
-    };
+    let status = resolved_status(finding, &m);
     let text_status = clean_val(m.get("followup_text_status")).to_ascii_lowercase();
 
     let subj = subject(&m);

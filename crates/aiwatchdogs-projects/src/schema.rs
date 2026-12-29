@@ -121,6 +121,7 @@ pub const FORBIDDEN_CONTEXT_KEYS: &[&str] = &[
     "_archive_member",
     "_extract_html_text",
     "source_discovery",
+    "audit_context_fields",
 ];
 
 /// Permanent codes for reviewed projects. Multiple projects can use the same methodology.
@@ -172,6 +173,7 @@ const HUB_SPAWNED_REF_KEYS: &[&str] = &[
     "parent_task_id",
     "discovered_by_task_id",
     "trigger_reading_task_id",
+    "prior_reading_task_ids",
 ];
 
 const FORBIDDEN_HUB_LINEAGE_KEYS: &[&str] = &[
@@ -182,7 +184,12 @@ const FORBIDDEN_HUB_LINEAGE_KEYS: &[&str] = &[
     "parent_task_id",
     "discovered_by_task_id",
     "trigger_reading_task_id",
+    "prior_reading_task_ids",
+    "review_type",
+    "finding_id",
 ];
+
+const FORBIDDEN_READING_DISPATCH_KEYS: &[&str] = &["slot", "tiebreaker", "pair_key"];
 
 const FORBIDDEN_PAYLOAD_ALIAS_KEYS: &[&str] = &[
     "url",
@@ -197,6 +204,7 @@ const FORBIDDEN_PAYLOAD_ALIAS_KEYS: &[&str] = &[
     "finding",
     "allow_secondary_pages",
     "methodology",
+    "audit_context_fields",
 ];
 
 const FORBIDDEN_CONTEXT_ALIAS_KEYS: &[&str] = &[
@@ -303,22 +311,37 @@ pub fn is_disallowed_bare_public_suffix(host: &str) -> bool {
     false
 }
 
-const URL_LIKE_CTX_KEYS: &[&str] = &[
+const SINGLE_URL_CTX_KEYS: &[&str] = &[
     "url",
     "retrieval_url",
     "dataset_url",
     "source_url",
     "source_landing_page",
     "secondary_url",
-    "seed_urls",
+    "secondary_dataset_url",
     "archive_url",
     "secondary_archive_url",
     "mirror_catalog_url",
-    "fallback_urls",
-    "secondary_fallback_urls",
     "portal_url",
     "record_url",
+    "canonical_url",
+    "landing_url",
+    "pdf_url",
 ];
+
+const LIST_URL_CTX_KEYS: &[&str] = &["fallback_urls", "secondary_fallback_urls", "seed_urls"];
+
+fn is_single_url_ctx_key(k: &str) -> bool {
+    SINGLE_URL_CTX_KEYS.contains(&k) || k.ends_with("_url")
+}
+
+fn is_list_url_ctx_key(k: &str) -> bool {
+    LIST_URL_CTX_KEYS.contains(&k) || k.ends_with("_urls")
+}
+
+fn is_url_like_ctx_key(k: &str) -> bool {
+    is_single_url_ctx_key(k) || is_list_url_ctx_key(k)
+}
 
 /// All ASCII stems covering every forbidden term family in `aiwatchdogs_core::safety::scan_forbidden_terms`.
 const TERM_STEMS: &[&str] = &[
@@ -711,31 +734,10 @@ pub fn validate_github_immutability(url: &str) -> Option<String> {
         }
     }
     if host == "api.github.com" {
-        for cand in [&decoded_path, &parsed_decoded] {
-            let parts: Vec<String> = cand
-                .split('/')
-                .filter(|p| !p.is_empty())
-                .map(|p| p.to_ascii_lowercase())
-                .collect();
-            let is_mutable_repo_endpoint = parts.iter().any(|p| {
-                matches!(
-                    p.as_str(),
-                    "tarball" | "zipball" | "contents" | "releases" | "archive" | "readme"
-                )
-            });
-            let is_unpinned_git_tree = parts
-                .windows(2)
-                .any(|w| w[0] == "git" && matches!(w[1].as_str(), "trees" | "refs"))
-                && !parts.last().is_some_and(|s| COMMIT_SHA40_RE.is_match(s));
-            let is_unpinned_gist_api = parts.first().map(String::as_str) == Some("gists")
-                && !parts.get(2).is_some_and(|s| COMMIT_SHA40_RE.is_match(s));
-            if is_mutable_repo_endpoint || is_unpinned_git_tree || is_unpinned_gist_api {
-                return Some(
-                    "must not use mutable api.github.com download/content endpoints; pin a 40-character commit SHA on raw.githubusercontent.com."
-                        .to_string(),
-                );
-            }
-        }
+        return Some(
+            "must not use mutable api.github.com endpoints; pin a 40-character commit SHA on raw.githubusercontent.com."
+                .to_string(),
+        );
     }
     if host == "gist.github.com" {
         for cand in [&decoded_path, &parsed_decoded] {
@@ -1209,7 +1211,10 @@ fn parse_iso_date(raw: &str) -> Option<NaiveDate> {
 }
 
 fn is_valid_year_span(label: &str, rx: &Regex) -> bool {
-    let Some(caps) = rx.captures(label.trim()) else {
+    if label.trim() != label {
+        return false;
+    }
+    let Some(caps) = rx.captures(label) else {
         return false;
     };
     let Some(start) = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok()) else {
@@ -1588,29 +1593,30 @@ fn validate_p1_part(part: &Map<String, Value>, pwhere: &str, errors: &mut Vec<St
 }
 
 fn validate_p1_context<'a>(
-    ctx: &'a Map<String, Value>,
+    ctx: Option<&'a Map<String, Value>>,
+    has_secondary_url: bool,
     where_: &str,
     caches: &mut ValidationCaches<'a>,
     errors: &mut Vec<String>,
 ) {
-    if let Err(reason) = crate::police::comparisons(ctx) {
-        errors.push(format!("{where_}.payload.context.comparisons {reason}."));
-    }
-    let Some(budget_lines_val) = ctx.get("budget_lines") else {
-        return;
-    };
-    if budget_lines_val.is_null() {
-        return;
-    }
-    let Some(budget_lines) = budget_lines_val.as_array() else {
+    let Some(ctx) = ctx else {
         errors.push(format!(
-            "{where_}.payload.context.budget_lines must be a list of at most 50 entries."
+            "{where_}.payload.context.budget_lines is required for P1 tasks."
         ));
         return;
     };
-    if budget_lines.len() > 50 {
+    if let Err(reason) = crate::police::comparisons(ctx) {
+        errors.push(format!("{where_}.payload.context.comparisons {reason}."));
+    }
+    let Some(budget_lines) = ctx.get("budget_lines").and_then(Value::as_array) else {
         errors.push(format!(
-            "{where_}.payload.context.budget_lines must be a list of at most 50 entries."
+            "{where_}.payload.context.budget_lines must be a non-empty list of 1 to 50 entries."
+        ));
+        return;
+    };
+    if budget_lines.is_empty() || budget_lines.len() > 50 {
+        errors.push(format!(
+            "{where_}.payload.context.budget_lines must be a non-empty list of 1 to 50 entries."
         ));
         return;
     }
@@ -1631,8 +1637,25 @@ fn validate_p1_context<'a>(
                 errors.push(format!("{bwhere}.key '{bkey}' is used twice."));
             }
         }
-        if let Err(reason) = crate::police::budget_parts(spec) {
-            errors.push(format!("{bwhere}: {reason}."));
+        if let Some(unit_val) = spec.get("unit").filter(|v| !v.is_null()) {
+            let unit_ok = unit_val
+                .as_str()
+                .is_some_and(|u| matches!(u, "crore" | "lakh" | "thousand" | "rupee"));
+            if !unit_ok {
+                errors.push(format!(
+                    "{bwhere}.unit must be one of ['crore', 'lakh', 'thousand', 'rupee']."
+                ));
+            }
+        }
+        match crate::police::budget_parts(spec) {
+            Err(reason) => errors.push(format!("{bwhere}: {reason}.")),
+            Ok(parts) => {
+                if parts.iter().any(|p| p.document == "secondary") && !has_secondary_url {
+                    errors.push(format!(
+                        "{where_}.payload.secondary_url is required when {bwhere} uses document 'secondary'."
+                    ));
+                }
+            }
         }
         let parts_val = spec.get("parts");
         let parts_opt = match parts_val {
@@ -1673,9 +1696,11 @@ fn validate_p1_context<'a>(
                                 continue;
                             };
                             if let Some(val) = r_obj.get("value") {
-                                if !val.is_null() && !val.as_f64().is_some_and(f64::is_finite) {
+                                if !val.is_null()
+                                    && !val.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0)
+                                {
                                     errors.push(format!(
-                                        "{bwhere}.references.{rname}.value must be a finite number."
+                                        "{bwhere}.references.{rname}.value must be a finite non-negative number."
                                     ));
                                 }
                             }
@@ -1918,6 +1943,13 @@ fn validate_r1_context(ctx: Option<&Map<String, Value>>, where_: &str, errors: &
             ));
         }
     }
+    if let Some(dr) = raw_reading.get("dual_reading") {
+        if !dr.is_null() && !dr.is_boolean() {
+            errors.push(format!(
+                "{reading_prefix}.dual_reading must be a boolean when provided."
+            ));
+        }
+    }
 }
 
 pub fn is_valid_s1_allowed_domain(raw: &str) -> bool {
@@ -2136,7 +2168,9 @@ impl<'a> BudgetAssignments<'a> {
     fn check(&mut self, spec: &'a Map<String, Value>, task: &str, errors: &mut Vec<String>) {
         let demand = |doc: &str| spec.get(doc)?.get("demand_no")?.as_i64();
         let (Some(fy), Some(estimates), Some(lines)) = (
-            spec.get("financial_year").and_then(Value::as_str),
+            spec.get("financial_year")
+                .and_then(Value::as_str)
+                .map(str::trim),
             demand("estimates_document"),
             spec.get("lines").and_then(Value::as_array),
         ) else {
@@ -2713,16 +2747,6 @@ fn validate_p7_context<'a>(
     };
     let base = format!("{where_}.payload.context.only_one_bid");
 
-    let as_of = ctx.get("as_of_date");
-    if !is_null_or_empty_str(as_of)
-        && !as_of
-            .and_then(Value::as_str)
-            .is_some_and(|s| parse_iso_date(s).is_some())
-    {
-        errors.push(format!(
-            "{where_}.payload.context.as_of_date must be a valid YYYY-MM-DD date when provided."
-        ));
-    }
     if !spec
         .get("case_key")
         .and_then(Value::as_str)
@@ -2892,6 +2916,7 @@ fn validate_p7_context<'a>(
 
 fn validate_p8_context<'a>(
     ctx: Option<&'a Map<String, Value>>,
+    payload_as_of: Option<NaiveDate>,
     where_: &str,
     caches: &mut ValidationCaches<'a>,
     errors: &mut Vec<String>,
@@ -2910,15 +2935,30 @@ fn validate_p8_context<'a>(
     };
     let base = format!("{where_}.payload.context.sovereign_lies");
 
-    let as_of = ctx.get("as_of_date");
-    if !is_null_or_empty_str(as_of)
-        && !as_of
+    let ctx_as_of = ctx
+        .get("as_of_date")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date);
+    let spec_as_of_val = spec.get("as_of_date");
+    let spec_as_of = if is_null_or_empty_str(spec_as_of_val) {
+        None
+    } else {
+        let parsed = spec_as_of_val
             .and_then(Value::as_str)
-            .is_some_and(|s| parse_iso_date(s).is_some())
-    {
-        errors.push(format!(
-            "{where_}.payload.context.as_of_date must be a valid YYYY-MM-DD date when provided."
-        ));
+            .and_then(parse_iso_date);
+        if parsed.is_none() {
+            errors.push(format!(
+                "{base}.as_of_date must be a valid YYYY-MM-DD date when provided."
+            ));
+        }
+        parsed
+    };
+    if let (Some(spec_dt), Some(outer_dt)) = (spec_as_of, payload_as_of.or(ctx_as_of)) {
+        if spec_dt != outer_dt {
+            errors.push(format!(
+                "{base}.as_of_date must match task as_of_date when both are set."
+            ));
+        }
     }
     if !spec
         .get("case_key")
@@ -3115,14 +3155,10 @@ fn validate_p8_context<'a>(
         }
     }
 
-    let cutoff = as_of
-        .and_then(Value::as_str)
-        .and_then(parse_iso_date)
-        .or_else(|| {
-            spec.get("as_of_date")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_date)
-        });
+    let cutoff = [payload_as_of, ctx_as_of, spec_as_of]
+        .into_iter()
+        .flatten()
+        .min();
     for key in [
         "promise_date",
         "walkback_date",
@@ -3303,16 +3339,6 @@ fn validate_p9_context<'a>(
     };
     let prefix = format!("{where_}.payload.context.auditing_government_exams");
 
-    let as_of = ctx.get("as_of_date");
-    if !is_null_or_empty_str(as_of)
-        && !as_of
-            .and_then(Value::as_str)
-            .is_some_and(|s| parse_iso_date(s).is_some())
-    {
-        errors.push(format!(
-            "{where_}.payload.context.as_of_date must be a valid YYYY-MM-DD date when provided."
-        ));
-    }
     if !spec
         .get("case_key")
         .and_then(Value::as_str)
@@ -3760,16 +3786,6 @@ fn validate_p10_context<'a>(
     };
     let prefix = format!("{where_}.payload.context.innocent_but_locked_up");
 
-    let as_of = ctx.get("as_of_date");
-    if !is_null_or_empty_str(as_of)
-        && !as_of
-            .and_then(Value::as_str)
-            .is_some_and(|s| parse_iso_date(s).is_some())
-    {
-        errors.push(format!(
-            "{where_}.payload.context.as_of_date must be a valid YYYY-MM-DD date when provided."
-        ));
-    }
     if !spec
         .get("case_key")
         .and_then(Value::as_str)
@@ -4584,7 +4600,8 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         ),
     }
 
-    let methodology = data.get("methodology_code").and_then(Value::as_str);
+    let methodology_val = data.get("methodology_code");
+    let methodology = methodology_val.and_then(Value::as_str);
     let tasks: &[Value] = match data.get("tasks") {
         None => &[],
         Some(Value::Array(arr)) => arr.as_slice(),
@@ -4659,6 +4676,19 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             "'methodology_code' must be one of {:?} when tasks are included.",
             KNOWN_METHODOLOGIES
         ));
+    } else if tasks.is_empty() {
+        let valid_when_empty = match methodology_val {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) if s.is_empty() => true,
+            Some(Value::String(s)) if KNOWN_METHODOLOGIES.contains(&s.as_str()) => true,
+            _ => false,
+        };
+        if !valid_when_empty {
+            errors.push(format!(
+                "'methodology_code' must be null, empty, or one of {:?}.",
+                KNOWN_METHODOLOGIES
+            ));
+        }
     }
     if tasks.is_empty() && status_str == Some("active") {
         errors.push("A project with no tasks yet must use \"status\": \"needs_data\".".to_string());
@@ -4882,6 +4912,17 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                 forbidden_payload_present.join(", ")
             ));
         }
+        if let Some(pl_mc) = payload.get("methodology_code") {
+            let matches_task_code = code.is_some()
+                && code.is_some_and(|c| KNOWN_METHODOLOGIES.contains(&c))
+                && pl_mc.as_str() == code;
+            if !matches_task_code {
+                errors.push(format!(
+                    "{where_}.payload.methodology_code must match the task methodology_code '{}' (or be omitted).",
+                    code.unwrap_or("")
+                ));
+            }
+        }
 
         let url_val = payload.get("retrieval_url");
         let requires_pinned_file = !matches!(
@@ -5060,8 +5101,22 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             }
         }
 
-        // Validate top-level payload archive member selectors across ALL methodologies.
+        // Validate top-level payload archive member selectors and reporting cutoff across ALL methodologies.
         validate_archive_member_fields(payload, &format!("{where_}.payload"), &mut errors);
+        let pl_as_of_val = payload.get("as_of_date");
+        let payload_as_of_date = if is_null_or_empty_str(pl_as_of_val) {
+            None
+        } else {
+            let parsed = pl_as_of_val
+                .and_then(Value::as_str)
+                .and_then(parse_iso_date);
+            if parsed.is_none() {
+                errors.push(format!(
+                    "{where_}.payload.as_of_date must be a valid YYYY-MM-DD date when provided."
+                ));
+            }
+            parsed
+        };
 
         let ctx_val = payload.get("context");
         let mut ctx_map: Option<&Map<String, Value>> = None;
@@ -5075,6 +5130,27 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         &format!("{where_}.payload.context"),
                         &mut errors,
                     );
+                    let ctx_as_of_val = ctx.get("as_of_date");
+                    let ctx_as_of_date = if is_null_or_empty_str(ctx_as_of_val) {
+                        None
+                    } else {
+                        let parsed = ctx_as_of_val
+                            .and_then(Value::as_str)
+                            .and_then(parse_iso_date);
+                        if parsed.is_none() {
+                            errors.push(format!(
+                                "{where_}.payload.context.as_of_date must be a valid YYYY-MM-DD date when provided."
+                            ));
+                        }
+                        parsed
+                    };
+                    if let (Some(pl_dt), Some(ctx_dt)) = (payload_as_of_date, ctx_as_of_date) {
+                        if pl_dt != ctx_dt {
+                            errors.push(format!(
+                                "{where_}.payload.as_of_date must match payload.context.as_of_date when both are set."
+                            ));
+                        }
+                    }
                     let mut forbidden_present: Vec<&str> = FORBIDDEN_CONTEXT_KEYS
                         .iter()
                         .chain(FORBIDDEN_HUB_LINEAGE_KEYS.iter())
@@ -5096,7 +5172,16 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                                 .copied()
                                 .filter(|k| sub_obj.contains_key(*k))
                                 .collect();
+                            if sub_key == "reading" {
+                                sub_lineage.extend(
+                                    FORBIDDEN_READING_DISPATCH_KEYS
+                                        .iter()
+                                        .copied()
+                                        .filter(|k| sub_obj.contains_key(*k)),
+                                );
+                            }
                             sub_lineage.sort_unstable();
+                            sub_lineage.dedup();
                             if !sub_lineage.is_empty() {
                                 errors.push(format!(
                                     "{where_}.payload.context.{sub_key} must not set Hub-internal lineage keys: {}.",
@@ -5299,8 +5384,13 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                     }
 
                     // Reject foreign methodology-specific context blocks and loader-hijack keys (CP-11).
-                    for ctrl_key in ["allow_secondary_pages", "methodology"] {
-                        if ctx.get(ctrl_key).is_some_and(|v| !v.is_null()) {
+                    for ctrl_key in ["allow_secondary_pages", "methodology", "methodology_code"] {
+                        let present = if ctrl_key == "methodology_code" {
+                            ctx.contains_key(ctrl_key)
+                        } else {
+                            ctx.get(ctrl_key).is_some_and(|v| !v.is_null())
+                        };
+                        if present {
                             errors.push(format!(
                                 "{where_}.payload.context must not set internal loader key '{ctrl_key}'."
                             ));
@@ -5315,10 +5405,6 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                                 code.unwrap_or("")
                             ));
                         }
-                    }
-
-                    if code == Some("P1") {
-                        validate_p1_context(ctx, &where_, &mut caches, &mut errors);
                     }
 
                     let reads_two = ctx.get("secondary_document");
@@ -5341,6 +5427,17 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             }
         }
 
+        if code == Some("P1") {
+            let has_p1_secondary_url = !is_null_or_empty_str(sec_url)
+                || !is_null_or_empty_str(ctx_map.and_then(|c| c.get("secondary_url")));
+            validate_p1_context(
+                ctx_map,
+                has_p1_secondary_url,
+                &where_,
+                &mut caches,
+                &mut errors,
+            );
+        }
         if code == Some(UNION_BUDGET_METHODOLOGY) {
             validate_ub1_context(ctx_map, &where_, &mut errors);
             if let Some(spec) = ctx_map
@@ -5452,7 +5549,13 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             }
         }
         if code == Some(SOVEREIGN_LIES_METHODOLOGY) {
-            validate_p8_context(ctx_map, &where_, &mut caches, &mut errors);
+            validate_p8_context(
+                ctx_map,
+                payload_as_of_date,
+                &where_,
+                &mut caches,
+                &mut errors,
+            );
             if let Some(p8_spec) = ctx_map
                 .and_then(|c| c.get("sovereign_lies"))
                 .and_then(Value::as_object)
@@ -5659,35 +5762,79 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
     }
 
     fn validate_url_like_ctx_value<'a>(
+        key: &str,
         val: &'a Value,
         label: &str,
         caches: &mut ValidationCaches<'a>,
         errors: &mut Vec<String>,
     ) -> bool {
-        match val {
-            Value::Null => true,
-            Value::String(s) if s.trim().is_empty() => true,
-            Value::String(_) if caches.is_https_val(Some(val)) => true,
-            Value::String(_) => {
-                errors.push(format!("{label} must be a public https:// link."));
-                false
+        let is_list = is_list_url_ctx_key(key);
+        let allow_fragment = matches!(
+            key,
+            "source_landing_page"
+                | "source_url"
+                | "mirror_catalog_url"
+                | "portal_url"
+                | "record_url"
+                | "landing_url"
+                | "url"
+        );
+        let check_one = |item: &'a Value,
+                         item_label: &str,
+                         caches: &mut ValidationCaches<'a>,
+                         errors: &mut Vec<String>|
+         -> bool {
+            let Some(u) = item.as_str() else {
+                errors.push(format!("{item_label} must be a public https:// link."));
+                return false;
+            };
+            if u.trim().is_empty() {
+                return true;
             }
-            Value::Array(arr) => {
-                let mut all_valid = true;
-                for (idx, it) in arr.iter().enumerate() {
-                    if it.is_null() || it.as_str().is_some_and(|s| s.trim().is_empty()) {
-                        continue;
+            if !caches.is_https_val(Some(item)) {
+                errors.push(format!("{item_label} must be a public https:// link."));
+                return false;
+            }
+            let mut ok = true;
+            if let Some(clean_err) = validate_url_clean(u, allow_fragment) {
+                errors.push(format!("{item_label} {clean_err}"));
+                ok = false;
+            }
+            if let Some(gh_err) = caches.github_immutability(u) {
+                errors.push(format!("{item_label} {gh_err}"));
+                ok = false;
+            }
+            ok
+        };
+        if is_list {
+            match val {
+                Value::Null => true,
+                Value::Array(arr) => {
+                    let mut all_valid = true;
+                    for (idx, it) in arr.iter().enumerate() {
+                        if it.is_null() {
+                            continue;
+                        }
+                        let item_label = format!("{label}[{idx}]");
+                        if !check_one(it, &item_label, caches, errors) {
+                            all_valid = false;
+                        }
                     }
-                    if !caches.is_https_val(Some(it)) {
-                        all_valid = false;
-                        errors.push(format!("{label}[{idx}] must be a public https:// link."));
-                    }
+                    all_valid
                 }
-                all_valid
+                _ => {
+                    errors.push(format!("{label} must be a list of public https:// links."));
+                    false
+                }
             }
-            _ => {
-                errors.push(format!("{label} must be a public https:// link."));
-                false
+        } else {
+            match val {
+                Value::Null => true,
+                Value::String(_) => check_one(val, label, caches, errors),
+                _ => {
+                    errors.push(format!("{label} must be a public https:// link."));
+                    false
+                }
             }
         }
     }
@@ -5729,8 +5876,14 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                             ));
                         }
                     }
-                    if URL_LIKE_CTX_KEYS.contains(&ck.as_str())
-                        && validate_url_like_ctx_value(cv, &child_prefix, caches, errors)
+                    if is_url_like_ctx_key(ck.as_str())
+                        && validate_url_like_ctx_value(
+                            ck.as_str(),
+                            cv,
+                            &child_prefix,
+                            caches,
+                            errors,
+                        )
                     {
                         continue;
                     }
@@ -5961,8 +6114,14 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
                         ));
                     }
                     let label = format!("tasks[{i}].payload.{pk}");
-                    if URL_LIKE_CTX_KEYS.contains(&pk.as_str())
-                        && validate_url_like_ctx_value(pv, &label, &mut caches, &mut errors)
+                    if is_url_like_ctx_key(pk.as_str())
+                        && validate_url_like_ctx_value(
+                            pk.as_str(),
+                            pv,
+                            &label,
+                            &mut caches,
+                            &mut errors,
+                        )
                     {
                         continue;
                     }

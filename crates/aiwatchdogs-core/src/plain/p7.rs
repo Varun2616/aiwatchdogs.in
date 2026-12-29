@@ -938,9 +938,10 @@ fn wins_opt(m: &Map<String, Value>) -> Option<i64> {
     int_opt(m.get("winner_total_wins")).filter(|&w| w >= 2)
 }
 
-/// Valid percentage share strictly within `(0, 100]`.
+/// Valid percentage share strictly within `(0, 100]` that does not round to `"0%"`.
 fn pct_share(value: Option<&Value>) -> Option<f64> {
-    num(value).filter(|&n| n > 0.0 && n <= 100.0)
+    num(value)
+        .filter(|&n| n > 0.0 && n <= 100.0 && round_to(n, if n < 100.0 { 1 } else { 0 }) > 0.0)
 }
 
 fn award_total(finding: &Value, m: &Map<String, Value>, wins: i64) -> Option<i64> {

@@ -19,7 +19,7 @@ export function countEditorialReviews(reviews: PeerVerification[] = []): number 
   }).length;
 }
 
-export function findingReview(finding?: FindingItem | null) {
+export function findingReview(finding?: Partial<FindingItem> | null) {
   const summary = finding?.reproduction_summary;
   const confirmCount = summary?.computational_confirm_count ?? finding?.confirm_count ??
     countCurrentConfirms(finding?.verifications);

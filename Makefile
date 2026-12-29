@@ -80,6 +80,7 @@ test:
 	cargo test --locked --workspace
 	cargo test --locked -p aiwatchdogs-hub --no-default-features --lib
 	python3 -m unittest ops/test_migrations.py
+	python3 -m unittest discover -s ops/tests -p 'test_*.py'
 	python3 -m unittest audits/2026-12-02-ub1-p1/test_apply_corrections.py
 	cd web && npm test && npx tsc -p tsconfig.app.json --noEmit && npx tsc -p tsconfig.node.json --noEmit && npm run build
 
@@ -180,6 +181,9 @@ try:
             "if len(args) >= 4 and args[1] == '-X' and args[2] == 'POST' and '/statuses/' in args[3]:\n"
             "    ep = args[3]\n"
             "    target_sha = ep.rsplit('/statuses/', 1)[1]\n"
+            "    if len(target_sha) != 40:\n"
+            "        sys.stderr.write(f'HTTP 422: POST /statuses requires 40-char SHA, got {target_sha!r}\\n')\n"
+            "        sys.exit(1)\n"
             "    fields = {}\n"
             "    i = 4\n"
             "    while i < len(args):\n"
@@ -233,6 +237,13 @@ try:
             "        raw = json.dumps([item for page in pages for item in page])\n"
             "elif '/compare/' in ep: raw = os.environ['MOCK_COMPARE']\n"
             "elif '/pulls' in ep: raw = os.environ['MOCK_PULLS']\n"
+            "elif '/commits/' in ep:\n"
+            "    short_ref = ep.rsplit('/commits/', 1)[1].lower()\n"
+            "    resolved = json.loads(os.environ.get('MOCK_COMMITS', '{}')).get(short_ref, '')\n"
+            "    if not resolved:\n"
+            "        sys.stderr.write(f'HTTP 404: unknown commit {short_ref!r}\\n')\n"
+            "        sys.exit(1)\n"
+            "    raw = json.dumps({'sha': resolved})\n"
             "else: raise SystemExit(f'unexpected endpoint {ep}')\n"
             "if '--jq' in args:\n"
             "    q = args[args.index('--jq') + 1]\n"
@@ -418,10 +429,26 @@ try:
     assert payload["allowed_mentions"] == {"parse": []} and "#42 feat: add audit check" in payload["content"], payload
     status_posts = json.load(open(valid_posts, encoding="utf-8"))
     assert len(status_posts) == 1 and status_posts[0]["sha"] == sha and status_posts[0]["context"] == "discord/announced" and status_posts[0]["state"] == "success", status_posts
+    # 14. OPS-07: workflow_dispatch with short SHA resolves to full 40-char lowercase SHA before POST /statuses.
+    short_posts = os.path.join(tmp, "short-sha-posts.json")
+    short_payload = run_case(
+        "workflow_dispatch_short_sha",
+        {
+            "EVENT_NAME": "workflow_dispatch",
+            "INPUT_SHA": sha[:7].upper(),
+            "MOCK_COMMITS": json.dumps({sha[:7]: sha}),
+        },
+        0,
+        True,
+        shared_posts_file=short_posts,
+    )
+    assert short_payload is not None and "#42 feat: add audit check" in short_payload["content"], short_payload
+    short_status_posts = json.load(open(short_posts, encoding="utf-8"))
+    assert len(short_status_posts) == 1 and short_status_posts[0]["sha"] == sha, short_status_posts
     # Also assert workflow `if:` no longer allows legacy Vercel status events.
     if_expr = str(wf["jobs"]["announce"]["if"])
     assert "Vercel" not in if_expr and "vercel[bot]" not in if_expr, if_expr
-    print("announce-live-prs.yml tests OK (20/20 cases passed)")
+    print("announce-live-prs.yml tests OK (21/21 cases passed)")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 endef
@@ -431,8 +458,9 @@ test-workflows:
 	@python3 -c 'import glob, yaml; files = sorted(glob.glob(".github/workflows/*.yml") + [".github/dependabot.yml", "docker-compose.yml", "docker-compose.prod.yml", "ops/litestream.yml"]); [yaml.safe_load(open(f, encoding="utf-8")) for f in files]; print(f"YAML syntax OK ({len(files)} files)")'
 	@python3 -c "$$DOCKERFILE_POLICY_PY"
 	@bash -n ops/*.sh && echo "Ops shell syntax OK (ops/*.sh)"
-	@python3 -m py_compile ops/migrate-neon-to-sqlite.py ops/rollback-sqlite-to-neon.py ops/test_migrations.py && echo "Ops Python compile OK"
+	@python3 -m py_compile ops/migrate-neon-to-sqlite.py ops/rollback-sqlite-to-neon.py ops/test_migrations.py ops/tests/*.py && echo "Ops Python compile OK"
 	@python3 -m unittest ops/test_migrations.py
+	@python3 -m unittest discover -s ops/tests -p 'test_*.py' -v
 	@python3 -c "$$ANNOUNCE_TEST_PY"
 	@if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then \
 		docker compose config -q && \

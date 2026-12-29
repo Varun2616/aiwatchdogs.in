@@ -65,11 +65,11 @@ static ABBREV_DOT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(Rs|Cr|No|Nos|Sr|Dr|Mr|Mrs|Ms|Fig|Sec|Art|Vol|Ltd|Pvt|Para|Dept|Govt|pp|p|M/s|sl)\.\s+")
         .expect("valid")
 });
-const RUPEE_AMOUNT: &str = r"(?:₹|\b(?:INR|Rs\.?))\s*([0-9](?:[0-9,]*[0-9])?(?:\.[0-9]+)?)(?:\s*(crores?|crs?\.?|lakhs?|lacs?|thousands?|millions?|billions?)(?:[0-9]{1,3}|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?)?";
+const RUPEE_AMOUNT: &str = r"(?:₹|\b(?:INR|Rs\.?))\s*([0-9](?:[0-9,]*[0-9])?(?:\.[0-9]+)?)(?:\s*(crs?\.(?:[0-9]{1,3}\b|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?|(?:crores?|crs?|lakhs?|lacs?|thousands?|millions?|billions?)(?:[0-9]{1,3}\b|\b(?:[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})?)))?";
 static RUPEE_AMOUNT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("(?i){RUPEE_AMOUNT}")).expect("valid"));
 static AMOUNT_SPACE_OR_UNIT_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(?:[%0-9]|per\s*cent\b|(?:crore|lakh|lac|thousand|million|billion|trillion|hundred)\w*)").expect("valid")
+    Regex::new(r"(?i)^\s*(?:[%0-9]|per\s*cent\b|(?:crore|lakh|thousand|million|billion|trillion|hundred)\w*|lacs?\b|lacs\w*|lac[0-9]\w*)").expect("valid")
 });
 static AMOUNT_RANGE_SEP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*(to\b|[-–—])\s*").expect("valid"));
@@ -126,7 +126,7 @@ static REJECTED_PAYMENT_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
     let prep_phrase =
         r"(?:to|for|from|under|in|on|by)\s+(?:[A-Za-z0-9.&-]+\s+){0,4}[A-Za-z0-9.&-]+";
     Regex::new(&format!(
-        r"(?i)^(?:\s+of\s+{RUPEE_AMOUNT}|\s+{prep_phrase}){{0,2}}\s+(?:(?:(?:was|were|is|are|did|does|do|could|has|have|had)\s+not|never)\s+(?:(?:be|been)\s+)?(?:found|observed|established|confirmed|substantiated|made|admitted|approved|paid|disbursed|released|sanctioned|proved|occur|take\s+place|arise)|(?:was|were|is|are)\s+ruled\s+out)\b"
+        r"(?i)^(?P<lead>(?:\s+of\s+{RUPEE_AMOUNT}|\s+{prep_phrase}){{0,2}}\s+)(?P<neg>(?:(?:(?:was|were|is|are|did|does|do|could|has|have|had)\s+not|never)\s+(?:(?:be|been)\s+)?(?:found|observed|established|confirmed|substantiated|made|admitted|approved|paid|disbursed|released|sanctioned|proved|occur|take\s+place|arise)|(?:was|were|is|are)\s+ruled\s+out))\b"
     ))
     .expect("valid")
 });
@@ -136,6 +136,25 @@ static NEGATED_PAYMENT_VERB_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)\b(?:(?:was|were|is|are|had\s+been|has\s+been|have\s+been|did|does|do)\s+not|never)\s+(?:been\s+)?(?:paid|pay|billed|bill|reimbursed|reimburse|claimed|claim|drawn|draw|booked|book|funded|fund|sanctioned|sanction)\b|\bno\s+(?:invoice|bill|voucher|work|works|contractor|claim|amount|payment)\s+(?:was|were|had\s+been|has\s+been)\s+(?:paid|billed|reimbursed|claimed|drawn|booked|funded|sanctioned)\b",
     )
     .expect("valid")
+});
+static SUBORDINATE_NEG_INTRO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:that|which|who|whom)\s+(?:(?:was|were|is|are|had|has|have)\s+(?:been\s+)?)?(?:(?:actually|initially|originally|formally|duly|properly|earlier|previously|subsequently|separately|independently)\s+)?|\b(?:(?:for|in|on|under|to|by|from|of|with)\s+which|whose|where|when|because|since|although|though|even\s+though|unless|until)\s+(?:[a-z0-9.&/-]+\s+){0,5})$",
+    )
+    .expect("valid")
+});
+static OBJECT_REL_ACTIVE_NEG_INTRO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:that|which|whom)\s+(?:[a-z0-9.&/-]+\s+){1,5}$").expect("valid")
+});
+static ACTIVE_NEG_AUX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:did|does|do)\s+not\b").expect("valid"));
+static REL_PRONOUN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:that|which|who|whom|whose)\b").expect("valid"));
+static REPORTING_VERB_END_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:observed|found|noticed|noted|reported|stated|confirmed|verified|revealed|showed|indicated|established|concluded|held|replied|informed|clarified|explained|contended|submitted|maintained|ensured|pointed\s+out)\s*$").expect("valid")
+});
+static FINITE_VERB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:was|were|is|are|had|has|have|did|does|do|paid|billed|reimbursed|claimed|drawn|booked|funded|sanctioned|made)\b").expect("valid")
 });
 
 static EXPLICIT_DOUBLE_FUNDING_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -733,18 +752,72 @@ fn payment_clauses(sentence: &str) -> Vec<(usize, &str)> {
 }
 
 fn asserted_in_clause(clause: &str, start: usize, end: usize) -> bool {
-    !NEGATED_SIGNAL_PREFIX_RE.is_match(&clause[..start])
-        && !PREVENTIVE_OR_CONDITIONAL_PREFIX_RE.is_match(&clause[..start])
-        && !REJECTED_PAYMENT_SUFFIX_RE.is_match(&clause[end..])
+    if NEGATED_SIGNAL_PREFIX_RE.is_match(&clause[..start])
+        || PREVENTIVE_OR_CONDITIONAL_PREFIX_RE.is_match(&clause[..start])
+    {
+        return false;
+    }
+    let rejected_suffix = REJECTED_PAYMENT_SUFFIX_RE
+        .captures(&clause[end..])
+        .is_some_and(|caps| {
+            let lead = caps.name("lead").map_or("", |m| m.as_str());
+            let neg = caps.name("neg").map_or("", |m| m.as_str());
+            let is_subordinate = SUBORDINATE_NEG_INTRO_RE.is_match(lead)
+                || (ACTIVE_NEG_AUX_RE.is_match(neg)
+                    && OBJECT_REL_ACTIVE_NEG_INTRO_RE
+                        .find(lead)
+                        .is_some_and(|m| !FINITE_VERB_RE.is_match(m.as_str())));
+            !is_subordinate
+        });
+    !rejected_suffix
+}
+
+fn negated_by_payment_verb_in_clause(clause: &str, sig_start: usize, sig_end: usize) -> bool {
+    for neg in NEGATED_PAYMENT_VERB_RE.find_iter(clause) {
+        if neg.start() < sig_end && neg.end() > sig_start {
+            return true;
+        }
+        if neg.start() >= sig_end {
+            let between = &clause[sig_end..neg.start()];
+            let is_subordinate = SUBORDINATE_NEG_INTRO_RE.is_match(between)
+                || (ACTIVE_NEG_AUX_RE.is_match(neg.as_str())
+                    && OBJECT_REL_ACTIVE_NEG_INTRO_RE
+                        .find(between)
+                        .is_some_and(|m| !FINITE_VERB_RE.is_match(m.as_str())));
+            if !is_subordinate {
+                return true;
+            }
+        } else {
+            let before_neg = &clause[..neg.start()];
+            let between = &clause[neg.end()..sig_start];
+            let in_subject_rel_clause =
+                REL_PRONOUN_RE
+                    .find_iter(before_neg)
+                    .last()
+                    .is_some_and(|m| {
+                        let after_rel = before_neg[m.end()..].trim();
+                        let short_rel_tail = after_rel.split_whitespace().count() <= 3
+                            && !FINITE_VERB_RE.is_match(after_rel);
+                        let preceded_by_reporting =
+                            REPORTING_VERB_END_RE.is_match(&before_neg[..m.start()]);
+                        short_rel_tail && !preceded_by_reporting
+                    })
+                    && FINITE_VERB_RE.is_match(between);
+            if !in_subject_rel_clause {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn affirmative_signal_matches_in_clause(clause: &str, kind: SignalKind) -> Vec<(usize, usize)> {
-    if NEGATED_PAYMENT_VERB_RE.is_match(clause) {
-        return Vec::new();
-    }
     let matches: Vec<(usize, usize)> = find_signal_matches(clause, kind)
         .into_iter()
-        .filter(|&(start, end)| asserted_in_clause(clause, start, end))
+        .filter(|&(start, end)| {
+            asserted_in_clause(clause, start, end)
+                && !negated_by_payment_verb_in_clause(clause, start, end)
+        })
         .collect();
     if matches.is_empty() {
         return matches;
@@ -761,9 +834,10 @@ fn affirmative_signal_matches_in_clause(clause: &str, kind: SignalKind) -> Vec<(
         let has_inherent = matches
             .iter()
             .any(|&(s, e)| INHERENT_DUAL_OVERLAP_RE.is_match(&clause[s..e]));
-        let has_irregularity = IRREGULARITY_INDICATOR_RE
-            .find_iter(clause)
-            .any(|m| asserted_in_clause(clause, m.start(), m.end()));
+        let has_irregularity = IRREGULARITY_INDICATOR_RE.find_iter(clause).any(|m| {
+            asserted_in_clause(clause, m.start(), m.end())
+                && !negated_by_payment_verb_in_clause(clause, m.start(), m.end())
+        });
         if !has_inherent && !has_irregularity {
             return Vec::new();
         }
@@ -829,12 +903,10 @@ fn followup_exposure_amount(sentence: &str, kind: SignalKind) -> Option<f64> {
     let mut unique_amounts: Vec<f64> = Vec::new();
     let mut saw_affirmative_followup = false;
     for (_, clause) in payment_clauses(sentence) {
-        if NEGATED_PAYMENT_VERB_RE.is_match(clause) {
-            continue;
-        }
-        let has_followup = FOLLOWUP_EXPOSURE_RE
-            .find_iter(clause)
-            .any(|m| asserted_in_clause(clause, m.start(), m.end()));
+        let has_followup = FOLLOWUP_EXPOSURE_RE.find_iter(clause).any(|m| {
+            asserted_in_clause(clause, m.start(), m.end())
+                && !negated_by_payment_verb_in_clause(clause, m.start(), m.end())
+        });
         if !has_followup {
             continue;
         }
@@ -3161,6 +3233,80 @@ mod tests {
             let leads = road_leads(neg_fu);
             assert_eq!(leads.len(), 1, "{neg_fu}");
             assert_eq!(leads[0].monetary_exposure_inr, 0.0, "{neg_fu}");
+        }
+    }
+
+    #[test]
+    fn eng06_rupee_amount_word_boundaries_allow_credited_and_lacking_words() {
+        for (sentence, expected) in [
+            (
+                "Audit observed duplicate payment of Rs. 2,50,000 credited to the contractor.",
+                250_000.0,
+            ),
+            (
+                "Audit observed double payment of Rs. 2,50,000 credit to the contractor.",
+                250_000.0,
+            ),
+            (
+                "Audit observed double payment of Rs. 2,50,000 lacking supporting vouchers.",
+                250_000.0,
+            ),
+            (
+                "Audit observed duplicate payment of Rs. 2,50,000 crop compensation twice.",
+                250_000.0,
+            ),
+            (
+                "Audit observed double payment of Rs. 2,50,000 crane hire charges.",
+                250_000.0,
+            ),
+            (
+                "Audit observed double payment of Rs. 2.50 cr. to the contractor.",
+                25_000_000.0,
+            ),
+            (
+                "Audit observed double payment of Rs. 2.50 cr.2 to the contractor.",
+                25_000_000.0,
+            ),
+            (
+                "Audit observed double payment of Rs. 5.21 crore12 to the contractor.",
+                52_100_000.0,
+            ),
+        ] {
+            let leads = road_leads(sentence);
+            assert_eq!(leads.len(), 1, "{sentence}");
+            assert!(
+                (leads[0].monetary_exposure_inr - expected).abs() < 1.0,
+                "{sentence}: expected {expected}, got {}",
+                leads[0].monetary_exposure_inr
+            );
+        }
+        // Double unit or malformed footnote suffix must still fail closed (amount = 0 / None).
+        assert!(extract_amounts_inr("Rs. 2.50 crore lacs").is_none());
+        assert!(extract_amounts_inr("Rs. 2.50 crore12a").is_none());
+        assert!(extract_amounts_inr("Rs. 2.50 cr.12a").is_none());
+    }
+
+    #[test]
+    fn eng39_relative_clause_negation_does_not_suppress_confirmed_duplicate_payment() {
+        for confirmed in [
+            "Audit observed double payment of Rs. 4.20 crore for road works that were not sanctioned by the competent authority.",
+            "Audit observed duplicate billing of Rs. 3.00 crore for bills which were never funded under the scheme.",
+            "Audit observed double payment of Rs. 4.20 crore for road works whose estimates were not sanctioned.",
+            "Audit observed double payment of Rs. 4.20 crore for road works that the authority did not sanction.",
+            "The road works that were not sanctioned were billed twice for Rs. 4.20 crore.",
+        ] {
+            let leads = road_leads(confirmed);
+            assert_eq!(leads.len(), 1, "{confirmed}");
+            assert!(leads[0].monetary_exposure_inr > 0.0, "{confirmed}");
+        }
+        // True main-predicate negations must remain suppressed.
+        for denied in [
+            "The duplicate payment of Rs. 4.20 crore was not paid to the contractor.",
+            "The duplicate claim that was submitted by the contractor was not paid.",
+            "Audit observed that the contractor was not paid for the same bill.",
+            "No invoice was paid twice for the road work.",
+        ] {
+            assert!(road_leads(denied).is_empty(), "{denied}");
         }
     }
 }

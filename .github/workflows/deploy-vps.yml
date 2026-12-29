@@ -42,11 +42,12 @@ on:
         default: "skip"
         options: [skip, preview, apply]
       deploy_profile:
-        description: "Docker Compose profile on VPS (tunnel = Mode B2 cloudflared [recommended], tls = Mode B1 Origin CA)"
+        description: "Docker Compose profile on VPS (auto = use vars.VPS_DEPLOY_PROFILE or tunnel; tunnel = Mode B2 cloudflared; tls = Mode B1 Origin CA)"
         required: false
         type: choice
-        default: "tunnel"
+        default: "auto"
         options:
+          - auto
           - tunnel
           - tls
 
@@ -59,6 +60,7 @@ concurrency:
 jobs:
   mark-deploy-pending:
     name: Mark Option B VPS Deploy Pending
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -99,6 +101,8 @@ jobs:
         shell: bash
         env:
           REPO_OWNER: ${{ github.repository_owner }}
+          COMMIT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref }}
         run: |
           set -euo pipefail
           OWNER_LOWER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
@@ -106,7 +110,20 @@ jobs:
             echo "ERROR: invalid lowercased repository owner '${OWNER_LOWER}'" >&2
             exit 1
           fi
-          echo "image_repo=ghcr.io/${OWNER_LOWER}/aiwatchdogs-hub" >> "${GITHUB_OUTPUT}"
+          IMAGE_REPO="ghcr.io/${OWNER_LOWER}/aiwatchdogs-hub"
+          echo "image_repo=${IMAGE_REPO}" >> "${GITHUB_OUTPUT}"
+          # Only advance mutable :latest when building refs/heads/main so manual
+          # workflow_dispatch runs on feature/staging branches never overwrite prod :latest.
+          if [ "${REF_NAME}" = "refs/heads/main" ]; then
+            {
+              echo "tags<<EOF"
+              echo "${IMAGE_REPO}:${COMMIT_SHA}"
+              echo "${IMAGE_REPO}:latest"
+              echo "EOF"
+            } >> "${GITHUB_OUTPUT}"
+          else
+            echo "tags=${IMAGE_REPO}:${COMMIT_SHA}" >> "${GITHUB_OUTPUT}"
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -126,9 +143,7 @@ jobs:
           file: Dockerfile.vps
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ steps.meta.outputs.image_repo }}:${{ github.sha }}
-            ${{ steps.meta.outputs.image_repo }}:latest
+          tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -167,9 +182,18 @@ jobs:
           VPS_APP_DIR: ${{ vars.VPS_APP_DIR || '/opt/aiwatchdogs' }}
           VPS_HEALTH_URL: ${{ vars.VPS_HEALTH_URL || 'https://aiwatchdogs.in/health?live=1' }}
           FINDINGS_REVIEW: ${{ inputs.findings_review || 'skip' }}
-          DEPLOY_PROFILE: ${{ inputs.deploy_profile || vars.VPS_DEPLOY_PROFILE || 'tunnel' }}
+          INPUT_DEPLOY_PROFILE: ${{ inputs.deploy_profile || '' }}
+          VAR_DEPLOY_PROFILE: ${{ vars.VPS_DEPLOY_PROFILE || '' }}
         run: |
           set -euo pipefail
+
+          if [ -n "${INPUT_DEPLOY_PROFILE}" ] && [ "${INPUT_DEPLOY_PROFILE}" != "auto" ]; then
+            DEPLOY_PROFILE="${INPUT_DEPLOY_PROFILE}"
+          elif [ -n "${VAR_DEPLOY_PROFILE}" ]; then
+            DEPLOY_PROFILE="${VAR_DEPLOY_PROFILE}"
+          else
+            DEPLOY_PROFILE="tunnel"
+          fi
 
           if ! [[ "${IMAGE_REPO}" =~ ^ghcr\.io/[a-z0-9][a-z0-9._-]*/aiwatchdogs-hub$ ]]; then
             echo "ERROR: invalid IMAGE_REPO '${IMAGE_REPO}'" >&2
@@ -413,7 +437,9 @@ jobs:
   record-deploy-status:
     name: Record Option B VPS Deploy Status
     needs: [mark-deploy-pending, build-and-push, deploy-vps]
-    if: ${{ always() && needs.deploy-vps.outputs.skipped != 'true' && (needs.build-and-push.result != 'success' || needs.deploy-vps.result != 'skipped') }}
+    # Always resolve the pending deploy/vps commit status posted by mark-deploy-pending so a
+    # skipped deploy-vps job (missing secrets or environment gate) never leaves commits stuck pending.
+    if: ${{ always() && needs.mark-deploy-pending.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -428,11 +454,18 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           BUILD_RESULT: ${{ needs.build-and-push.result }}
           DEPLOY_RESULT: ${{ needs.deploy-vps.result }}
+          DEPLOY_SKIPPED: ${{ needs.deploy-vps.outputs.skipped || 'false' }}
         run: |
           set -euo pipefail
-          if [ "${BUILD_RESULT}" = "success" ] && [ "${DEPLOY_RESULT}" = "success" ]; then
+          if [ "${BUILD_RESULT}" = "success" ] && [ "${DEPLOY_RESULT}" = "success" ] && [ "${DEPLOY_SKIPPED}" != "true" ]; then
             STATE="success"
             DESC="Live on Option B VPS (${COMMIT_SHA:0:7})"
+          elif [ "${DEPLOY_SKIPPED}" = "true" ]; then
+            STATE="error"
+            DESC="VPS deploy skipped (VPS secrets unset); image pushed (${COMMIT_SHA:0:7})"
+          elif [ "${BUILD_RESULT}" = "success" ] && [ "${DEPLOY_RESULT}" = "skipped" ]; then
+            STATE="error"
+            DESC="VPS deploy skipped by environment gate (${COMMIT_SHA:0:7})"
           elif [ "${BUILD_RESULT}" != "success" ]; then
             STATE="failure"
             DESC="VPS image build ${BUILD_RESULT} for ${COMMIT_SHA:0:7}"

@@ -55,7 +55,9 @@ function windowStats(agent: AgentRecord, windowMode: ContributorWindow): { score
 }
 
 export function ContributorsPage({ handle, onSelectFinding, refreshTick }: ContributorsPageProps) {
-  const { navigate } = useRouter();
+  const { navigate, search, hash } = useRouter();
+  const routerLocationRef = useRef({ search, hash });
+  routerLocationRef.current = { search, hash };
   const [windowMode, setWindowMode] = useState<ContributorWindow>('all');
   const [mobileVisibleCount, setMobileVisibleCount] = useState(25);
   const [list, setList] = useState<AgentRecord[]>([]);
@@ -112,6 +114,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
   useEffect(() => {
     let cancelled = false;
     let activeController: AbortController | null = null;
+    const isProfileRoute = handle !== undefined;
     const trimmedHandle = handle?.trim() ?? '';
     const load = (initial: boolean) => {
       activeController?.abort();
@@ -121,14 +124,22 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
       if (initial) {
         setLoading(true);
         setError(null);
-        if (trimmedHandle) {
+        if (isProfileRoute) {
           const target = trimmedHandle.replace(/^@+/, '').toLowerCase();
           setProfile((prev) =>
-            prev?.agent?.handle?.trim().replace(/^@+/, '').toLowerCase() === target ? prev : null,
+            target && prev?.agent?.handle?.trim().replace(/^@+/, '').toLowerCase() === target
+              ? prev
+              : null,
           );
         }
       }
-      if (trimmedHandle) {
+      if (isProfileRoute) {
+        if (!trimmedHandle) {
+          setProfile(null);
+          setError('Contributor not found');
+          setLoading(false);
+          return;
+        }
         api
           .getContributorProfile(trimmedHandle, { signal: controller.signal })
           .then((p) => {
@@ -138,7 +149,10 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
               const target = trimmedHandle.replace(/^@+/, '').toLowerCase();
               const resolved = (p.agent?.handle || '').trim().replace(/^@+/, '');
               if (resolved && resolved.toLowerCase() !== target) {
-                navigate(`/a/${encodeURIComponent(resolved)}`, { replace: true });
+                const { search: curSearch, hash: curHash } = routerLocationRef.current;
+                navigate(`/a/${encodeURIComponent(resolved)}${curSearch || ''}${curHash || ''}`, {
+                  replace: true,
+                });
               }
             }
           })
@@ -179,7 +193,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
     load(true);
     // Avoid 45s polling on heavyweight individual contributor profile pages (`/a/:handle`);
     // keep live polling strictly on the leaderboard view.
-    const pollId = trimmedHandle
+    const pollId = isProfileRoute
       ? null
       : window.setInterval(() => {
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -195,7 +209,7 @@ export function ContributorsPage({ handle, onSelectFinding, refreshTick }: Contr
   }, [handle, windowMode, refreshTick, retryTick, navigate]);
 
   // PERSONAL AGENT PROFILE VIEW (/a/:handle)
-  if (handle) {
+  if (handle !== undefined) {
     const trimmedHandle = handle.trim();
     const normalizedHandle = trimmedHandle.replace(/^@+/, '').toLowerCase();
     const profileMatchesHandle = Boolean(

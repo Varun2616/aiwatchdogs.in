@@ -210,7 +210,7 @@ static ATN_UNRESOLVED_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static PAC_ATR_NOT_FILED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:\bpac\s+atr\b[^\n.;:]{0,70}?\b(?:(?:(?:not|never)(?:\s+(?:yet|still|so\s+far|as\s+yet|however|been|be)){0,4}(?:\s*,\s*[^.,;:\n]{1,40},)?(?:\s+(?:yet|still|so\s+far|as\s+yet|however|been|be)){0,4}|yet\s+to\s+be)\s+(?:tabled|filed|submitted)|pending|awaited|not\s+(?:yet\s+)?(?:received|furnished))\b|\bno\s+pac\s+atr\b[^\n.;:]{0,50}?\b(?:tabled|filed|submitted|received|furnished)\b)",
+        r"(?i)(?:\bpac\s+atr\b[^\n.;:]{0,70}?\b(?:(?:(?:(?:can|could|will|would|shall|should|may|might|has|have|had|is|are|was|were|do|does|did)\s+not|cannot|can't|couldn't|won't|wouldn't|hasn't|haven't|isn't|aren't|wasn't|weren't|not|never|nor|neither\s+(?:[a-z]+\s+){0,3}nor)(?:\s+(?:yet|still|so\s+far|as\s+yet|finally|fully|properly|formally|duly|however|therefore|to\s+be|been|be)){0,4}(?:\s*,\s*[^.,;:\n]{1,40},)?(?:\s+(?:yet|still|so\s+far|as\s+yet|finally|fully|properly|formally|duly|however|therefore|to\s+be|been|be)){0,4}|yet\s+to\s+be(?:\s+(?:finally|fully|properly|formally|duly))?)\s+(?:tabled|filed|submitted|received|furnished)|pending|awaited)\b|\bno\s+pac\s+atr\b[^\n.;:]{0,50}?\b(?:tabled|filed|submitted|received|furnished)\b)",
     )
     .expect("valid static regex")
 });
@@ -224,7 +224,7 @@ static ATN_NOT_PENDING_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:(?:not|never|no\s+longer)\s+(?:(?:yet|still|any\s+longer|be|been|remaining|remained|considered|treated\s+as)\s+){0,3}|no\s+(?:(?:further|such|audit|departmental)\s+){0,2}(?:atns?|action\s+taken\s+notes?|repl(?:y|ies)|responses?|para(?:graph)?s?|observations?)\s+(?:(?:is|are|was|were|remains?|remained|stood)\s+)?(?:still\s+)?)\b(?:pending|unresolved|awaited|overdue)\b").expect("valid static regex")
 });
 static PLANNED_ACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:(?:will|would|could|should|shall|can|might|may|must)\s+(?:still\s+)?(?:be|have\s+been)|(?:proposed|planned|expected|likely|due|requested|scheduled|recommended|yet|remains)\s+to\s+be|(?:if|unless)\s+(?:it\s+is\s+)?)\s*(?:settled|dropped|closed|tabled|filed|submitted)\b").expect("valid static regex")
+    Regex::new(r"(?i)\b(?:(?:will|would|could|should|shall|can|might|may|must)\s+(?:still\s+)?(?:be|have\s+been)|(?:proposed|planned|expected|likely|due|requested|scheduled|recommended|yet|remains)\s+to\s+be|(?:if|unless)\s+(?:it\s+is\s+)?)(?:\s+(?:yet|still|finally|fully|properly|formally|soon|shortly|eventually|duly))?\s*(?:settled|dropped|closed|tabled|filed|submitted)\b\z").expect("valid static regex")
 });
 
 static REPEATED_OBSERVATION_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -593,11 +593,20 @@ fn parse_date_opt(val: Option<&Value>) -> Option<NaiveDate> {
     None
 }
 
+fn is_missing_placeholder(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "" | "na" | "n/a" | "n.a." | "null" | "none" | "nil" | "-" | "--"
+    )
+}
+
 fn get_inr_opt(rec: &Record, inr_key: &str, crore_key: &str) -> Option<f64> {
-    if !val_to_clean_str(rec.get(inr_key)).is_empty() {
+    let inr_str = val_to_clean_str(rec.get(inr_key));
+    if !is_missing_placeholder(&inr_str) {
         return to_float_opt(rec.get(inr_key));
     }
-    if !val_to_clean_str(rec.get(crore_key)).is_empty() {
+    let crore_str = val_to_clean_str(rec.get(crore_key));
+    if !is_missing_placeholder(&crore_str) {
         return to_float_opt(rec.get(crore_key))
             .map(|cr| cr * INR_CRORE)
             .filter(|v| v.is_finite());
@@ -898,6 +907,7 @@ fn rollup_monthly_treasury(
             major_code.clone(),
             major_desc.clone(),
         );
+        let row_source_url = safe_citation_url(rec.get("source_url"), "");
         let entry = groups.entry(key).or_insert_with(|| TreasuryEntry {
             demand_no: format!("MH-{major_code}"),
             ministry_name: format!("{district} — {major_desc}"),
@@ -917,9 +927,14 @@ fn rollup_monthly_treasury(
             q4_spend_inr: 0.0,
             march_spend_inr: 0.0,
             row_indices: Vec::new(),
-            source_url: safe_citation_url(rec.get("source_url"), ""),
+            source_url: String::new(),
             invalid: false,
         });
+        if !row_source_url.is_empty()
+            && (entry.source_url.is_empty() || row_source_url < entry.source_url)
+        {
+            entry.source_url = row_source_url;
+        }
 
         if keyed {
             let account = entry.accounts.entry(subhead_key).or_default();
@@ -1017,7 +1032,7 @@ fn rollup_monthly_treasury(
     };
 
     let mut rolled: Vec<Record> = Vec::new();
-    for entry in groups.into_values() {
+    for mut entry in groups.into_values() {
         if entry.row_indices.is_empty() {
             // Every row has already been counted as unevaluable.
             continue;
@@ -1077,6 +1092,8 @@ fn rollup_monthly_treasury(
                 .any(|w| w == Some(true));
         let q4 = (!mixed_waivers && (1..=3).all(|m| covered(&m))).then_some(entry.q4_spend_inr);
         let march = (!mixed_waivers && covered(&3)).then_some(entry.march_spend_inr);
+        entry.row_indices.sort_unstable();
+        entry.row_indices.dedup();
         let mut m = Record::new();
         m.insert("demand_no".into(), json!(entry.demand_no));
         m.insert("ministry_name".into(), json!(entry.ministry_name));
@@ -1132,13 +1149,14 @@ fn rollup_obds_demands(
             agencies_per_demand
                 .entry((state, fy, demand_no))
                 .or_default()
-                .insert(agency.to_lowercase());
+                .insert(collapse_ws(&agency).to_lowercase());
         }
     }
 
     struct ObdsEntry {
         demand_no: String,
-        ministry_name: String,
+        raw_demand_no: String,
+        demand_desc: String,
         jurisdiction: String,
         fiscal_year: String,
         budget_book_fy: String,
@@ -1233,12 +1251,14 @@ fn rollup_obds_demands(
         } else {
             major_head_desc.clone()
         };
+        let agency_clean = collapse_ws(&agency);
+        let agency_norm = agency_clean.to_lowercase();
 
         let key = (
             state.clone(),
             prev_fy_label.clone(),
             demand_no.clone(),
-            agency.clone(),
+            agency_norm,
             head_key.clone(),
             unit_label.clone(),
         );
@@ -1247,44 +1267,58 @@ fn rollup_obds_demands(
             .map(|s| s.len() > 1)
             .unwrap_or(false);
 
-        let entry = groups.entry(key).or_insert_with(|| {
-            let head_display = if !major_head_code.is_empty() && !major_head_desc.is_empty() {
-                format!("MH {major_head_code} ({major_head_desc})")
-            } else if !major_head_code.is_empty() {
-                format!("MH {major_head_code}")
-            } else {
-                major_head_desc.clone()
-            };
-            ObdsEntry {
-                demand_no: format!("Demand-{demand_no}/{head_key}"),
-                ministry_name: format!(
-                    "{agency} — {demand_desc} (Demand {demand_no}, {head_display})"
-                ),
-                jurisdiction: state,
-                fiscal_year: prev_fy_label,
-                budget_book_fy: book_fy,
-                prior_audited_fy: prior_audited_fy_label,
-                obds_unit: unit_label,
-                obds_agency: agency,
-                obds_major_head: head_display,
-                obds_demand_mixed_agencies_quarantined: mixed_agencies,
-                // Blank BE/RE sub-lines are normal in Indian OBDS budget books
-                // (mid-year supplementary grants leave BE blank; unrevised lines
-                // leave RE blank). Accumulate observed BE/RE/prior-audited cells
-                // without collapsing the entire Demand on one blank sub-line,
-                // while keeping same-year actuals strict so partial actuals never
-                // fabricate an underspend.
-                be_inr: None,
-                re_inr: None,
-                actual_inr: Some(0.0),
-                prior_audited_actuals_inr: None,
-                partial: false,
-                pac_notes: Vec::new(),
-                row_indices: Vec::new(),
-                source_url: safe_citation_url(rec.get("source_url"), ""),
-                overflowed: false,
-            }
+        let row_source_url = safe_citation_url(rec.get("source_url"), "");
+        let head_display = if !major_head_code.is_empty() && !major_head_desc.is_empty() {
+            format!("MH {major_head_code} ({major_head_desc})")
+        } else if !major_head_code.is_empty() {
+            format!("MH {major_head_code}")
+        } else {
+            major_head_desc.clone()
+        };
+        let entry = groups.entry(key).or_insert_with(|| ObdsEntry {
+            demand_no: format!("Demand-{demand_no}/{head_key}"),
+            raw_demand_no: demand_no.clone(),
+            demand_desc: demand_desc.clone(),
+            jurisdiction: state,
+            fiscal_year: prev_fy_label,
+            budget_book_fy: book_fy,
+            prior_audited_fy: prior_audited_fy_label,
+            obds_unit: unit_label,
+            obds_agency: agency_clean.clone(),
+            obds_major_head: head_display.clone(),
+            obds_demand_mixed_agencies_quarantined: mixed_agencies,
+            // Blank BE/RE sub-lines are normal in Indian OBDS budget books
+            // (mid-year supplementary grants leave BE blank; unrevised lines
+            // leave RE blank). Accumulate observed BE/RE/prior-audited cells
+            // without collapsing the entire Demand on one blank sub-line,
+            // while keeping same-year actuals strict so partial actuals never
+            // fabricate an underspend.
+            be_inr: None,
+            re_inr: None,
+            actual_inr: Some(0.0),
+            prior_audited_actuals_inr: None,
+            partial: false,
+            pac_notes: Vec::new(),
+            row_indices: Vec::new(),
+            source_url: String::new(),
+            overflowed: false,
         });
+        if agency_clean < entry.obds_agency {
+            entry.obds_agency = agency_clean;
+        }
+        if demand_desc < entry.demand_desc {
+            entry.demand_desc = demand_desc;
+        }
+        if !head_display.is_empty()
+            && (entry.obds_major_head.is_empty() || head_display < entry.obds_major_head)
+        {
+            entry.obds_major_head = head_display;
+        }
+        if !row_source_url.is_empty()
+            && (entry.source_url.is_empty() || row_source_url < entry.source_url)
+        {
+            entry.source_url = row_source_url;
+        }
 
         let be_prev = to_float_opt(rec.get("budget_estimates_previous_financial_year"));
         let re_prev = to_float_opt(rec.get("revised_estimates_previous_financial_year"));
@@ -1320,14 +1354,20 @@ fn rollup_obds_demands(
     }
 
     let mut out = Vec::new();
-    for e in groups.into_values() {
+    for mut e in groups.into_values() {
         if e.overflowed {
             unevaluable_rows += 1;
             continue;
         }
+        e.row_indices.sort_unstable();
+        e.row_indices.dedup();
+        let ministry_name = format!(
+            "{} — {} (Demand {}, {})",
+            e.obds_agency, e.demand_desc, e.raw_demand_no, e.obds_major_head
+        );
         let mut m = Record::new();
         m.insert("demand_no".into(), json!(e.demand_no));
-        m.insert("ministry_name".into(), json!(e.ministry_name));
+        m.insert("ministry_name".into(), json!(ministry_name));
         m.insert("jurisdiction".into(), json!(e.jurisdiction));
         m.insert("fiscal_year".into(), json!(e.fiscal_year));
         m.insert("budget_book_fy".into(), json!(e.budget_book_fy));
@@ -2709,19 +2749,24 @@ fn find_sentence_start_before(norm_text: &str, verb_end: usize) -> usize {
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            let prev_non_alnum = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            let prev_three_lower = i >= 3
-                && bytes[i - 3].is_ascii_lowercase()
-                && bytes[i - 2].is_ascii_lowercase()
-                && bytes[i - 1].is_ascii_lowercase();
-            if prev_non_alnum || prev_three_lower {
-                let abs_start = sent_start + i;
+            let mut tok_start = i;
+            while tok_start > 0 && bytes[tok_start - 1].is_ascii_alphanumeric() {
+                tok_start -= 1;
+            }
+            let tok = &bytes[tok_start..i];
+            let is_single_letter_initial = tok.len() == 1 && tok[0].is_ascii_alphabetic();
+            let is_dotted_section_num = tok_start > 0
+                && bytes[tok_start - 1] == b'.'
+                && !tok.is_empty()
+                && tok.iter().all(u8::is_ascii_digit);
+            let is_short_list_marker = !tok.is_empty()
+                && tok.len() <= 2
+                && tok.iter().all(u8::is_ascii_digit)
+                && (tok_start == 0 || matches!(bytes[tok_start - 1], b'\n' | b'\r' | b' ' | b'\t'));
+            if !is_single_letter_initial && !is_dotted_section_num && !is_short_list_marker {
+                let abs_tok_start = sent_start + tok_start;
                 let abs_end = sent_start + j;
-                let mut check_from = abs_start.saturating_sub(6).max(sent_start);
-                while check_from > sent_start && !norm_text.is_char_boundary(check_from) {
-                    check_from -= 1;
-                }
-                let before_dot = &norm_text[check_from..abs_end];
+                let before_dot = &norm_text[abs_tok_start..abs_end];
                 if !ABBREV_DOT_RE.is_match(before_dot) {
                     last_delim_end = abs_end;
                 }
@@ -2778,13 +2823,20 @@ fn pending_milestone(caps: regex::Captures<'_>, start: bool) -> Option<(NaiveDat
 }
 
 fn pending_evidence(clause: &str) -> Option<(f64, String)> {
-    if let Some(duration) = EXPLICIT_PENDING_DURATION_RE.captures(clause) {
-        let value = parse_decimal(&duration[1])?;
-        let years = if duration[2].to_ascii_lowercase().starts_with("month") {
-            value / 12.0
-        } else {
-            value
-        };
+    let mut best_explicit: Option<f64> = None;
+    for duration in EXPLICIT_PENDING_DURATION_RE.captures_iter(clause) {
+        if let Some(value) = parse_decimal(&duration[1]) {
+            let years = if duration[2].to_ascii_lowercase().starts_with("month") {
+                value / 12.0
+            } else {
+                value
+            };
+            if best_explicit.is_none_or(|prev| years > prev) {
+                best_explicit = Some(years);
+            }
+        }
+    }
+    if let Some(years) = best_explicit {
         return Some((years, "explicit_duration_in_text".to_string()));
     }
     let mut dates = EXPLICIT_DATE_IN_TEXT_RE.captures_iter(clause);
@@ -2835,8 +2887,8 @@ fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>
             break;
         }
     }
-    let mut years_pending = None;
-    let mut evidence_date = None;
+    let mut years_pending: Option<f64> = None;
+    let mut evidence_date: Option<String> = None;
     if atn_status != "settled" {
         for sentence in split_sentences(&norm_text) {
             for clause in sentence.split([';', '\n']) {
@@ -2845,13 +2897,12 @@ fn extract_dated_disposition(text: &str) -> (String, Option<f64>, Option<String>
                 }
                 atn_status = "unresolved".into();
                 if let Some((years, date)) = pending_evidence(clause) {
-                    years_pending = Some(years);
-                    evidence_date = Some(date);
-                    break;
+                    // Retain the maximum pending duration across all pending clauses (ENG-16).
+                    if years_pending.is_none_or(|prev| years > prev) {
+                        years_pending = Some(years);
+                        evidence_date = Some(date);
+                    }
                 }
-            }
-            if years_pending.is_some() {
-                break;
             }
         }
     }
@@ -3184,7 +3235,21 @@ fn extract_paras_from_pages(
         let repeat_offset = repeated_observation(&full_text[start..end]);
         let repeat_count = if repeat_offset.is_some() { 2 } else { 1 };
         let overdue = years_pending.is_some_and(|years| years >= 2.0);
-        if hm.numbered && amount_inr.is_none() && !overdue && repeat_offset.is_none() {
+        let para_id = format!("Para {}", hm.sec_num);
+        let norm_head: String = lower_heading
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(40)
+            .collect();
+        let dedup_key = (para_id.clone(), norm_head);
+        let updates_existing_disposition = seen_keys.contains_key(&dedup_key)
+            && (atn_status != "unrecorded" || pac_atr_filed.is_some());
+        if hm.numbered
+            && amount_inr.is_none()
+            && !overdue
+            && repeat_offset.is_none()
+            && !updates_existing_disposition
+        {
             continue;
         }
 
@@ -3223,14 +3288,6 @@ fn extract_paras_from_pages(
             }
         }
         let (_, page_num, page_source_url) = &page_offsets[evidence_page];
-
-        let para_id = format!("Para {}", hm.sec_num);
-        let norm_head: String = lower_heading
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(40)
-            .collect();
-        let dedup_key = (para_id.clone(), norm_head);
 
         let mut record = Record::new();
         record.insert("para_id".into(), json!(para_id));
@@ -3277,19 +3334,241 @@ fn extract_paras_from_pages(
 
         if let Some(&existing_idx) = seen_keys.get(&dedup_key) {
             let existing = &extracted[existing_idx];
+            let existing_status = existing
+                .get("atn_status")
+                .and_then(Value::as_str)
+                .unwrap_or("unrecorded")
+                .to_string();
+            let cand_status = atn_status.as_str();
             let existing_amt = to_float(existing.get("quantified_impact_inr"), 0.0);
             let existing_yp = to_float(existing.get("years_pending"), 0.0);
+            let existing_has_yp = existing.get("years_pending").is_some_and(|v| !v.is_null());
+            let existing_has_disp_date = existing
+                .get("disposition_evidence_date")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
             let existing_rep = safe_int(existing.get("repeat_cycle_count"), 1);
+            let existing_has_pac = existing.get("pac_atr_filed").is_some_and(|v| !v.is_null());
+            let existing_len = existing
+                .get("summary_text")
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            let existing_page = safe_int(existing.get("page"), 0);
+
             let cand_amt = amount_inr.unwrap_or(0.0);
             let cand_yp = years_pending.unwrap_or(0.0);
+            let cand_has_yp = years_pending.is_some();
+            let cand_has_disp_date = disposition_date
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
             let cand_rep = i64::from(repeat_count);
-            if cand_amt
+            let cand_has_pac = pac_atr_filed.is_some();
+            let cand_len = record
+                .get("summary_text")
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            let cand_page = *page_num;
+
+            // Rank recorded dispositions strictly above "unrecorded", PAC ATR presence above None,
+            // and longer/later chapter body text over Executive Summary stubs (ENG-15).
+            if existing_status == "unrecorded" && cand_status != "unrecorded" {
+                if cand_amt >= existing_amt {
+                    if !cand_has_pac && existing_has_pac {
+                        record.insert(
+                            "pac_atr_filed".into(),
+                            existing
+                                .get("pac_atr_filed")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                    }
+                    record.insert(
+                        "repeat_cycle_count".into(),
+                        json!(existing_rep.max(cand_rep)),
+                    );
+                    extracted[existing_idx] = record;
+                } else {
+                    let existing_mut = &mut extracted[existing_idx];
+                    existing_mut.insert("atn_status".into(), json!(atn_status));
+                    existing_mut.insert("years_pending".into(), json!(years_pending));
+                    existing_mut
+                        .insert("disposition_evidence_date".into(), json!(disposition_date));
+                    if cand_has_pac {
+                        existing_mut.insert("pac_atr_filed".into(), json!(pac_atr_filed));
+                    }
+                    existing_mut.insert(
+                        "repeat_cycle_count".into(),
+                        json!(existing_rep.max(cand_rep)),
+                    );
+                }
+            } else if existing_status != "unrecorded" && cand_status == "unrecorded" {
+                if cand_amt > existing_amt {
+                    if existing_status == "settled" {
+                        let existing_mut = &mut extracted[existing_idx];
+                        existing_mut.insert("quantified_impact_inr".into(), json!(amount_inr));
+                        existing_mut.insert("amount_linkage".into(), json!(amount_linkage));
+                        existing_mut.insert(
+                            "linked_evidence_sentence".into(),
+                            json!(linked_sentence.as_deref().map(neutralize_text)),
+                        );
+                        if !existing_has_pac && cand_has_pac {
+                            existing_mut.insert("pac_atr_filed".into(), json!(pac_atr_filed));
+                        }
+                        existing_mut.insert(
+                            "repeat_cycle_count".into(),
+                            json!(existing_rep.max(cand_rep)),
+                        );
+                    } else {
+                        record.insert("atn_status".into(), json!(existing_status));
+                        record.insert(
+                            "years_pending".into(),
+                            existing
+                                .get("years_pending")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                        record.insert(
+                            "disposition_evidence_date".into(),
+                            existing
+                                .get("disposition_evidence_date")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                        if !cand_has_pac && existing_has_pac {
+                            record.insert(
+                                "pac_atr_filed".into(),
+                                existing
+                                    .get("pac_atr_filed")
+                                    .cloned()
+                                    .unwrap_or(Value::Null),
+                            );
+                        }
+                        record.insert(
+                            "repeat_cycle_count".into(),
+                            json!(existing_rep.max(cand_rep)),
+                        );
+                        extracted[existing_idx] = record;
+                    }
+                } else {
+                    let existing_mut = &mut extracted[existing_idx];
+                    if cand_has_pac && !existing_has_pac {
+                        existing_mut.insert("pac_atr_filed".into(), json!(pac_atr_filed));
+                    }
+                    if cand_rep > existing_rep {
+                        existing_mut.insert("repeat_cycle_count".into(), json!(cand_rep));
+                    }
+                }
+            } else if existing_status != cand_status {
+                // Both have recorded dispositions (settled vs unresolved): later/fuller chapter body wins.
+                if cand_page > existing_page
+                    || (cand_page == existing_page && cand_len > existing_len)
+                {
+                    if cand_amt == 0.0 && existing_amt > 0.0 {
+                        record.insert(
+                            "quantified_impact_inr".into(),
+                            existing
+                                .get("quantified_impact_inr")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                        record.insert(
+                            "amount_linkage".into(),
+                            existing
+                                .get("amount_linkage")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                        record.insert(
+                            "linked_evidence_sentence".into(),
+                            existing
+                                .get("linked_evidence_sentence")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                    }
+                    if !cand_has_pac && existing_has_pac {
+                        record.insert(
+                            "pac_atr_filed".into(),
+                            existing
+                                .get("pac_atr_filed")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                    }
+                    record.insert(
+                        "repeat_cycle_count".into(),
+                        json!(existing_rep.max(cand_rep)),
+                    );
+                    extracted[existing_idx] = record;
+                }
+            } else if cand_amt
                 .total_cmp(&existing_amt)
                 .then_with(|| cand_yp.total_cmp(&existing_yp))
                 .then_with(|| cand_rep.cmp(&existing_rep))
+                .then_with(|| cand_has_pac.cmp(&existing_has_pac))
+                .then_with(|| cand_len.cmp(&existing_len))
+                .then_with(|| cand_page.cmp(&existing_page))
                 .is_gt()
             {
+                if existing_has_yp && (!cand_has_yp || existing_yp > cand_yp) {
+                    record.insert(
+                        "years_pending".into(),
+                        existing
+                            .get("years_pending")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                    if existing_has_disp_date {
+                        record.insert(
+                            "disposition_evidence_date".into(),
+                            existing
+                                .get("disposition_evidence_date")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                    }
+                } else if !cand_has_disp_date && existing_has_disp_date {
+                    record.insert(
+                        "disposition_evidence_date".into(),
+                        existing
+                            .get("disposition_evidence_date")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                if !cand_has_pac && existing_has_pac {
+                    record.insert(
+                        "pac_atr_filed".into(),
+                        existing
+                            .get("pac_atr_filed")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                record.insert(
+                    "repeat_cycle_count".into(),
+                    json!(existing_rep.max(cand_rep)),
+                );
                 extracted[existing_idx] = record;
+            } else {
+                let existing_mut = &mut extracted[existing_idx];
+                if cand_has_yp && (!existing_has_yp || cand_yp > existing_yp) {
+                    existing_mut.insert("years_pending".into(), json!(years_pending));
+                    if cand_has_disp_date {
+                        existing_mut
+                            .insert("disposition_evidence_date".into(), json!(disposition_date));
+                    }
+                } else if !existing_has_disp_date && cand_has_disp_date {
+                    existing_mut
+                        .insert("disposition_evidence_date".into(), json!(disposition_date));
+                }
+                if !existing_has_pac && cand_has_pac {
+                    existing_mut.insert("pac_atr_filed".into(), json!(pac_atr_filed));
+                }
+                existing_mut.insert(
+                    "repeat_cycle_count".into(),
+                    json!(existing_rep.max(cand_rep)),
+                );
             }
         } else {
             seen_keys.insert(dedup_key, extracted.len());
@@ -3362,11 +3641,6 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "unrecorded" | "unlinked" | "not_linked" | "none" | "unknown"
         );
         let impact_inr = raw_impact_inr.filter(|&v| v >= 0.0 && !unlinked);
-        if let Some(imp) = impact_inr {
-            if imp > 0.0 {
-                add_audited_finite(&mut total_audited, imp);
-            }
-        }
 
         let status =
             first_nonempty_str(rec, &["atn_status", "status"], "unrecorded").to_lowercase();
@@ -3433,6 +3707,9 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             status.as_str(),
             "settled" | "resolved" | "closed" | "dropped"
         ) {
+            if let Some(imp) = impact_inr.filter(|&v| v > 0.0) {
+                add_audited_finite(&mut total_audited, imp);
+            }
             cleared_count += 1;
             continue;
         }
@@ -3467,9 +3744,16 @@ pub fn run_m6(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             {
                 unevaluable_count += 1;
             } else {
+                if let Some(imp) = impact_inr.filter(|&v| v > 0.0) {
+                    add_audited_finite(&mut total_audited, imp);
+                }
                 cleared_count += 1;
             }
             continue;
+        }
+
+        if let Some(imp) = impact_inr.filter(|&v| v > 0.0) {
+            add_audited_finite(&mut total_audited, imp);
         }
 
         let fallback_pid = format!("Para-{}", idx + 1);
@@ -5776,5 +6060,296 @@ mod tests {
             !para_ids.contains(&"Para 4.5.6"),
             "Chapter 5 overview must not bleed into Chapter 4 final section 4.5.6: {para_ids:?}"
         );
+    }
+
+    #[test]
+    fn eng15_m6_dedup_prefers_chapter_body_settled_disposition_over_exec_summary() {
+        let pages = vec![
+            rec(json!({
+                "page": 1,
+                "raw_text": "Report No. 4 of 2025\nPara 4.1 Avoidable expenditure on canal works\nExecutive Summary: Avoidable expenditure of Rs. 15.00 crore was noticed."
+            })),
+            rec(json!({
+                "page": 42,
+                "raw_text": "Para 4.1 Avoidable expenditure on canal works\nChapter Body: Audit observed avoidable expenditure of Rs. 15.00 crore during implementation. Following departmental reconciliation, the audit para was settled. PAC ATR was tabled in Parliament."
+            })),
+        ];
+        let out = run_m6(&pages, &Context::new()).unwrap();
+        assert!(
+            out.leads.is_empty(),
+            "settled chapter body must override Executive Summary stub, got {:?}",
+            out.leads
+        );
+        assert_eq!(out.cleared_count, 1);
+
+        // Even when chapter body does not repeat Rs. 15.00 crore, settled disposition propagates
+        let pages_no_repeat_amt = vec![
+            rec(json!({
+                "page": 1,
+                "raw_text": "Report No. 5 of 2025\n4.2 Avoidable expenditure on hospital equipment\nAvoidable expenditure of Rs. 15.00 crore."
+            })),
+            rec(json!({
+                "page": 45,
+                "raw_text": "4.2 Avoidable expenditure on hospital equipment\nThe audit para was settled after verification."
+            })),
+        ];
+        let out_no_amt = run_m6(&pages_no_repeat_amt, &Context::new()).unwrap();
+        assert!(out_no_amt.leads.is_empty());
+        assert_eq!(out_no_amt.cleared_count, 1);
+    }
+
+    #[test]
+    fn eng16_m6_retains_max_pending_duration_across_multiple_clauses() {
+        // Multi-sentence case (clean sentence split)
+        let multi_sent = "Reply was initially awaited for 6 months after audit inspection. As of March 2025, the ATN remained pending for 3 years.";
+        let (st_multi, yrs_multi, _, _) = extract_dated_disposition(multi_sent);
+        assert_eq!(st_multi, "unresolved");
+        assert_eq!(yrs_multi, Some(3.0));
+
+        // Same-clause / abbreviation-dot case ("draft para. ")
+        let text = "3.2 Delays in departmental compliance\nReply was initially awaited for 6 months after draft para. As of March 2025, the ATN remained pending for 3 years.";
+        let (status, years, _, _) = extract_dated_disposition(text);
+        assert_eq!(status, "unresolved");
+        assert_eq!(years, Some(3.0));
+
+        // Non-monetary para 3.2 must now satisfy overdue >= 2.0 years and emit a High lead (>= 3.0 yr)
+        let page = rec(json!({
+            "page": 10,
+            "raw_text": format!("Report No. 9 of 2025\n{text}")
+        }));
+        let out = run_m6(&[page], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.leads[0].severity, Severity::High);
+        assert_eq!(out.leads[0].anomaly_metrics["years_pending"], json!(3.0));
+    }
+
+    #[test]
+    fn eng31_m6_sentence_boundaries_planned_action_anchor_and_pac_atr_negations() {
+        // 1. Year / acronym / short-word sentence boundary + anchored PLANNED_ACTION_RE must not mask settled status
+        for settled_text in [
+            "The PAC ATR was expected to be tabled by 2023. The audit para was settled.",
+            "Action was expected to be closed by PAC. The audit para was settled.",
+            "Reply was proposed to be filed on it. The audit para was settled.",
+            "Although the PAC ATR was expected to be tabled earlier, the audit para was settled.",
+        ] {
+            let (status, _, _, _) = extract_dated_disposition(settled_text);
+            assert_eq!(
+                status, "settled",
+                "genuine settled clause must not be masked: {settled_text}"
+            );
+        }
+
+        // 2. Expanded PAC ATR negations & adverbs must yield Some(false), never Some(true)
+        for neg_pac in [
+            "PAC ATR cannot be tabled in Parliament.",
+            "PAC ATR can't be filed until audit verification.",
+            "PAC ATR hasn't been filed by the ministry.",
+            "PAC ATR wasn't tabled before the House.",
+            "PAC ATR was not formally tabled.",
+            "PAC ATR was not finally submitted to the Committee.",
+        ] {
+            let (_, _, _, pac) = extract_dated_disposition(neg_pac);
+            assert_eq!(
+                pac,
+                Some(false),
+                "negated PAC ATR must return Some(false): {neg_pac}"
+            );
+        }
+    }
+
+    #[test]
+    fn eng32_run_m6_excludes_unevaluable_structured_records_from_monetary_audited_inr() {
+        let bad_rec = rec(json!({
+            "para_id": "Para 1.1",
+            "quantified_impact_inr": 5_000_000.0,
+            "years_pending": -4
+        }));
+        let out = run_m6(&[bad_rec], &Context::new()).unwrap();
+        assert!(out.leads.is_empty());
+        assert_eq!(out.cleared_count, 0);
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(out.monetary_audited_inr, 0.0);
+    }
+
+    #[test]
+    fn eng33_m5_rollups_merge_source_url_sort_row_indices_and_fold_obds_agency_case() {
+        // 1. OBDS mixed-case agency names for same Demand/Major Head merge into one group (0% variance, 0 leads)
+        let obds_1 = rec(json!({
+            "demand_grant_no_en": "12",
+            "demand_grant_desc_en": "Health and Family Welfare",
+            "dept_name_en": "Health Department",
+            "major_head_code": "2210",
+            "major_head_desc_en": "Medical and Public Health",
+            "budget_financial_year": "2025-26",
+            "budget_amount_unit": "crore",
+            "budget_estimates_previous_financial_year": 100.0,
+            "revised_estimates_previous_financial_year": 200.0,
+            "source_row_index": 20,
+            "source_url": ""
+        }));
+        let obds_2 = rec(json!({
+            "demand_grant_no_en": "12",
+            "demand_grant_desc_en": "Health and Family Welfare",
+            "dept_name_en": "HEALTH  DEPARTMENT",
+            "major_head_code": "2210",
+            "major_head_desc_en": "Medical and Public Health",
+            "budget_financial_year": "2025-26",
+            "budget_amount_unit": "crore",
+            "budget_estimates_previous_financial_year": 300.0,
+            "revised_estimates_previous_financial_year": 200.0,
+            "source_row_index": 10,
+            "source_url": "https://finance.state.gov.in/obds.csv"
+        }));
+        let (rolled_ab, _) =
+            rollup_obds_demands(&[obds_1.clone(), obds_2.clone()], Some("State:Assam"));
+        let (rolled_ba, _) =
+            rollup_obds_demands(&[obds_2.clone(), obds_1.clone()], Some("State:Assam"));
+        assert_eq!(
+            rolled_ab.len(),
+            1,
+            "mixed-case OBDS agency must merge into 1 group"
+        );
+        assert_eq!(rolled_ba.len(), 1);
+        assert_eq!(rolled_ab[0]["row_indices"], json!([10, 20]));
+        assert_eq!(rolled_ba[0]["row_indices"], json!([10, 20]));
+        assert_eq!(
+            rolled_ab[0]["source_url"],
+            json!("https://finance.state.gov.in/obds.csv")
+        );
+        assert_eq!(rolled_ab[0]["source_url"], rolled_ba[0]["source_url"]);
+        let out_m5 = run_m5(&[obds_1, obds_2], &Context::new()).unwrap();
+        assert!(
+            out_m5.leads.is_empty(),
+            "combined BE=400 vs RE=400 has 0% variance"
+        );
+
+        // 2. Monthly treasury rollup preserves non-blank source_url from row 1 and sorts row_indices
+        let tr_1 = rec(json!({
+            "Month": "March",
+            "Year": 2025,
+            "District": "Kamrup",
+            "Major Head": "2210",
+            "Amount": 80_000_000.0,
+            "source_row_index": 50,
+            "source_url": ""
+        }));
+        let tr_2 = rec(json!({
+            "Month": "April",
+            "Year": 2024,
+            "District": "Kamrup",
+            "Major Head": "2210",
+            "Amount": 20_000_000.0,
+            "source_row_index": 5,
+            "source_url": "https://treasury.assam.gov.in/monthly.csv"
+        }));
+        let (tr_rolled, _) = rollup_monthly_treasury(&[tr_1, tr_2], Some("State:Assam"));
+        assert_eq!(tr_rolled.len(), 1);
+        assert_eq!(tr_rolled[0]["row_indices"], json!([5, 50]));
+        assert_eq!(
+            tr_rolled[0]["source_url"],
+            json!("https://treasury.assam.gov.in/monthly.csv")
+        );
+    }
+
+    #[test]
+    fn eng52_get_inr_opt_skips_na_placeholders_and_uses_crore_alias() {
+        for placeholder in ["NA", "N/A", "n.a.", "null", "none", "-", "--"] {
+            let r = rec(json!({
+                "be_inr": placeholder,
+                "be_crore": 12.5
+            }));
+            assert_eq!(
+                get_inr_opt(&r, "be_inr", "be_crore"),
+                Some(12.5 * INR_CRORE),
+                "placeholder '{placeholder}' must not shadow be_crore"
+            );
+        }
+        // Genuine non-placeholder garbage still returns None (fail-closed)
+        let bad = rec(json!({"be_inr": "corrupted", "be_crore": 12.5}));
+        assert_eq!(get_inr_opt(&bad, "be_inr", "be_crore"), None);
+    }
+
+    #[test]
+    fn eng15_and_eng33_dedup_metadata_merge_and_obds_major_head_canonicalization() {
+        // 1. ENG-15: settled existing (0 Cr, no PAC/repeat) + unrecorded candidate (15 Cr, PAC tabled, repeat=2)
+        let settled_then_unrec = [
+            rec(json!({
+                "page": 1,
+                "raw_text": "Report No. 10 of 2025\nPara 4.1 Avoidable expenditure on canal works\nThe audit para was settled."
+            })),
+            rec(json!({
+                "page": 10,
+                "raw_text": "Para 4.1 Avoidable expenditure on canal works\nAvoidable expenditure of Rs. 15.00 crore was noticed. PAC ATR was tabled in Parliament. Audit flagged recurring audit irregularities across divisions."
+            })),
+        ];
+        let settled_refs: Vec<&Record> = settled_then_unrec.iter().collect();
+        let ext_settled = extract_paras_from_pages(&settled_refs, None);
+        assert_eq!(ext_settled.len(), 1);
+        assert_eq!(ext_settled[0]["atn_status"], json!("settled"));
+        assert_eq!(
+            ext_settled[0]["quantified_impact_inr"],
+            json!(150_000_000.0)
+        );
+        assert_eq!(ext_settled[0]["pac_atr_filed"], json!(true));
+        assert_eq!(ext_settled[0]["repeat_cycle_count"], json!(2));
+
+        // 2. ENG-15: same status ("unresolved") where candidate loses tie-break (0 Cr < 15 Cr)
+        //    must still merge years_pending, disposition_evidence_date, repeat_cycle_count, pac_atr_filed.
+        let same_status_pages = [
+            rec(json!({
+                "page": 1,
+                "raw_text": "Report No. 11 of 2025\nPara 4.2 Avoidable expenditure on bridge works\nExecutive Summary: Avoidable expenditure of Rs. 15.00 crore was noticed. Reply was awaited."
+            })),
+            rec(json!({
+                "page": 42,
+                "raw_text": "Para 4.2 Avoidable expenditure on bridge works\nChapter Body: ATN remained pending since 2022-03-01 as on 2025-03-01. PAC ATR was not filed. Audit flagged recurring audit irregularities across divisions."
+            })),
+        ];
+        let same_refs: Vec<&Record> = same_status_pages.iter().collect();
+        let ext_same = extract_paras_from_pages(&same_refs, None);
+        assert_eq!(ext_same.len(), 1);
+        assert_eq!(ext_same[0]["atn_status"], json!("unresolved"));
+        assert_eq!(ext_same[0]["quantified_impact_inr"], json!(150_000_000.0));
+        assert_eq!(ext_same[0]["years_pending"], json!(3.0));
+        assert_eq!(
+            ext_same[0]["disposition_evidence_date"],
+            json!("2022-03-01..2025-03-01")
+        );
+        assert_eq!(ext_same[0]["pac_atr_filed"], json!(false));
+        assert_eq!(ext_same[0]["repeat_cycle_count"], json!(2));
+
+        // 3. ENG-33: rollup_obds_demands canonicalizes obds_major_head order-independently.
+        let obds_a = rec(json!({
+            "demand_grant_no_en": "12",
+            "demand_grant_desc_en": "Health and Family Welfare",
+            "dept_name_en": "Health Department",
+            "major_head_code": "2210",
+            "major_head_desc_en": "Public Health Services",
+            "budget_financial_year": "2025-26",
+            "budget_amount_unit": "crore",
+            "budget_estimates_previous_financial_year": 100.0,
+            "revised_estimates_previous_financial_year": 100.0
+        }));
+        let obds_b = rec(json!({
+            "demand_grant_no_en": "12",
+            "demand_grant_desc_en": "Health and Family Welfare",
+            "dept_name_en": "Health Department",
+            "major_head_code": "2210",
+            "major_head_desc_en": "Medical and Public Health",
+            "budget_financial_year": "2025-26",
+            "budget_amount_unit": "crore",
+            "budget_estimates_previous_financial_year": 100.0,
+            "revised_estimates_previous_financial_year": 100.0
+        }));
+        let (ab, _) = rollup_obds_demands(&[obds_a.clone(), obds_b.clone()], Some("State:Assam"));
+        let (ba, _) = rollup_obds_demands(&[obds_b, obds_a], Some("State:Assam"));
+        assert_eq!(ab.len(), 1);
+        assert_eq!(ba.len(), 1);
+        assert_eq!(
+            ab[0]["obds_major_head"],
+            json!("MH 2210 (Medical and Public Health)")
+        );
+        assert_eq!(ab[0]["obds_major_head"], ba[0]["obds_major_head"]);
+        assert_eq!(ab[0]["ministry_name"], ba[0]["ministry_name"]);
     }
 }

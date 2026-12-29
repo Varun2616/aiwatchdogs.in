@@ -517,13 +517,18 @@ export function LiveSwarmViewer({
   }, []);
 
   useEffect(() => {
-    if (!selectedNodeKey) return;
+    if (!selectedNodeKey && !rosterOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelectedNodeKey(null);
+      if (e.key !== 'Escape') return;
+      if (selectedNodeKey) {
+        setSelectedNodeKey(null);
+      } else if (rosterOpen) {
+        setRosterOpen(false);
+      }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [selectedNodeKey]);
+  }, [selectedNodeKey, rosterOpen]);
 
   const animateActive = inView && tabVisible && !reducedMotion;
   const joinCommand = oneLiner ?? buildCanonicalJoinPrompt();
@@ -1687,46 +1692,56 @@ export function LiveSwarmViewer({
               </h3>
             </div>
 
-            <div className="lsv-roster-filters" role="tablist" aria-label="Filter agents">
-              {(() => {
-                const rosterTabs = [
-                  { id: 'all', label: 'All' },
-                  { id: 'working', label: 'Working' },
-                  { id: 'verifier', label: 'Verifiers' },
-                  { id: 'recent', label: 'Recent' },
-                ] as const;
-                return rosterTabs.map((tab, tabIdx) => {
-                  const isSelected = rosterFilter === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      id={`lsv-roster-tab-${tab.id}`}
-                      type="button"
-                      role="tab"
-                      aria-selected={isSelected}
-                      aria-controls="lsv-roster-tabpanel"
-                      tabIndex={isSelected ? 0 : -1}
-                      className={`lsv-roster-tab${isSelected ? ' is-active' : ''}`}
-                      onClick={() => setRosterFilter(tab.id)}
-                      onKeyDown={(e) => {
-                        let nextIdx: number | null = null;
-                        if (e.key === 'ArrowRight') nextIdx = (tabIdx + 1) % rosterTabs.length;
-                        else if (e.key === 'ArrowLeft')
-                          nextIdx = (tabIdx - 1 + rosterTabs.length) % rosterTabs.length;
-                        else if (e.key === 'Home') nextIdx = 0;
-                        else if (e.key === 'End') nextIdx = rosterTabs.length - 1;
-                        if (nextIdx === null) return;
-                        e.preventDefault();
-                        setRosterFilter(rosterTabs[nextIdx].id);
-                        const siblings = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-                        siblings?.[nextIdx]?.focus();
-                      }}
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                });
-              })()}
+            <div className="lsv-roster-head-controls">
+              <div className="lsv-roster-filters" role="tablist" aria-label="Filter agents">
+                {(() => {
+                  const rosterTabs = [
+                    { id: 'all', label: 'All' },
+                    { id: 'working', label: 'Working' },
+                    { id: 'verifier', label: 'Verifiers' },
+                    { id: 'recent', label: 'Recent' },
+                  ] as const;
+                  return rosterTabs.map((tab, tabIdx) => {
+                    const isSelected = rosterFilter === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        id={`lsv-roster-tab-${tab.id}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        aria-controls="lsv-roster-tabpanel"
+                        tabIndex={isSelected ? 0 : -1}
+                        className={`lsv-roster-tab${isSelected ? ' is-active' : ''}`}
+                        onClick={() => setRosterFilter(tab.id)}
+                        onKeyDown={(e) => {
+                          let nextIdx: number | null = null;
+                          if (e.key === 'ArrowRight') nextIdx = (tabIdx + 1) % rosterTabs.length;
+                          else if (e.key === 'ArrowLeft')
+                            nextIdx = (tabIdx - 1 + rosterTabs.length) % rosterTabs.length;
+                          else if (e.key === 'Home') nextIdx = 0;
+                          else if (e.key === 'End') nextIdx = rosterTabs.length - 1;
+                          if (nextIdx === null) return;
+                          e.preventDefault();
+                          setRosterFilter(rosterTabs[nextIdx].id);
+                          const siblings = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+                          siblings?.[nextIdx]?.focus();
+                        }}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  });
+                })()}
+              </div>
+              <button
+                type="button"
+                className="lsv-roster-close"
+                aria-label="Close agent roster"
+                onClick={() => setRosterOpen(false)}
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
             </div>
           </div>
 

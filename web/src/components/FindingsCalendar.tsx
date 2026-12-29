@@ -42,7 +42,9 @@ function monthLabel(month: string): string {
 function shiftMonth(month: string, delta: number): string {
   const [y, m] = month.split('-').map(Number);
   const d = new Date(Date.UTC(y, m - 1 + delta, 1));
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  const nextYear = Math.max(1, d.getUTCFullYear());
+  const nextMonth = d.getUTCFullYear() < 1 ? 1 : d.getUTCMonth() + 1;
+  return `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}`;
 }
 
 /** Cells for a Monday-first month grid: null for the padding before the 1st. */
@@ -116,7 +118,7 @@ export function FindingsCalendar({
   const today = todayIst();
   const thisMonth = today.slice(0, 7);
   const effectiveFirstMonth = data?.first_date?.slice(0, 7) ?? firstMonth;
-  const canGoBack = effectiveFirstMonth != null ? month > effectiveFirstMonth : Boolean(data && !error);
+  const canGoBack = effectiveFirstMonth != null && month > effectiveFirstMonth;
   const canGoForward = month < thisMonth;
 
   return (

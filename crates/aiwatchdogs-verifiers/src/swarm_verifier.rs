@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
+use aiwatchdogs_core::numbers::is_valid_comma_grouping;
 use aiwatchdogs_core::safety::{
     scan_forbidden_terms, scrub_pii, scrub_pii_in_value_with_tags, validate_safe_http_url_opts,
 };
@@ -23,10 +24,11 @@ use url::Url;
 use crate::reading_verifier::MAX_EXTRACTION_ROWS;
 use crate::reading_verifier::{
     collapse_valid_digit_commas, extract_numeric_token_spans, extract_numeric_tokens,
-    extract_scale_multipliers_in_text, first_nonempty_str, norm_quote_matches_text, norm_text,
-    normalize_reading_rows, round2, round4, sanitize_nul_chars_checked, to_float,
-    try_unit_to_inr_multiplier, unwrap_extraction_wrapper, within_tol, DEFAULT_ABS_TOLERANCE,
-    DEFAULT_REL_TOLERANCE, MAX_FORBIDDEN_TERM_SCAN_DEPTH,
+    extract_scale_multipliers_in_text, first_nonempty_str, has_trailing_thousand_suffix,
+    is_devanagari_combining_mark, norm_quote_matches_text, norm_text, normalize_reading_rows,
+    round2, round4, sanitize_nul_chars_checked, to_float, try_unit_to_inr_multiplier,
+    unwrap_extraction_wrapper, within_tol, DEFAULT_ABS_TOLERANCE, DEFAULT_REL_TOLERANCE,
+    MAX_FORBIDDEN_TERM_SCAN_DEPTH,
 };
 use crate::VerificationOutcome;
 
@@ -55,7 +57,7 @@ static METRIC_PREFIX_CURRENCY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid METRIC_PREFIX_CURRENCY_RE")
 });
 static BENIGN_NORM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[^a-z0-9]+").expect("valid BENIGN_NORM_RE"));
+    LazyLock::new(|| Regex::new(r"[^\p{L}\p{M}\p{N}]+").expect("valid BENIGN_NORM_RE"));
 
 static RECOVERED_POSITIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:recovered|recovery\s+effected|recoveries\s+effected|realised|realized)\b")
@@ -325,6 +327,64 @@ const ENTITY_NAME_AGREEMENT_STOPWORDS: &[&str] = &[
     "board",
     "authority",
     "commission",
+];
+
+// Generic structural institutional nouns excluded from 1-token or generic-only entity matching so
+// tokens like "Municipal" or "District" cannot bridge unrelated cities/entities (`VER-07`).
+// Sector/domain nouns (`health`, `housing`, `education`, `power`, `water`, `police`, `rural`,
+// `urban`, `works`) are intentionally kept separate in `ENTITY_SECTOR_NOUNS` so legitimate
+// ministry/department variants agree cleanly while still blocking leading proper-noun bridges.
+const ENTITY_GENERIC_INSTITUTIONAL_NOUNS: &[&str] = &[
+    "municipal",
+    "municipality",
+    "district",
+    "national",
+    "central",
+    "public",
+    "directorate",
+    "secretariat",
+    "council",
+    "hospital",
+    "hospitals",
+    "school",
+    "schools",
+    "college",
+    "colleges",
+    "university",
+    "institute",
+    "project",
+    "projects",
+    "scheme",
+    "schemes",
+    "mission",
+    "programme",
+    "program",
+    "trust",
+    "society",
+    "agency",
+    "bureau",
+    "division",
+    "circle",
+    "zone",
+    "block",
+    "panchayat",
+    "nigam",
+    "parishad",
+    "utility",
+    "service",
+    "services",
+];
+
+const ENTITY_SECTOR_NOUNS: &[&str] = &[
+    "health",
+    "housing",
+    "education",
+    "power",
+    "water",
+    "police",
+    "rural",
+    "urban",
+    "works",
 ];
 
 const NON_MONETARY_COL_EXACT: &[&str] = &[
@@ -661,7 +721,6 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "paras",
     "paragraph",
     "paragraphs",
-    "audit",
     "audits",
     "audited",
     "inspection",
@@ -680,19 +739,12 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "offenses",
     "challan",
     "challans",
-    "bid",
     "bids",
-    "tender",
     "tenders",
-    "contract",
     "contracts",
-    "work",
     "works",
-    "project",
     "projects",
-    "scheme",
     "schemes",
-    "claim",
     "claims",
     "bed",
     "beds",
@@ -732,7 +784,6 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "prisons",
     "village",
     "villages",
-    "district",
     "districts",
     "block",
     "blocks",
@@ -742,7 +793,6 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "towns",
     "city",
     "cities",
-    "state",
     "states",
     "toilet",
     "toilets",
@@ -791,6 +841,55 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "pumps",
     "pond",
     "ponds",
+    "passenger",
+    "passengers",
+    "production",
+    "output",
+    "coal",
+    "ore",
+    "mineral",
+    "minerals",
+    "grain",
+    "grains",
+    "rice",
+    "wheat",
+    "steel",
+    "cement",
+    "iron",
+    "bauxite",
+    "cargo",
+    "freight",
+    "traffic",
+    "trip",
+    "trips",
+    "journey",
+    "journeys",
+    "flight",
+    "flights",
+    "parcel",
+    "parcels",
+    "user",
+    "users",
+    "subscriber",
+    "subscribers",
+    "card",
+    "cards",
+    "certificate",
+    "certificates",
+    "license",
+    "licenses",
+    "licence",
+    "licences",
+    "permit",
+    "permits",
+    "tree",
+    "trees",
+    "sapling",
+    "saplings",
+    "animal",
+    "animals",
+    "cattle",
+    "livestock",
     "day",
     "days",
     "week",
@@ -816,6 +915,42 @@ const NON_MONETARY_ENTITY_COL_TOKENS: &[&str] = &[
     "postponed",
     "filled",
     "inposition",
+    "position",
+    "elector",
+    "electors",
+    "population",
+    "roll",
+    "onroll",
+    "assessed",
+    "compliant",
+    "noncompliant",
+    "working",
+    "regular",
+    "temporary",
+    "persondays",
+    "mandays",
+];
+
+// Domain/scope singular nouns and status adjectives that commonly qualify financial stems
+// (e.g. `contract_value_crore`, `tender_value_lakh`, `scheme_allocation_crore`, `audit_loss_crore`,
+// `pending_dues_crore`, `available_balance_crore`, `project_shortfall_crore`). They do NOT block
+// `FINANCIAL_COL_STEMS`, while still preventing unscaled generic combos (`total_pending`,
+// `total_required`, `total_planned`, `total_available`) from entering `inr_pool` (`VER-05`/`VER-06`).
+const SCOPE_OR_STATUS_MODIFIER_TOKENS: &[&str] = &[
+    "contract",
+    "tender",
+    "bid",
+    "work",
+    "project",
+    "scheme",
+    "state",
+    "district",
+    "audit",
+    "claim",
+    "pending",
+    "planned",
+    "required",
+    "available",
 ];
 
 // Unambiguous monetary column stems that remain monetary even alongside entity/time qualifiers
@@ -830,6 +965,7 @@ const STRONG_MONETARY_COL_STEMS: &[&str] = &[
     "capital",
     "spent",
     "spend",
+    "spending",
     "expenditure",
     "exp",
     "disbursed",
@@ -876,52 +1012,63 @@ const STRONG_MONETARY_COL_STEMS: &[&str] = &[
     "invoiced",
     "invoice",
     "salary",
+    "wage",
     "wages",
     "stipend",
 ];
 
-// Ambiguous stems admitted into `inr_pool` ONLY when no non-monetary entity/count/headcount token
-// is present in the column name (e.g., `total`, `sanctioned`, `actual`, `shortfall`, `balance`).
+// Legitimate financial stems that pair cleanly with scope/status modifiers (`contract_value_crore`,
+// `scheme_allocation_crore`, `audit_loss_crore`, `pending_dues_crore`, `available_balance_crore`,
+// `project_shortfall_crore`) while still being disqualified by pure physical/count nouns
+// (`doctors_shortfall`, `teachers_shortfall`, `coal_shortfall_lakh`, `works_shortfall_lakh`).
+const FINANCIAL_COL_STEMS: &[&str] = &[
+    "value",
+    "allocation",
+    "allocated",
+    "loss",
+    "losses",
+    "recovery",
+    "recovered",
+    "unrecovered",
+    "shortfall",
+    "shortfalls",
+    "overrun",
+    "overruns",
+    "dues",
+    "due",
+    "payable",
+    "balance",
+    "outstanding",
+    "saving",
+    "savings",
+    "realised",
+    "realized",
+    "utilisation",
+    "utilization",
+    "utilised",
+    "utilized",
+    "collection",
+    "collected",
+    "provision",
+    "charged",
+    "voted",
+];
+
+// Generic stems admitted into unscaled `inr_pool` ONLY when no physical/count noun AND no
+// scope/status modifier token is present (e.g., `total`, `sanctioned`, `actual`).
 const AMBIGUOUS_MONETARY_COL_STEMS: &[&str] = &[
     "actual",
     "actuals",
     "revised",
     "total",
+    "sanction",
     "sanctioned",
     "released",
-    "allocation",
-    "allocated",
-    "value",
-    "shortfall",
-    "outstanding",
-    "unrecovered",
-    "recovered",
-    "recovery",
-    "loss",
-    "losses",
     "excess",
-    "balance",
     "paid",
-    "payable",
-    "due",
-    "dues",
-    "collected",
-    "collection",
-    "realised",
-    "realized",
-    "provision",
     "estimate",
     "estimates",
-    "overrun",
     "variance",
-    "saving",
-    "savings",
-    "utilised",
-    "utilized",
-    "utilisation",
-    "utilization",
-    "charged",
-    "voted",
     "plan",
 ];
 
@@ -1527,6 +1674,59 @@ fn token_matches_initialism(acronym: &str, words: &[&str]) -> bool {
         && (all_initials.starts_with(acronym) || content_initials.starts_with(acronym))
 }
 
+fn entity_single_letter_qualifiers(words: &[&str]) -> BTreeSet<char> {
+    words
+        .iter()
+        .filter_map(|w| {
+            let mut chars = w.chars();
+            let first = chars.next()?;
+            (chars.next().is_none() && first.is_alphabetic()).then_some(first)
+        })
+        .collect()
+}
+
+fn is_structural_or_sector_entity_token(tok: &str) -> bool {
+    ENTITY_NAME_AGREEMENT_STOPWORDS.contains(&tok)
+        || ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(&tok)
+        || ENTITY_SECTOR_NOUNS.contains(&tok)
+}
+
+/// Returns `true` when `overlap` contains only structural/sector nouns (no proper noun) AND
+/// either entity begins with an unmatched proper-noun/jurisdiction prefix before the overlap
+/// (e.g. `"Municipal Water"` vs `"Chennai Municipal Water Board"`, or `"Public Works"` vs
+/// `"Assam Public Works Department"`). Legitimate ministry/department variants without a leading
+/// proper-noun mismatch (`"Ministry of Health"` vs `"Ministry of Health and Family Welfare"`,
+/// `"Department of Education"` vs `"Department of School Education"`, `"National Health Mission"`
+/// vs `"National Rural Health Mission"`, `"Public Works Department"` vs `"Public Works Department (Roads)"`)
+/// return `false` (`VER-07`).
+fn has_unmatched_leading_proper_noun_for_sector_overlap(
+    w1: &[&str],
+    w2: &[&str],
+    overlap: &[&str],
+) -> bool {
+    if overlap.is_empty() {
+        return false;
+    }
+    if overlap
+        .iter()
+        .any(|t| !is_structural_or_sector_entity_token(t))
+    {
+        return false;
+    }
+    let has_leading_proper = |words: &[&str]| -> bool {
+        for &w in words {
+            if overlap.contains(&w) {
+                break;
+            }
+            if w.chars().count() >= 3 && !is_structural_or_sector_entity_token(w) {
+                return true;
+            }
+        }
+        false
+    };
+    has_leading_proper(w1) || has_leading_proper(w2)
+}
+
 fn entity_names_agree_normalized(
     raw1: &str,
     raw2: &str,
@@ -1543,14 +1743,24 @@ fn entity_names_agree_normalized(
         return false;
     }
 
+    // Reject conflicting standalone single-letter qualifiers (e.g. "Scheme A" vs "Scheme B",
+    // "Package A" vs "Package B", "District A" vs "District B", `VER-07`).
+    let a1 = entity_single_letter_qualifiers(w1);
+    let a2 = entity_single_letter_qualifiers(w2);
+    if !a1.is_empty() && !a2.is_empty() && !a1.is_subset(&a2) && !a2.is_subset(&a1) {
+        return false;
+    }
+
     // Space/hyphen-collapsed exact match or 1-char Indian proper-noun spelling tolerance
-    // (e.g. "Tamil Nadu" vs "Tamilnadu", "Chhatisgarh" vs "Chhattisgarh") when digits match.
+    // (e.g. "Tamil Nadu" vs "Tamilnadu", "Chhatisgarh" vs "Chhattisgarh") when numeric and
+    // single-letter qualifiers match.
     let c1: String = s1.chars().filter(|c| c.is_alphanumeric()).collect();
     let c2: String = s2.chars().filter(|c| c.is_alphanumeric()).collect();
     if !c1.is_empty() && c1 == c2 {
         return true;
     }
     if q1 == q2
+        && a1 == a2
         && c1.chars().count().min(c2.chars().count()) >= 7
         && c1.chars().next() == c2.chars().next()
         && bounded_levenshtein_le(&c1, &c2, 1)
@@ -1585,14 +1795,25 @@ fn entity_names_agree_normalized(
     if sig1.is_empty() || sig2.is_empty() {
         return false;
     }
-    let overlap = sig1.intersection(&sig2).count();
+    if sig1 == sig2 && q1 == q2 && a1 == a2 {
+        return true;
+    }
+    let overlap_toks: Vec<&str> = sig1.intersection(&sig2).copied().collect();
+    let has_specific_overlap = overlap_toks
+        .iter()
+        .any(|t| !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(t));
+    if !has_specific_overlap
+        || has_unmatched_leading_proper_noun_for_sector_overlap(w1, w2, &overlap_toks)
+    {
+        return false;
+    }
+    let overlap = overlap_toks.len();
     let min_sz = sig1.len().min(sig2.len());
     if overlap == min_sz
         && (min_sz >= 2
-            || sig1
-                .intersection(&sig2)
-                .next()
-                .is_some_and(|t| t.chars().count() >= 5))
+            || overlap_toks
+                .iter()
+                .any(|t| t.chars().count() >= 5 && !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(t)))
     {
         return true;
     }
@@ -2125,10 +2346,11 @@ pub fn verify_generalized_reading_agreement(
         }
     }
     let has_explicit_schema = !ctx_required_fields.is_empty() || !ctx_numeric_fields.is_empty();
-    let schema_has_monetary = ctx_required_fields.contains("amount_printed")
-        || ctx_required_fields.contains("amount_inr")
-        || ctx_numeric_fields.contains("amount_printed")
-        || ctx_numeric_fields.contains("amount_inr");
+    let schema_has_monetary = ctx_required_fields
+        .iter()
+        .chain(ctx_numeric_fields.iter())
+        .chain(ctx_expected_gt.iter())
+        .any(|k| is_explicit_monetary_col(k));
     let is_required_schema_field = |k: &str| -> bool {
         if !has_explicit_schema || clean_type == "union_budget_sbe" {
             return true;
@@ -2136,7 +2358,8 @@ pub fn verify_generalized_reading_agreement(
         ctx_required_fields.contains(k)
             || ctx_numeric_fields.contains(k)
             || ctx_expected_gt.contains(k)
-            || (schema_has_monetary && matches!(k, "amount_printed" | "amount_inr" | "unit"))
+            || (schema_has_monetary
+                && matches!(k, "amount_printed" | "amount_inr" | "unit" | "currency"))
     };
 
     let gt_1 = extract_col_sums(r1.get("printed_grand_total"));
@@ -2144,16 +2367,10 @@ pub fn verify_generalized_reading_agreement(
     let both_have_gt = !gt_1.is_empty() && !gt_2.is_empty();
     let is_budget_totals_mode = clean_type == "union_budget_sbe" || !ctx_expected_gt.is_empty();
 
-    let mut sums_1 = extract_col_sums(
-        context
-            .get("first_column_sums")
-            .or_else(|| r1.get("column_sums")),
-    );
-    let mut sums_2 = extract_col_sums(
-        context
-            .get("second_column_sums")
-            .or_else(|| r2.get("column_sums")),
-    );
+    // Only accept trusted precomputed column sums from server context; never trust unverified
+    // top-level `r1["column_sums"]` / `r2["column_sums"]` supplied by readers (`VER-04`).
+    let mut sums_1 = extract_col_sums(context.get("first_column_sums"));
+    let mut sums_2 = extract_col_sums(context.get("second_column_sums"));
     if is_budget_totals_mode || both_have_gt || !sums_1.is_empty() || !sums_2.is_empty() {
         if sums_1.is_empty() {
             sums_1 = compute_row_column_sums(&rows_1);
@@ -2362,9 +2579,17 @@ pub fn verify_generalized_reading_agreement(
         .collect();
 
     let mut inverted_r2: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut inverted_r2_by_page: HashMap<(Option<i64>, &str), Vec<usize>> = HashMap::new();
+    let mut rows_by_page_r2: HashMap<Option<i64>, Vec<usize>> = HashMap::new();
     for (i2, toks) in row_index_toks_2.iter().enumerate() {
+        let p2 = keys_2[i2].2;
+        rows_by_page_r2.entry(p2).or_default().push(i2);
         for t in toks {
             inverted_r2.entry(t.as_str()).or_default().push(i2);
+            inverted_r2_by_page
+                .entry((p2, t.as_str()))
+                .or_default()
+                .push(i2);
         }
     }
 
@@ -2430,12 +2655,45 @@ pub fn verify_generalized_reading_agreement(
     let mut used_r2: HashSet<usize> = HashSet::new();
     let mut matched_for_r1: Vec<Option<usize>> = vec![None; rows_1.len()];
 
-    // Two-pass row matching:
-    // Pass 1 assigns ONLY same-page matches across all rows_1 (so a cross-page mismatch can
-    // never steal a reader-2 row from a later same-page row), breaking duplicate-label ties by
-    // quote + numeric affinity.
+    // Two-pass row matching (`VER-10`):
+    // Pass 1 assigns ONLY same-page matches across all rows_1 (exact-label sub-pass first, then
+    // page-scoped fuzzy matching so cross-page rows can never evict same-page candidates).
     // Pass 2 assigns cross-page fallback matches only among remaining unmatched rows.
     for require_same_page in [true, false] {
+        // Sub-pass A: exact-label matches consume exact pairs first in O(1) per row.
+        for i1 in 0..rows_1.len() {
+            if matched_for_r1[i1].is_some() {
+                continue;
+            }
+            let (lbl1, _, p1) = &keys_1[i1];
+            let p1 = *p1;
+            if lbl1.is_empty() {
+                continue;
+            }
+            let mut exact_cands: Vec<usize> = Vec::new();
+            if require_same_page {
+                if let Some(v) = exact_by_page_and_lbl.get(&(p1, lbl1.as_str())) {
+                    exact_cands.extend(v.iter().copied().filter(|id| !used_r2.contains(id)));
+                }
+            } else if let Some(v) = exact_by_lbl.get(lbl1.as_str()) {
+                exact_cands.extend(v.iter().copied().filter(|id| !used_r2.contains(id)));
+            }
+            let best_cand = if exact_cands.len() == 1 {
+                Some(exact_cands[0])
+            } else if exact_cands.len() > 1 {
+                exact_cands
+                    .into_iter()
+                    .max_by_key(|&i2| candidate_affinity(i1, i2))
+            } else {
+                None
+            };
+            if let Some(m_idx) = best_cand {
+                used_r2.insert(m_idx);
+                matched_for_r1[i1] = Some(m_idx);
+            }
+        }
+
+        // Sub-pass B: fuzzy matching among remaining unmatched rows, page-scoped in Pass 1.
         for i1 in 0..rows_1.len() {
             if matched_for_r1[i1].is_some() {
                 continue;
@@ -2443,35 +2701,22 @@ pub fn verify_generalized_reading_agreement(
             let (lbl1, q1, p1) = &keys_1[i1];
             let p1 = *p1;
 
-            let mut best_cand: Option<usize> = None;
-            if !lbl1.is_empty() {
-                let mut exact_cands: Vec<usize> = Vec::new();
-                if require_same_page {
-                    if let Some(v) = exact_by_page_and_lbl.get(&(p1, lbl1.as_str())) {
-                        exact_cands.extend(v.iter().copied().filter(|id| !used_r2.contains(id)));
-                    }
-                } else if let Some(v) = exact_by_lbl.get(lbl1.as_str()) {
-                    exact_cands.extend(v.iter().copied().filter(|id| !used_r2.contains(id)));
-                }
-                if exact_cands.len() == 1 {
-                    best_cand = Some(exact_cands[0]);
-                } else if exact_cands.len() > 1 {
-                    best_cand = exact_cands
-                        .into_iter()
-                        .max_by_key(|&i2| candidate_affinity(i1, i2));
-                }
-            }
-
-            if best_cand.is_none() {
-                // Bounded candidate generation via inverted token index for large tables (`VB-H42`).
-                let candidate_pool: Vec<usize> = if rows_2.len() <= 64 {
-                    (0..rows_2.len())
-                        .filter(|i2| !used_r2.contains(i2))
-                        .collect()
+            // Bounded candidate generation via page-scoped or global inverted token index (`VB-H42`, `VER-10`).
+            let candidate_pool: Vec<usize> = if require_same_page {
+                let Some(page_rows) = rows_by_page_r2.get(&p1) else {
+                    continue;
+                };
+                let unmatched_on_page: Vec<usize> = page_rows
+                    .iter()
+                    .copied()
+                    .filter(|i2| !used_r2.contains(i2))
+                    .collect();
+                if unmatched_on_page.len() <= 64 {
+                    unmatched_on_page
                 } else {
                     let mut hit_counts: HashMap<usize, usize> = HashMap::new();
                     for tok in &row_index_toks_1[i1] {
-                        if let Some(postings) = inverted_r2.get(tok.as_str()) {
+                        if let Some(postings) = inverted_r2_by_page.get(&(p1, tok.as_str())) {
                             if postings.len() > 128 {
                                 continue;
                             }
@@ -2482,63 +2727,109 @@ pub fn verify_generalized_reading_agreement(
                             }
                         }
                     }
+                    if !hit_counts.is_empty() {
+                        let mut ranked: Vec<(usize, usize)> = hit_counts.into_iter().collect();
+                        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        ranked.into_iter().take(64).map(|(i2, _)| i2).collect()
+                    } else {
+                        // Every shared token exceeded 128 same-page postings or the label had a
+                        // typo with no rare token hits: rank a bounded slice of unmatched same-page
+                        // rows by numeric/quote affinity instead of returning an empty pool.
+                        let mut fallback: Vec<usize> =
+                            unmatched_on_page.into_iter().take(512).collect();
+                        fallback.sort_by_cached_key(|&i2| {
+                            std::cmp::Reverse(candidate_affinity(i1, i2))
+                        });
+                        fallback.truncate(64);
+                        fallback
+                    }
+                }
+            } else if rows_2.len().saturating_sub(used_r2.len()) <= 64 {
+                (0..rows_2.len())
+                    .filter(|i2| !used_r2.contains(i2))
+                    .collect()
+            } else {
+                let mut hit_counts: HashMap<usize, usize> = HashMap::new();
+                for tok in &row_index_toks_1[i1] {
+                    if let Some(postings) = inverted_r2.get(tok.as_str()) {
+                        if postings.len() > 128 {
+                            continue;
+                        }
+                        for &i2 in postings {
+                            if !used_r2.contains(&i2) {
+                                *hit_counts.entry(i2).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+                if !hit_counts.is_empty() {
                     let mut ranked: Vec<(usize, usize)> = hit_counts.into_iter().collect();
                     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     ranked.into_iter().take(64).map(|(i2, _)| i2).collect()
-                };
-
-                let mut fuzzy_cands: Vec<usize> = Vec::new();
-                let qt1 = &qt_1_all[i1];
-                let lbl1_chars = lbl1.chars().count();
-                let q1_chars = q1.chars().count();
-                for i2 in candidate_pool {
-                    let (lbl2, q2, p2) = &keys_2[i2];
-                    if require_same_page && p1 != *p2 {
-                        continue;
-                    }
-                    let lbl_match = !lbl1.is_empty()
-                        && !lbl2.is_empty()
-                        && lbl1_chars.min(lbl2.chars().count()) >= 6
-                        && (lbl2.contains(lbl1.as_str()) || lbl1.contains(lbl2.as_str()));
-                    let q_match = !q1.is_empty()
-                        && !q2.is_empty()
-                        && q1_chars.min(q2.chars().count()) >= 8
-                        && (q2.contains(q1.as_str()) || q1.contains(q2.as_str()));
-                    let q_token_match = if !lbl_match && !q_match && !qt1.is_empty() {
-                        let qt2 = &qt_2_all[i2];
-                        let min_qt = qt1.len().min(qt2.len());
-                        min_qt >= 4
-                            && (qt1.intersection(qt2).count() as f64) / (min_qt as f64) >= 0.6
-                    } else {
-                        false
-                    };
-                    let ent_match = if !lbl_match && !q_match && !q_token_match {
-                        let e1 = rows_1[i1]
-                            .get("entity_name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let e2 = rows_2[i2]
-                            .get("entity_name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        !e1.trim().is_empty()
-                            && !e2.trim().is_empty()
-                            && row_strings_agree("entity_name", e1, e2)
-                    } else {
-                        false
-                    };
-                    if lbl_match || q_match || q_token_match || ent_match {
-                        fuzzy_cands.push(i2);
-                    }
+                } else {
+                    let mut fallback: Vec<usize> = (0..rows_2.len())
+                        .filter(|i2| !used_r2.contains(i2))
+                        .take(512)
+                        .collect();
+                    fallback
+                        .sort_by_cached_key(|&i2| std::cmp::Reverse(candidate_affinity(i1, i2)));
+                    fallback.truncate(64);
+                    fallback
                 }
-                if fuzzy_cands.len() == 1 {
-                    best_cand = Some(fuzzy_cands[0]);
-                } else if fuzzy_cands.len() > 1 {
-                    best_cand = fuzzy_cands
-                        .into_iter()
-                        .max_by_key(|&i2| candidate_affinity(i1, i2));
+            };
+
+            let mut fuzzy_cands: Vec<usize> = Vec::new();
+            let qt1 = &qt_1_all[i1];
+            let lbl1_chars = lbl1.chars().count();
+            let q1_chars = q1.chars().count();
+            for i2 in candidate_pool {
+                let (lbl2, q2, p2) = &keys_2[i2];
+                if require_same_page && p1 != *p2 {
+                    continue;
+                }
+                let lbl_match = !lbl1.is_empty()
+                    && !lbl2.is_empty()
+                    && lbl1_chars.min(lbl2.chars().count()) >= 6
+                    && (lbl2.contains(lbl1.as_str()) || lbl1.contains(lbl2.as_str()));
+                let q_match = !q1.is_empty()
+                    && !q2.is_empty()
+                    && q1_chars.min(q2.chars().count()) >= 8
+                    && (q2.contains(q1.as_str()) || q1.contains(q2.as_str()));
+                let q_token_match = if !lbl_match && !q_match && !qt1.is_empty() {
+                    let qt2 = &qt_2_all[i2];
+                    let min_qt = qt1.len().min(qt2.len());
+                    min_qt >= 4 && (qt1.intersection(qt2).count() as f64) / (min_qt as f64) >= 0.6
+                } else {
+                    false
+                };
+                let ent_match = if !lbl_match && !q_match && !q_token_match {
+                    let e1 = rows_1[i1]
+                        .get("entity_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let e2 = rows_2[i2]
+                        .get("entity_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    !e1.trim().is_empty()
+                        && !e2.trim().is_empty()
+                        && row_strings_agree("entity_name", e1, e2)
+                } else {
+                    false
+                };
+                if lbl_match || q_match || q_token_match || ent_match {
+                    fuzzy_cands.push(i2);
                 }
             }
+            let best_cand = if fuzzy_cands.len() == 1 {
+                Some(fuzzy_cands[0])
+            } else if fuzzy_cands.len() > 1 {
+                fuzzy_cands
+                    .into_iter()
+                    .max_by_key(|&i2| candidate_affinity(i1, i2))
+            } else {
+                None
+            };
 
             if let Some(m_idx) = best_cand {
                 used_r2.insert(m_idx);
@@ -2675,6 +2966,8 @@ pub fn verify_generalized_reading_agreement(
                         && !sk_low.contains("status")
                         && !sk_low.contains("recover")
                         && !sk_low.contains("verdict")
+                        && !sk_low.contains("unit")
+                        && !sk_low.contains("currency")
                         && string_polarities_match(
                             val1.as_str().unwrap_or(""),
                             val2.as_str().unwrap_or(""),
@@ -2699,8 +2992,10 @@ pub fn verify_generalized_reading_agreement(
             }
         }
 
-        // VB2-AWD-H21: Verify `verbatim_quote` polarity, recovery status, numeric consistency,
-        // and textual coherence across readers before passing `row1.verbatim_quote` into X1.
+        // VB2-AWD-H21 + VER-15: Verify `verbatim_quote` polarity, recovery status, scale/percent/
+        // numeric consistency, and textual coherence across readers before passing `verbatim_quote`
+        // into X1. Handle one-sided omission explicitly so an omitted quote strips the uncorroborated
+        // quote instead of being shadowed by numeric/polarity checks.
         let q1_raw = row1
             .get("verbatim_quote")
             .and_then(Value::as_str)
@@ -2712,7 +3007,10 @@ pub fn verify_generalized_reading_agreement(
             .map(str::trim)
             .unwrap_or("");
         let mut corroborated_quote_override: Option<String> = None;
-        if !q1_raw.is_empty() || !q2_raw.is_empty() {
+        if q1_raw.is_empty() != q2_raw.is_empty() {
+            // One reader omitted `verbatim_quote`: never pass an uncorroborated quote to X1.
+            uncorroborated_row_keys.insert("verbatim_quote".to_string());
+        } else if !q1_raw.is_empty() && !q2_raw.is_empty() {
             let quotes_polarity_ok = string_polarities_match(q1_raw, q2_raw)
                 && RECOVERED_POSITIVE_RE.is_match(q1_raw) == RECOVERED_POSITIVE_RE.is_match(q2_raw)
                 && OUTSTANDING_SIGNAL_RE.is_match(q1_raw) == OUTSTANDING_SIGNAL_RE.is_match(q2_raw);
@@ -2722,24 +3020,43 @@ pub fn verify_generalized_reading_agreement(
                     "row '{lbl_preview}'.verbatim_quote recovery/polarity diverges between readers"
                 ));
             } else {
-                let q1_nums = extract_numeric_tokens(q1_raw);
-                let q2_nums = extract_numeric_tokens(q2_raw);
-                let q1_has_uncorroborated = q1_nums.iter().any(|&n1| {
-                    !q2_nums
-                        .iter()
-                        .any(|&n2| within_symmetric_tol(n1, n2, abs_tol, num_rel_tol))
-                });
-                let q2_has_uncorroborated = q2_nums.iter().any(|&n2| {
-                    !q1_nums
-                        .iter()
-                        .any(|&n1| within_symmetric_tol(n1, n2, abs_tol, num_rel_tol))
-                });
-                if q1_has_uncorroborated || q2_has_uncorroborated {
+                let q1_scales = extract_scale_multipliers_in_text(q1_raw);
+                let q2_scales = extract_scale_multipliers_in_text(q2_raw);
+                let partition_quote_nums = |q: &str| -> (Vec<f64>, Vec<f64>) {
+                    let mut pct = Vec::new();
+                    let mut plain = Vec::new();
+                    for (_, end, val) in extract_numeric_token_spans(q) {
+                        let (_, is_pct) = immediate_following_unit(&q[end..]);
+                        if is_pct {
+                            pct.push(val);
+                        } else {
+                            plain.push(val);
+                        }
+                    }
+                    (pct, plain)
+                };
+                let (q1_pct, q1_plain) = partition_quote_nums(q1_raw);
+                let (q2_pct, q2_plain) = partition_quote_nums(q2_raw);
+                let nums_diverge = |a: &[f64], b: &[f64]| -> bool {
+                    a.iter().any(|&n1| {
+                        !b.iter()
+                            .any(|&n2| within_symmetric_tol(n1, n2, abs_tol, num_rel_tol))
+                    }) || b.iter().any(|&n2| {
+                        !a.iter()
+                            .any(|&n1| within_symmetric_tol(n1, n2, abs_tol, num_rel_tol))
+                    })
+                };
+                if q1_scales != q2_scales {
+                    row_ok = false;
+                    row_field_mismatches.push(format!(
+                        "row '{lbl_preview}'.verbatim_quote currency scale diverges between readers"
+                    ));
+                } else if nums_diverge(&q1_plain, &q2_plain) || nums_diverge(&q1_pct, &q2_pct) {
                     row_ok = false;
                     row_field_mismatches.push(format!(
                         "row '{lbl_preview}'.verbatim_quote numeric tokens diverge between readers"
                     ));
-                } else if !q1_raw.is_empty() && !q2_raw.is_empty() {
+                } else {
                     let alpha1: BTreeSet<&str> = qt_1_all[i1]
                         .iter()
                         .copied()
@@ -2770,9 +3087,6 @@ pub fn verify_generalized_reading_agreement(
                             }
                         }
                     }
-                } else {
-                    // One reader omitted `verbatim_quote`: never pass an uncorroborated quote to X1.
-                    uncorroborated_row_keys.insert("verbatim_quote".to_string());
                 }
             }
         }
@@ -3933,8 +4247,12 @@ fn norm_quote_matches_row(norm_quote: &str, norm_row: &str) -> bool {
     norm_quote_matches_text(norm_quote, norm_row)
 }
 
-fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
-    let ck = col_key.trim().to_ascii_lowercase();
+/// Parse a lowercased column/metric key's explicit INR or magnitude scale suffix after applying
+/// numeric-threshold bucket guards (e.g. `cases_paid_10_lakh`, `tenders_above_5_crore`,
+/// `bucket_5_lakh_crore`).
+///
+/// Returns `(prefix_parts, candidate_mult, is_compound_scale, has_explicit_currency)`.
+fn parse_col_name_scale_suffix(ck: &str) -> Option<(Vec<&str>, f64, bool, bool)> {
     let parts: Vec<&str> = ck.split('_').filter(|p| !p.is_empty()).collect();
     if parts.len() < 2 {
         return None;
@@ -4013,11 +4331,9 @@ fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
         return None;
     }
 
-    if let Some(mult) = compound_mult {
-        return Some(mult);
-    }
-
-    if matches!(last, "bn" | "billion" | "billions") {
+    let candidate_mult = if let Some(mult) = compound_mult {
+        Some(mult)
+    } else if matches!(last, "bn" | "billion" | "billions") {
         Some(1_000_000_000.0)
     } else if matches!(last, "cr" | "crore" | "crores") {
         Some(10_000_000.0)
@@ -4031,6 +4347,97 @@ fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
         Some(1_000.0)
     } else if matches!(last, "inr" | "rs" | "rupees") {
         Some(1.0)
+    } else {
+        None
+    }?;
+
+    let has_explicit_currency = parts
+        .iter()
+        .any(|p| matches!(*p, "inr" | "rs" | "rupee" | "rupees"));
+    let effective_scale_start = if compound_mult.is_some()
+        || (matches!(last, "000" | "000s") && matches!(prev, "rs" | "inr" | "in" | "rupees"))
+    {
+        parts.len().saturating_sub(2)
+    } else {
+        parts.len().saturating_sub(1)
+    };
+    Some((
+        parts[..effective_scale_start].to_vec(),
+        candidate_mult,
+        compound_mult.is_some(),
+        has_explicit_currency,
+    ))
+}
+
+fn col_name_inr_multiplier(col_key: &str) -> Option<f64> {
+    let ck = col_key.trim().to_ascii_lowercase();
+    let (prefix_parts, candidate_mult, _is_compound, has_explicit_currency) =
+        parse_col_name_scale_suffix(&ck)?;
+
+    if has_explicit_currency {
+        return Some(candidate_mult);
+    }
+
+    // Pure magnitude suffixes (`_thousand`, `_lakh`, `_crore`, `_million`, `_billion`, `_in_000`,
+    // `_lakh_crore`) require an allowlisted monetary stem (`VER-05`/`VER-06`) so non-monetary
+    // physical/count columns (`production_thousand`, `output_lakh`, `passengers_crore`, `coal_lakh`,
+    // `ore_thousand`, `electors_lakh`, `total_cases_lakh`, `pending_cases_lakh`, `planned_houses_lakh`)
+    // never pollute `inr_pool`, while standard financial schemas (`contract_value_crore`,
+    // `tender_value_lakh`, `scheme_allocation_crore`, `audit_loss_crore`, `pending_dues_crore`,
+    // `available_balance_crore`, `project_shortfall_crore`) are cleanly recognized.
+    if prefix_parts.is_empty()
+        || prefix_parts
+            .iter()
+            .any(|tok| HARD_NON_MONETARY_COL_TOKENS.contains(tok))
+    {
+        return None;
+    }
+    if prefix_parts
+        .iter()
+        .any(|tok| STRONG_MONETARY_COL_STEMS.contains(tok))
+    {
+        return Some(candidate_mult);
+    }
+    if prefix_parts.iter().any(|tok| {
+        NON_MONETARY_ENTITY_COL_TOKENS.contains(tok) && !matches!(*tok, "fy" | "year" | "years")
+    }) {
+        return None;
+    }
+    if prefix_parts
+        .iter()
+        .any(|tok| FINANCIAL_COL_STEMS.contains(tok) || AMBIGUOUS_MONETARY_COL_STEMS.contains(tok))
+    {
+        return Some(candidate_mult);
+    }
+    None
+}
+
+/// Secondary X1 `anomaly_metrics` guard (`VER-05`/`VER-06`): when a metric key carries an explicit
+/// magnitude scale suffix AND a strong/financial stem (or a compound Indian fiscal scale like
+/// `_lakh_crore` with any monetary stem) even alongside a non-monetary count noun, require scaled
+/// INR grounding instead of falling back to unscaled `general_pool`.
+fn metric_key_scaled_monetary_multiplier(mk: &str) -> Option<f64> {
+    let ck = mk.trim().to_ascii_lowercase();
+    let (prefix_parts, candidate_mult, is_compound, has_explicit_currency) =
+        parse_col_name_scale_suffix(&ck)?;
+    if has_explicit_currency {
+        return Some(candidate_mult);
+    }
+    if prefix_parts.is_empty()
+        || prefix_parts
+            .iter()
+            .any(|tok| HARD_NON_MONETARY_COL_TOKENS.contains(tok))
+    {
+        return None;
+    }
+    let has_financial_or_strong = prefix_parts
+        .iter()
+        .any(|tok| STRONG_MONETARY_COL_STEMS.contains(tok) || FINANCIAL_COL_STEMS.contains(tok));
+    let has_ambiguous = prefix_parts
+        .iter()
+        .any(|tok| AMBIGUOUS_MONETARY_COL_STEMS.contains(tok));
+    if has_financial_or_strong || (is_compound && has_ambiguous) {
+        Some(candidate_mult)
     } else {
         None
     }
@@ -4106,12 +4513,23 @@ fn single_entity_name_matches(submitted: &str, row_entity: &str) -> bool {
 
     let w_sub: Vec<&str> = norm_sub.split_whitespace().collect();
     let w_row: Vec<&str> = norm_row.split_whitespace().collect();
+    let a_sub = entity_single_letter_qualifiers(&w_sub);
+    let a_row = entity_single_letter_qualifiers(&w_row);
+    if !a_sub.is_empty()
+        && !a_row.is_empty()
+        && !a_sub.is_subset(&a_row)
+        && !a_row.is_subset(&a_sub)
+    {
+        return false;
+    }
+
     if entity_names_agree_normalized(submitted, row_entity, &norm_sub, &norm_row, &w_sub, &w_row) {
         return true;
     }
 
     // Boundary-aware containment for multi-word entities (never matching "Ward No 1" inside
-    // "Ward No 12" or stopword-only prefixes like "Government of", `VB-H39`).
+    // "Ward No 12", stopword-only prefixes like "Government of", or purely generic institutional
+    // phrases like "Municipal Water", `VB-H39`, `VER-07`).
     let min_chars = norm_sub.chars().count().min(norm_row.chars().count());
     if min_chars >= 8
         && (norm_quote_matches_text(&norm_sub, &norm_row)
@@ -4122,7 +4540,13 @@ fn single_entity_name_matches(submitted: &str, row_entity: &str) -> bool {
         } else {
             &norm_row
         };
-        if shorter.split_whitespace().count() >= 2 && !entity_distinctive_tokens(shorter).is_empty()
+        let shorter_toks = entity_distinctive_tokens(shorter);
+        let shorter_refs: Vec<&str> = shorter_toks.iter().map(String::as_str).collect();
+        if shorter.split_whitespace().count() >= 2
+            && shorter_refs
+                .iter()
+                .any(|t| !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(t))
+            && !has_unmatched_leading_proper_noun_for_sector_overlap(&w_sub, &w_row, &shorter_refs)
         {
             return true;
         }
@@ -4133,7 +4557,22 @@ fn single_entity_name_matches(submitted: &str, row_entity: &str) -> bool {
     if sub_toks.is_empty() || row_toks.is_empty() {
         return false;
     }
-    let overlap_cnt = sub_toks.intersection(&row_toks).count();
+    if sub_toks == row_toks && q_sub == q_row && a_sub == a_row {
+        return true;
+    }
+    let overlap_toks: Vec<&str> = sub_toks
+        .intersection(&row_toks)
+        .map(String::as_str)
+        .collect();
+    let has_specific_overlap = overlap_toks
+        .iter()
+        .any(|t| !ENTITY_GENERIC_INSTITUTIONAL_NOUNS.contains(t));
+    if !has_specific_overlap
+        || has_unmatched_leading_proper_noun_for_sector_overlap(&w_sub, &w_row, &overlap_toks)
+    {
+        return false;
+    }
+    let overlap_cnt = overlap_toks.len();
     if sub_toks.is_subset(&row_toks) || row_toks.is_subset(&sub_toks) {
         return overlap_cnt >= 2 || (sub_toks.len() == 1 && row_toks.len() == 1);
     }
@@ -4309,7 +4748,16 @@ fn is_explicit_monetary_col(col_key: &str) -> bool {
     }
     if tokens
         .iter()
-        .any(|tok| NON_MONETARY_ENTITY_COL_TOKENS.contains(tok))
+        .any(|tok| *tok == "or" || NON_MONETARY_ENTITY_COL_TOKENS.contains(tok))
+    {
+        return false;
+    }
+    if tokens.iter().any(|tok| FINANCIAL_COL_STEMS.contains(tok)) {
+        return true;
+    }
+    if tokens
+        .iter()
+        .any(|tok| SCOPE_OR_STATUS_MODIFIER_TOKENS.contains(tok))
     {
         return false;
     }
@@ -4336,15 +4784,7 @@ fn strict_exposure_value(val: &Value) -> Option<f64> {
     match val {
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
         Value::Number(n) => n.as_f64().filter(|f| f.is_finite() && *f >= 0.0),
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let cleaned = trimmed.replace(',', "");
-            let f: f64 = cleaned.trim().parse().ok()?;
-            (f.is_finite() && f >= 0.0).then_some(f)
-        }
+        Value::String(s) => parse_valid_comma_f64(s).filter(|f| *f >= 0.0),
     }
 }
 
@@ -4403,16 +4843,106 @@ fn pick_primary_row_inr(row_inr_by_key: &BTreeMap<String, f64>) -> Option<f64> {
     row_inr_by_key.values().next().copied()
 }
 
+fn parse_valid_comma_f64(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    if t.is_empty() || !t.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let unsigned = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if let Some((int_part, frac_part)) = unsigned.split_once('.') {
+        if frac_part.contains(',') {
+            return None;
+        }
+        if int_part.contains(',') && !is_valid_comma_grouping(int_part) {
+            return None;
+        }
+    } else if unsigned.contains(',') && !is_valid_comma_grouping(unsigned) {
+        return None;
+    }
+    let cleaned = t.replace(',', "");
+    cleaned.parse::<f64>().ok().filter(|f| f.is_finite())
+}
+
+fn strip_metric_currency_prefix(s: &str) -> (&str, bool) {
+    if let Some(rest) = s.strip_prefix('₹') {
+        return (rest.trim_start(), true);
+    }
+    for prefix in ["रु.", "रुपये", "रुपए", "रुपयों", "रुपया", "रु"]
+    {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let boundary_ok = prefix.ends_with('.')
+                || !rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || is_devanagari_combining_mark(c));
+            if boundary_ok {
+                return (rest.trim_start(), true);
+            }
+        }
+    }
+    for prefix in ["rupees", "rupee", "inr", "rs.", "rs"] {
+        if s.len() >= prefix.len()
+            && s.is_char_boundary(prefix.len())
+            && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let rest = &s[prefix.len()..];
+            let boundary_ok = prefix.ends_with('.')
+                || !rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+            if boundary_ok {
+                return (rest.trim_start(), true);
+            }
+        }
+    }
+    (s, false)
+}
+
+fn take_scale_word(s: &str) -> Option<(&str, &str)> {
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_alphabetic() || is_devanagari_combining_mark(ch) {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    let rest = &s[end..];
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_' || is_devanagari_combining_mark(c))
+    {
+        return None;
+    }
+    Some((&s[..end], rest))
+}
+
 fn is_compound_scale_pair(first: &str, second: &str) -> bool {
-    let f = first.trim_end_matches('.').to_ascii_lowercase();
-    let s = second.trim_end_matches('.').to_ascii_lowercase();
-    let is_crore = matches!(s.as_str(), "crore" | "crores" | "cr" | "crs");
-    let is_lakh = matches!(s.as_str(), "lakh" | "lakhs" | "lac" | "lacs");
-    (matches!(
+    let f_raw = first.trim_end_matches('.');
+    let s_raw = second.trim_end_matches('.');
+    let f = f_raw.to_ascii_lowercase();
+    let s = s_raw.to_ascii_lowercase();
+    let is_crore = matches!(s.as_str(), "crore" | "crores" | "cr" | "crs")
+        || matches!(s_raw, "करोड़" | "करोड" | "करोड़ों" | "करोडों");
+    let is_lakh =
+        matches!(s.as_str(), "lakh" | "lakhs" | "lac" | "lacs") || matches!(s_raw, "लाख" | "लाखों");
+    let first_lakh_or_thousand_or_hundred = matches!(
         f.as_str(),
         "lakh" | "lakhs" | "lac" | "lacs" | "thousand" | "thousands" | "hundred" | "hundreds"
-    ) && is_crore)
-        || (matches!(f.as_str(), "hundred" | "hundreds") && is_lakh)
+    ) || matches!(
+        f_raw,
+        "लाख"
+            | "लाखों"
+            | "हज़ार"
+            | "हजार"
+            | "हज़ारों"
+            | "हजारों"
+            | "सौ"
+    );
+    let first_hundred = matches!(f.as_str(), "hundred" | "hundreds") || f_raw == "सौ";
+    (first_lakh_or_thousand_or_hundred && is_crore) || (first_hundred && is_lakh)
 }
 
 fn parse_metric_numeric_string(raw: &str) -> Option<(f64, Option<f64>, bool, bool)> {
@@ -4420,54 +4950,34 @@ fn parse_metric_numeric_string(raw: &str) -> Option<(f64, Option<f64>, bool, boo
     if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_digit()) {
         return None;
     }
-    let mut s = trimmed;
-    let mut had_currency_prefix = false;
-    for prefix in ["INR", "inr", "Rs.", "rs.", "Rs", "rs", "₹"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim_start();
-            had_currency_prefix = true;
-            break;
-        }
-    }
+    let (s, had_currency_prefix) = strip_metric_currency_prefix(trimmed);
     if let Some(rest) = s.strip_suffix('%') {
-        let cleaned = rest.trim().replace(',', "");
-        if let Ok(v) = cleaned.parse::<f64>() {
-            if v.is_finite() {
-                return Some((v, None, true, had_currency_prefix));
-            }
+        if let Some(v) = parse_valid_comma_f64(rest) {
+            return Some((v, None, true, had_currency_prefix));
         }
     }
-    let cleaned_plain = s.replace(',', "");
-    if let Ok(v) = cleaned_plain.trim().parse::<f64>() {
-        if v.is_finite() {
-            return Some((v, None, false, had_currency_prefix));
-        }
+    if let Some(v) = parse_valid_comma_f64(s) {
+        return Some((v, None, false, had_currency_prefix));
     }
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() == 2 {
-        let num_str = parts[0].replace(',', "");
-        if let (Ok(v), Some(mult)) = (
-            num_str.parse::<f64>(),
+        if let (Some(v), Some(mult)) = (
+            parse_valid_comma_f64(parts[0]),
             try_unit_to_inr_multiplier(parts[1].trim_end_matches('.')),
         ) {
-            if v.is_finite() {
-                return Some((v, Some(mult), false, had_currency_prefix));
-            }
+            return Some((v, Some(mult), false, had_currency_prefix));
         }
     } else if parts.len() == 3 && is_compound_scale_pair(parts[1], parts[2]) {
-        let num_str = parts[0].replace(',', "");
         let compound_unit = format!(
             "{} {}",
             parts[1].trim_end_matches('.'),
             parts[2].trim_end_matches('.')
         );
-        if let (Ok(v), Some(mult)) = (
-            num_str.parse::<f64>(),
+        if let (Some(v), Some(mult)) = (
+            parse_valid_comma_f64(parts[0]),
             try_unit_to_inr_multiplier(&compound_unit),
         ) {
-            if v.is_finite() {
-                return Some((v, Some(mult), false, had_currency_prefix));
-            }
+            return Some((v, Some(mult), false, had_currency_prefix));
         }
     }
     None
@@ -4478,51 +4988,34 @@ fn immediate_following_unit(after: &str) -> (Option<f64>, bool) {
     if trimmed.starts_with('%') {
         return (None, true);
     }
-    let word_len = trimmed
-        .bytes()
-        .take_while(|b| b.is_ascii_alphabetic())
-        .count();
-    if word_len == 0 {
-        return (None, false);
+    // Recognize Indian thousand suffixes (`'000`, `’000`, `000s`, `('000)`) immediately following
+    // a numeric token (`VER-11`).
+    if has_trailing_thousand_suffix(after) {
+        return (Some(1_000.0), false);
     }
-    let word = &trimmed[..word_len];
-    // Reject if followed by alphanumeric/underscore (not a standalone unit word)
-    if trimmed
-        .as_bytes()
-        .get(word_len)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-    {
+    let Some((word, rest_after_word)) = take_scale_word(trimmed) else {
         return (None, false);
-    }
-    let low = word.to_ascii_lowercase();
+    };
+    let low = word.to_lowercase();
     if matches!(low.as_str(), "percent" | "percentage" | "pct") {
         return (None, true);
     }
     // Check two-word Indian compound fiscal scales (`lakh crore`, `thousand crore`, `hundred crore`,
-    // `hundred lakh`) BEFORE falling back to single-word scale multipliers (`VB2-AWD-H20`).
-    let after_w1 = trimmed[word_len..].trim_start_matches('.');
+    // `hundred lakh`, and Devanagari `लाख करोड़`, `हज़ार करोड़`, `सौ करोड़`, `सौ लाख`) BEFORE
+    // falling back to single-word scale multipliers (`VB2-AWD-H20`, `VER-11`).
+    let after_w1 = rest_after_word.trim_start_matches('.');
     let rest_w2 = after_w1.trim_start_matches([' ', '\t']);
     if rest_w2.len() < after_w1.len() {
-        let w2_len = rest_w2
-            .bytes()
-            .take_while(|b| b.is_ascii_alphabetic())
-            .count();
-        if w2_len > 0
-            && !rest_w2
-                .as_bytes()
-                .get(w2_len)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            let word2 = &rest_w2[..w2_len];
+        if let Some((word2, _)) = take_scale_word(rest_w2) {
             if is_compound_scale_pair(word, word2) {
-                let compound = format!("{low} {}", word2.to_ascii_lowercase());
+                let compound = format!("{word} {word2}");
                 if let Some(mult) = try_unit_to_inr_multiplier(&compound) {
                     return (Some(mult), false);
                 }
             }
         }
     }
-    if let Some(mult) = try_unit_to_inr_multiplier(&low) {
+    if let Some(mult) = try_unit_to_inr_multiplier(word) {
         return (Some(mult), false);
     }
     (None, false)
@@ -5854,8 +6347,9 @@ pub fn verify_cross_check_submission(
             ));
         } else {
             let mut any_entity_match = false;
+            let mut matched_row_entities: Vec<String> = Vec::new();
             for qr in quote_records {
-                let kept_hits: Vec<(usize, &Map<String, Value>)> = if !raw_entity.is_empty() {
+                let mut kept_hits: Vec<(usize, &Map<String, Value>)> = if !raw_entity.is_empty() {
                     qr.hits
                         .into_iter()
                         .filter(|(_, r)| row_matches_entity(raw_entity, r))
@@ -5871,8 +6365,57 @@ pub fn verify_cross_check_submission(
                     ));
                     continue;
                 }
+                if !matched_row_entities.is_empty() {
+                    let incompatible_example = kept_hits
+                        .iter()
+                        .filter_map(|(_, r)| {
+                            r.get("entity_name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .find(|r_ent| {
+                            matched_row_entities
+                                .iter()
+                                .any(|prev| !single_entity_name_matches(prev, r_ent))
+                        })
+                        .map(ToString::to_string);
+                    kept_hits.retain(|(_, r)| {
+                        let Some(r_ent) = r
+                            .get("entity_name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return true;
+                        };
+                        matched_row_entities
+                            .iter()
+                            .all(|prev| single_entity_name_matches(prev, r_ent))
+                    });
+                    if kept_hits.is_empty() {
+                        grounding_failed = true;
+                        errors.push(format!(
+                            "{where_str}.evidence_quotes[{}] cites an entity ({:?}) incompatible with earlier cited entity ({:?}).",
+                            qr.q_idx,
+                            incompatible_example.as_deref().unwrap_or(""),
+                            matched_row_entities.first().map(String::as_str).unwrap_or("")
+                        ));
+                        continue;
+                    }
+                }
                 any_entity_match = true;
                 for (r_idx, r_dict) in kept_hits {
+                    if let Some(r_ent) = r_dict
+                        .get("entity_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !matched_row_entities.iter().any(|e| e == r_ent) {
+                            matched_row_entities.push(r_ent.to_string());
+                        }
+                    }
                     let doc_key = cross_check_doc_key(&qr.doc_pair.0, &qr.doc_pair.1, &qr.rtid);
                     let source_row = if qr.paired {
                         (Some(r_idx), String::new(), 0usize)
@@ -5951,14 +6494,18 @@ pub fn verify_cross_check_submission(
                 if fval.abs() <= 1e-6 {
                     return true;
                 }
-                let eff_mult = inline_scale.or_else(|| col_name_inr_multiplier(mk));
+                let eff_mult = inline_scale
+                    .or_else(|| col_name_inr_multiplier(mk))
+                    .or_else(|| metric_key_scaled_monetary_multiplier(mk));
                 match eff_mult {
                     Some(mk_mult) => {
                         if !inr_pool.is_empty() {
                             let scaled = fval * mk_mult;
                             scaled.is_finite() && metric_grounded_in_pool(scaled, &inr_pool)
-                        } else if inline_scale.is_some() {
-                            // Inline scale word (e.g. "Rs 500 crore") requires explicit INR grounding.
+                        } else if inline_scale.is_some() || mk_mult > 1.0 {
+                            // Inline scale word (e.g. "Rs 500 crore") or scaled column suffix
+                            // (e.g. `_crore`, `_lakh_crore`) requires explicit INR grounding;
+                            // never discard `mk_mult` against unitless rows (`VER-05`).
                             false
                         } else {
                             metric_grounded_in_pool(fval, &unitless_mon_pool)
@@ -5990,8 +6537,10 @@ pub fn verify_cross_check_submission(
                             fval.abs() <= 1e-6 || metric_grounded_in_pool(fval, &general_pool)
                         } else {
                             let eff_inline = inline_scale.or_else(|| {
-                                (had_currency_prefix && col_name_inr_multiplier(mk).is_none())
-                                    .then_some(1.0)
+                                (had_currency_prefix
+                                    && col_name_inr_multiplier(mk).is_none()
+                                    && metric_key_scaled_monetary_multiplier(mk).is_none())
+                                .then_some(1.0)
                             });
                             check_scalar_metric(mk, fval, eff_inline)
                         };
@@ -7691,9 +8240,10 @@ mod tests {
             Some(100_000.0)
         );
         assert_eq!(
-            col_name_inr_multiplier("schools_2024_25_lakhs"),
+            col_name_inr_multiplier("schools_budget_2024_25_lakhs"),
             Some(100_000.0)
         );
+        assert_eq!(col_name_inr_multiplier("schools_2024_25_lakhs"), None);
         assert_eq!(col_name_inr_multiplier("cases_above_2000_rs"), None);
 
         // 2. End-to-end X1 submission with truthful `cases_paid_10_lakh` & `cases_paid_less_than_10_lakh`
@@ -8781,5 +9331,947 @@ mod tests {
                 "out-of-scope landing {bad_landing} must still be rejected on raw-only seed"
             );
         }
+    }
+
+    #[test]
+    fn ver04_reading_agreement_ignores_untrusted_reader_column_sums() {
+        // 1. Quorum bypass attempt: Reader 1 sums to 1060, Reader 2 drops row 4 (sum 60, 3/4 rows),
+        //    and both submit fabricated matching `column_sums: {"amount": 100.0}` alongside GT.
+        let r1 = json!({
+            "printed_grand_total": {"amount": 100.0},
+            "column_sums": {"amount": 100.0},
+            "rows": [
+                {"page": 1, "label": "Row Alpha", "amount": 10.0, "verbatim_quote": "Row Alpha 10"},
+                {"page": 1, "label": "Row Beta", "amount": 20.0, "verbatim_quote": "Row Beta 20"},
+                {"page": 1, "label": "Row Gamma", "amount": 30.0, "verbatim_quote": "Row Gamma 30"},
+                {"page": 1, "label": "Row Delta", "amount": 1000.0, "verbatim_quote": "Row Delta 1000"}
+            ]
+        });
+        let r2 = json!({
+            "printed_grand_total": {"amount": 100.0},
+            "column_sums": {"amount": 100.0},
+            "rows": [
+                {"page": 1, "label": "Row Alpha", "amount": 10.0, "verbatim_quote": "Row Alpha 10"},
+                {"page": 1, "label": "Row Beta", "amount": 20.0, "verbatim_quote": "Row Beta 20"},
+                {"page": 1, "label": "Row Gamma", "amount": 30.0, "verbatim_quote": "Row Gamma 30"}
+            ]
+        });
+        let res_bypass = verify_generalized_reading_agreement(
+            &r1,
+            &r2,
+            &json!({"document_type": "audit_table", "expected_grand_total": {"amount": 100.0}}),
+        );
+        assert!(
+            !res_bypass.accepted,
+            "VER-04: untrusted r1/r2 column_sums must not mask a 1060 vs 60 derived sum divergence"
+        );
+
+        // 2. Quorum DoS attempt: identical row extractions where only Reader 1 emits an arbitrary
+        //    `column_sums` field must STILL agree using derived sums.
+        let r1_dos = json!({
+            "column_sums": {"amount": 999_999.0},
+            "rows": [
+                {"page": 1, "label": "Row Alpha", "amount": 10.0, "verbatim_quote": "Row Alpha 10"},
+                {"page": 1, "label": "Row Beta", "amount": 20.0, "verbatim_quote": "Row Beta 20"}
+            ]
+        });
+        let r2_dos = json!({
+            "rows": [
+                {"page": 1, "label": "Row Alpha", "amount": 10.0, "verbatim_quote": "Row Alpha 10"},
+                {"page": 1, "label": "Row Beta", "amount": 20.0, "verbatim_quote": "Row Beta 20"}
+            ]
+        });
+        let res_dos = verify_generalized_reading_agreement(
+            &r1_dos,
+            &r2_dos,
+            &json!({"document_type": "audit_table"}),
+        );
+        assert!(
+            res_dos.accepted,
+            "VER-04: stray r1.column_sums must not sabotage identical row extractions: {:?}",
+            res_dos.errors
+        );
+    }
+
+    #[test]
+    fn ver05_monetary_isolation_non_monetary_projects_scaled_counts_and_unitless_mk_mult() {
+        // 1. All 5 production projects' non-monetary columns must be excluded from monetary pools.
+        for non_mon in [
+            "total_electors",
+            "general_electors_total",
+            "nri_electors_total",
+            "service_electors_total",
+            "total_population",
+            "required_or_sanctioned",
+            "shortfall_or_pending",
+            "sanctioned_or_total",
+            "actual_or_on_roll",
+            "sanctioned_or_planned",
+            "total_assessed",
+            "available_or_working",
+            "in_position_or_regular",
+            "vacant_or_temporary",
+            "persondays_actual",
+            "mandays_sanctioned",
+        ] {
+            assert!(
+                !is_explicit_monetary_col(non_mon),
+                "VER-05 must exclude production non-monetary column {non_mon:?}"
+            );
+        }
+
+        // 2. Pure magnitude suffixes on non-monetary columns must NOT enter INR pools.
+        for scaled_non_mon in [
+            "quantity_thousand",
+            "tonnes_lakh",
+            "count_crore",
+            "beneficiaries_lakh",
+            "beneficiaries_crore",
+            "voters_crore",
+            "students_lakhs",
+            "schools_2024_25_lakhs",
+            "electors_lakh",
+            "population_million",
+            "persondays_lakh",
+            "production_thousand",
+            "output_lakh",
+            "passengers_crore",
+            "coal_lakh",
+            "ore_thousand",
+            "total_cases_lakh",
+            "pending_cases_lakh",
+            "planned_houses_lakh",
+            "total_works_lakh",
+            "total_projects_lakh",
+            "doctors_shortfall_thousand",
+        ] {
+            assert_eq!(
+                col_name_inr_multiplier(scaled_non_mon),
+                None,
+                "VER-05 col_name_inr_multiplier must reject {scaled_non_mon:?}"
+            );
+            assert!(
+                !is_explicit_monetary_col(scaled_non_mon),
+                "VER-05 is_explicit_monetary_col must reject {scaled_non_mon:?}"
+            );
+        }
+        // Explicit currency, strong monetary, and financial-stem columns with scope/status
+        // modifiers still resolve to their exact INR multipliers (`VER-05`/`VER-06`).
+        for (mon_col, expected_mult) in [
+            ("schools_budget_2024_25_lakhs", 100_000.0),
+            ("project_cost_crore", 10_000_000.0),
+            ("value_rs_000", 1_000.0),
+            ("contract_value_crore", 10_000_000.0),
+            ("tender_value_lakh", 100_000.0),
+            ("scheme_allocation_crore", 10_000_000.0),
+            ("audit_loss_crore", 10_000_000.0),
+            ("pending_dues_crore", 10_000_000.0),
+            ("available_balance_crore", 10_000_000.0),
+            ("project_shortfall_crore", 10_000_000.0),
+            ("pending_shortfall_lakh_crore", 1_000_000_000_000.0),
+        ] {
+            assert_eq!(
+                col_name_inr_multiplier(mon_col),
+                Some(expected_mult),
+                "VER-05/VER-06 col_name_inr_multiplier must accept {mon_col:?}"
+            );
+            assert!(
+                is_explicit_monetary_col(mon_col),
+                "VER-05/VER-06 is_explicit_monetary_col must accept {mon_col:?}"
+            );
+        }
+
+        // 3. ECI voter row must NOT ground monetary_exposure_inr or scaled anomaly_metrics.
+        let eci_reading = json!({
+            "reading_task_id": "r-eci",
+            "document_sha256": SHA_A,
+            "source_url": "https://eci.gov.in/report.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "North Goa",
+                "label": "Mandrem Segment",
+                "total_electors": 250_000,
+                "verbatim_quote": "North Goa Mandrem Segment 250000"
+            }]
+        });
+        let eci_exploit = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "North Goa electorate variation observation",
+                "summary": "North Goa published record shows 250000 total electors.",
+                "severity": "medium",
+                "entity_name": "North Goa",
+                "monetary_exposure_inr": 250_000,
+                "anomaly_metrics": {"total_electors": 250_000},
+                "benign_explanations": [
+                    "Demographic migration between urban and coastal constituencies.",
+                    "Delimitation freeze under Article 82 pending census."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-eci",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "North Goa Mandrem Segment 250000"
+                }]
+            }]
+        });
+        assert!(
+            !verify_cross_check_submission(
+                &eci_exploit,
+                std::slice::from_ref(&eci_reading),
+                &json!({})
+            )
+            .accepted,
+            "VER-05 must reject monetary_exposure_inr grounded on total_electors"
+        );
+
+        let mut eci_scaled_exploit = eci_exploit;
+        eci_scaled_exploit["findings"][0]["monetary_exposure_inr"] = json!(0);
+        for scaled_metric_key in [
+            "shortfall_lakh_crore",
+            "pending_shortfall_lakh_crore",
+            "cases_shortfall_lakh_crore",
+        ] {
+            let mut attempt = eci_scaled_exploit.clone();
+            attempt["findings"][0]["anomaly_metrics"] = json!({scaled_metric_key: 250_000.0});
+            assert!(
+                !verify_cross_check_submission(
+                    &attempt,
+                    std::slice::from_ref(&eci_reading),
+                    &json!({})
+                )
+                .accepted,
+                "VER-05 must reject {scaled_metric_key:?} grounded on unitless ECI row"
+            );
+        }
+
+        // 4. Unitless monetary row must NOT accept 10^12x inflation via `budget_lakh_crore`.
+        let unitless_budget = json!({
+            "reading_task_id": "r-unitless",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/report.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Goa PWD",
+                "label": "Bridge Maintenance",
+                "budget": 5000,
+                "verbatim_quote": "Goa PWD Bridge Maintenance 5000"
+            }]
+        });
+        let inflated_unitless = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Goa PWD bridge maintenance budget observation",
+                "summary": "Goa PWD published table lists budget figure 5000 for Bridge Maintenance.",
+                "severity": "medium",
+                "entity_name": "Goa PWD",
+                "monetary_exposure_inr": 0,
+                "anomaly_metrics": {"budget_lakh_crore": 5000.0},
+                "benign_explanations": [
+                    "Minor routine maintenance allocation for bridge joints.",
+                    "Reappropriation pending state finance clearance."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-unitless",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Goa PWD Bridge Maintenance 5000"
+                }]
+            }]
+        });
+        assert!(
+            !verify_cross_check_submission(
+                &inflated_unitless,
+                std::slice::from_ref(&unitless_budget),
+                &json!({})
+            )
+            .accepted,
+            "VER-05 must reject budget_lakh_crore on a unitless budget row"
+        );
+
+        let mut exact_rupee_unitless = inflated_unitless;
+        exact_rupee_unitless["findings"][0]["anomaly_metrics"] = json!({"budget_inr": 5000.0});
+        let res_exact_unitless =
+            verify_cross_check_submission(&exact_rupee_unitless, &[unitless_budget], &json!({}));
+        assert!(
+            res_exact_unitless.accepted,
+            "VER-05 mk_mult==1.0 (budget_inr) on unitless monetary row remains valid: {:?}",
+            res_exact_unitless.errors
+        );
+
+        // 5. Mineral tonnage `quantity_thousand` must NOT ground `monetary_exposure_inr`.
+        let mineral_reading = json!({
+            "reading_task_id": "r-min",
+            "document_sha256": SHA_A,
+            "source_url": "https://ibm.gov.in/yearbook.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Odisha Bauxite",
+                "label": "Bauxite Output",
+                "quantity_thousand": 22786,
+                "verbatim_quote": "Odisha Bauxite Output 22786"
+            }]
+        });
+        let mineral_exploit = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Odisha Bauxite output variance observation",
+                "summary": "Odisha Bauxite output reported as 22786 thousand tonnes.",
+                "severity": "medium",
+                "entity_name": "Odisha Bauxite",
+                "monetary_exposure_inr": 22_786_000.0,
+                "anomaly_metrics": {"quantity_thousand": 22786},
+                "benign_explanations": [
+                    "Seasonal monsoon mining suspension across eastern mines.",
+                    "Captive refinery inventory build-up during quarter."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-min",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Odisha Bauxite Output 22786"
+                }]
+            }]
+        });
+        assert!(
+            !verify_cross_check_submission(&mineral_exploit, &[mineral_reading], &json!({}))
+                .accepted,
+            "VER-05 must reject monetary_exposure_inr derived from quantity_thousand tonnage"
+        );
+
+        // 6. Standard financial columns with scope/status modifiers (`contract_value_crore`)
+        //    must still populate `inr_pool` and ground legitimate X1 findings (`VER-05`/`VER-06`).
+        let contract_reading = json!({
+            "reading_task_id": "r-contract",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/works.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Karnataka Highways Corp",
+                "label": "Package IV Widening",
+                "contract_value_crore": 5.0,
+                "verbatim_quote": "Karnataka Highways Corp Package IV Widening 5.0 crore"
+            }]
+        });
+        let contract_valid = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Karnataka Highways Corp Rs 5 crore contract variation",
+                "summary": "Karnataka Highways Corp reported Rs 5 crore contract value for Package IV Widening.",
+                "severity": "medium",
+                "entity_name": "Karnataka Highways Corp",
+                "monetary_exposure_inr": 50_000_000.0,
+                "anomaly_metrics": {"contract_value_crore": 5.0},
+                "benign_explanations": [
+                    "Utility shifting and right-of-way compensation adjustments.",
+                    "Price escalation clause linked to wholesale bitumen index."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-contract",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Karnataka Highways Corp Package IV Widening 5.0 crore"
+                }]
+            }]
+        });
+        let res_contract =
+            verify_cross_check_submission(&contract_valid, &[contract_reading], &json!({}));
+        assert!(
+            res_contract.accepted,
+            "VER-05/VER-06 contract_value_crore must populate inr_pool: {:?}",
+            res_contract.errors
+        );
+    }
+
+    #[test]
+    fn ver06_reading_agreement_rejects_conflicting_unit_on_non_amount_printed_schema() {
+        let ctx = json!({
+            "document_type": "audit_report",
+            "required_fields": ["label", "entity_name", "be", "actual"],
+            "numeric_fields": ["be", "actual"]
+        });
+        let r1 = json!({
+            "rows": [{
+                "page": 1,
+                "entity_name": "Kerala Board",
+                "label": "Road Scheme",
+                "be": 50.0,
+                "actual": 20.0,
+                "unit": "crore",
+                "verbatim_quote": "Kerala Board Road Scheme 50.0 20.0"
+            }]
+        });
+        let r2_lakh = json!({
+            "rows": [{
+                "page": 1,
+                "entity_name": "Kerala Board",
+                "label": "Road Scheme",
+                "be": 50.0,
+                "actual": 20.0,
+                "unit": "lakh",
+                "verbatim_quote": "Kerala Board Road Scheme 50.0 20.0"
+            }]
+        });
+        assert!(
+            !verify_generalized_reading_agreement(&r1, &r2_lakh, &ctx).accepted,
+            "VER-06 must reject crore vs lakh unit disagreement on be/actual schema"
+        );
+
+        let mut r2_rupees = r2_lakh.clone();
+        r2_rupees["rows"][0]["unit"] = json!("rupees");
+        assert!(
+            !verify_generalized_reading_agreement(&r1, &r2_rupees, &ctx).accepted,
+            "VER-06 must reject crore vs rupees unit disagreement on be/actual schema"
+        );
+
+        let r2_missing_unit = json!({
+            "rows": [{
+                "page": 1,
+                "entity_name": "Kerala Board",
+                "label": "Road Scheme",
+                "be": 50.0,
+                "actual": 20.0,
+                "verbatim_quote": "Kerala Board Road Scheme 50.0 20.0"
+            }]
+        });
+        assert!(
+            !verify_generalized_reading_agreement(&r1, &r2_missing_unit, &ctx).accepted,
+            "VER-06 must reject one-sided missing unit on a monetary schema"
+        );
+
+        let mut r2_same = r2_lakh;
+        r2_same["rows"][0]["unit"] = json!("Cr");
+        let res_ok = verify_generalized_reading_agreement(&r1, &r2_same, &ctx);
+        assert!(
+            res_ok.accepted,
+            "VER-06 matching crore/Cr unit must pass: {:?}",
+            res_ok.errors
+        );
+    }
+
+    #[test]
+    fn ver07_entity_matching_rejects_single_letter_qualifiers_and_generic_cross_entity_bridges() {
+        // 1. Single-letter qualifiers must never collide via Levenshtein-1.
+        for (a, b) in [
+            ("Scheme A", "Scheme B"),
+            ("Package A", "Package B"),
+            ("District A", "District B"),
+            ("Division A", "Division B"),
+            ("Sector A", "Sector B"),
+            ("Block A", "Block B"),
+            ("Corridor A", "Corridor B"),
+            ("District A", "District"),
+        ] {
+            assert!(
+                !single_entity_name_matches(a, b),
+                "VER-07 must reject conflicting single-letter qualifier: {a:?} vs {b:?}"
+            );
+        }
+
+        // 2. Generic institutional tokens must not match unrelated city/agency names.
+        for (generic, specific) in [
+            ("Municipal", "Chennai Municipal Water Board"),
+            ("Municipal", "Jaipur Municipal Power Utility"),
+            ("Municipal Water", "Chennai Municipal Water Board"),
+            ("District", "Jaipur District Hospital"),
+            ("Public Works", "Assam Public Works Department"),
+            ("Health Department", "Kerala Health Department"),
+            (
+                "Assam Public Works Department",
+                "Public Works Department (Roads)",
+            ),
+        ] {
+            assert!(
+                !single_entity_name_matches(generic, specific),
+                "VER-07 must reject generic entity bridge: {generic:?} vs {specific:?}"
+            );
+        }
+
+        // Legitimate proper-noun and sector ministry/department variants still pass.
+        assert!(single_entity_name_matches("Chhatisgarh", "Chhattisgarh"));
+        assert!(single_entity_name_matches("Tamil Nadu", "Tamilnadu"));
+        assert!(single_entity_name_matches(
+            "Chennai",
+            "Chennai Municipal Water Board"
+        ));
+        assert!(single_entity_name_matches(
+            "State Health Dept",
+            "State Health Department"
+        ));
+        for (a, b) in [
+            (
+                "Ministry of Health",
+                "Ministry of Health and Family Welfare",
+            ),
+            ("Department of Education", "Department of School Education"),
+            ("National Health Mission", "National Rural Health Mission"),
+            ("Public Works Department", "Public Works Department (Roads)"),
+        ] {
+            assert!(
+                single_entity_name_matches(a, b),
+                "VER-07 must allow legitimate ministry/department variant: {a:?} vs {b:?}"
+            );
+            assert!(
+                single_entity_name_matches(b, a),
+                "VER-07 must allow symmetric ministry/department variant: {b:?} vs {a:?}"
+            );
+        }
+
+        // 3. End-to-end X1 cross-entity exposure inflation via generic "Municipal" must fail.
+        let r1 = json!({
+            "reading_task_id": "r-chennai",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/tn.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Chennai Municipal Water Board",
+                "label": "Water Supply Package",
+                "amount_printed": 50.0,
+                "unit": "crore",
+                "amount_inr": 500_000_000.0,
+                "verbatim_quote": "Chennai Municipal Water Board Water Supply Package 50.0 crore"
+            }]
+        });
+        let r2 = json!({
+            "reading_task_id": "r-jaipur",
+            "document_sha256": "c".repeat(64),
+            "source_url": "https://cag.gov.in/rj.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Jaipur Municipal Power Utility",
+                "label": "Power Feeder Package",
+                "amount_printed": 70.0,
+                "unit": "crore",
+                "amount_inr": 700_000_000.0,
+                "verbatim_quote": "Jaipur Municipal Power Utility Power Feeder Package 70.0 crore"
+            }]
+        });
+        let bridge_exploit = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Municipal Rs 120 crore cross-utility variance",
+                "summary": "Municipal audit tables record Rs 50 crore and Rs 70 crore totalling Rs 120 crore.",
+                "severity": "high",
+                "entity_name": "Municipal",
+                "monetary_exposure_inr": 1_200_000_000.0,
+                "anomaly_metrics": {"amount_crore": 120.0},
+                "benign_explanations": [
+                    "Separate municipal capital works across urban bodies.",
+                    "Phased reimbursement under urban development schemes."
+                ],
+                "evidence_quotes": [
+                    {
+                        "reading_task_id": "r-chennai",
+                        "document_sha256": SHA_A,
+                        "page": 1,
+                        "verbatim_quote": "Chennai Municipal Water Board Water Supply Package 50.0 crore"
+                    },
+                    {
+                        "reading_task_id": "r-jaipur",
+                        "document_sha256": "c".repeat(64),
+                        "page": 1,
+                        "verbatim_quote": "Jaipur Municipal Power Utility Power Feeder Package 70.0 crore"
+                    }
+                ]
+            }]
+        });
+        assert!(
+            !verify_cross_check_submission(&bridge_exploit, &[r1, r2], &json!({})).accepted,
+            "VER-07 must reject cross-city exposure aggregation via generic 'Municipal'"
+        );
+    }
+
+    #[test]
+    fn ver10_large_table_same_page_matching_never_evicted_by_other_pages() {
+        // 1. 200-row multi-page table (10 rows/page across 20 pages) where Reader 1 uses
+        //    "Procurement Tender {i}" and Reader 2 uses "Tender {i}", sharing common tokens
+        //    across pages that previously evicted same-page candidates in global top-64.
+        let mut r1_rows = Vec::with_capacity(200);
+        let mut r2_rows = Vec::with_capacity(200);
+        for i in 0..200usize {
+            let page = (i / 10) + 1;
+            let amt = 10.0 + (i as f64);
+            r1_rows.push(json!({
+                "page": page,
+                "entity_name": "Karnataka Drug Logistics Society",
+                "label": format!("Procurement Tender Item {:03}", i),
+                "amount_printed": amt,
+                "unit": "crore",
+                "verbatim_quote": format!("Karnataka Drug Logistics Society Tender Item {:03} {:.1} crore", i, amt)
+            }));
+            r2_rows.push(json!({
+                "page": page,
+                "entity_name": "Karnataka Drug Logistics Society",
+                "label": format!("Tender Item {:03}", i),
+                "amount_printed": amt,
+                "unit": "crore",
+                "verbatim_quote": format!("Karnataka Drug Logistics Society Tender Item {:03} {:.1} crore", i, amt)
+            }));
+        }
+        let ctx = json!({
+            "document_type": "cag_procurement",
+            "required_fields": ["label", "entity_name", "amount_printed", "unit"],
+            "numeric_fields": ["amount_printed"]
+        });
+        let res_multi = verify_generalized_reading_agreement(
+            &json!({"rows": r1_rows}),
+            &json!({"rows": r2_rows}),
+            &ctx,
+        );
+        assert!(
+            res_multi.accepted,
+            "VER-10 200-row multi-page table must achieve 100% same-page quorum: {:?}",
+            res_multi.errors
+        );
+        assert_eq!(res_multi.meta["consistent_rows"], json!(200));
+
+        // 2. Single-page 150-row table where >128 rows share agency tokens and a row has a
+        //    1-char spelling variant ("Chhatisgarh" vs "Chhattisgarh").
+        let mut s1_rows = Vec::with_capacity(150);
+        let mut s2_rows = Vec::with_capacity(150);
+        for i in 0..149usize {
+            let count = 100 + i;
+            s1_rows.push(json!({
+                "page": 1,
+                "entity_name": format!("State Agency Unit {:03}", i),
+                "label": format!("State Agency Unit {:03}", i),
+                "cases": count,
+                "verbatim_quote": format!("State Agency Unit {:03} {count}", i)
+            }));
+            s2_rows.push(json!({
+                "page": 1,
+                "entity_name": format!("State Agency Unit {:03}", i),
+                "label": format!("State Agency Unit {:03}", i),
+                "cases": count,
+                "verbatim_quote": format!("State Agency Unit {:03} {count}", i)
+            }));
+        }
+        s1_rows.push(json!({
+            "page": 1,
+            "entity_name": "Chhatisgarh",
+            "label": "Chhatisgarh",
+            "cases": 777,
+            "verbatim_quote": "Chhatisgarh 777"
+        }));
+        s2_rows.push(json!({
+            "page": 1,
+            "entity_name": "Chhattisgarh",
+            "label": "Chhattisgarh",
+            "cases": 777,
+            "verbatim_quote": "Chhattisgarh 777"
+        }));
+        let res_single = verify_generalized_reading_agreement(
+            &json!({"rows": s1_rows}),
+            &json!({"rows": s2_rows}),
+            &json!({"document_type": "state_summary", "required_fields": ["label", "entity_name", "cases"], "numeric_fields": ["cases"]}),
+        );
+        assert!(
+            res_single.accepted,
+            "VER-10 150-row single-page table with Chhatisgarh/Chhattisgarh variant must pass: {:?}",
+            res_single.errors
+        );
+        assert_eq!(res_single.meta["consistent_rows"], json!(150));
+    }
+
+    #[test]
+    fn ver11_x1_devanagari_thousand_scales_and_comma_grouping_validation() {
+        // 1. Comma grouping validation rejects malformed tuples.
+        assert_eq!(strict_exposure_value(&json!("100,60,40")), None);
+        assert_eq!(parse_metric_numeric_string("100,60,40"), None);
+        assert_eq!(strict_exposure_value(&json!("1,00,000")), Some(100_000.0));
+        assert_eq!(
+            parse_metric_numeric_string("RS. 50 crore"),
+            Some((50.0, Some(10_000_000.0), false, true))
+        );
+        assert_eq!(
+            parse_metric_numeric_string("5 सौ करोड़"),
+            Some((5.0, Some(1_000_000_000.0), false, false))
+        );
+        assert_eq!(immediate_following_unit(" '000"), (Some(1_000.0), false));
+        assert_eq!(
+            immediate_following_unit(" करोड़"),
+            (Some(10_000_000.0), false)
+        );
+        assert_eq!(
+            immediate_following_unit(" सौ करोड़"),
+            (Some(1_000_000_000.0), false)
+        );
+        assert_eq!(
+            immediate_following_unit(" लाख करोड़"),
+            (Some(1_000_000_000_000.0), false)
+        );
+
+        // 2. 1,000x / 10^7x bypass against a ₹50 rupee row MUST be rejected.
+        let rupee_reading = json!({
+            "reading_task_id": "r-rupee",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/fee.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Goa Transport",
+                "label": "Permit Fee",
+                "amount_printed": 50.0,
+                "unit": "rupees",
+                "amount_inr": 50.0,
+                "verbatim_quote": "Goa Transport Permit Fee Rs. 50"
+            }]
+        });
+        for bad_note in ["Loss of Rs. 50 '000", "Loss of Rs. 50 करोड़"] {
+            let sub = json!({
+                "outcome": "finding",
+                "findings": [{
+                    "title": "Goa Transport permit fee observation",
+                    "summary": "Goa Transport record shows Rs. 50 permit fee.",
+                    "severity": "low",
+                    "entity_name": "Goa Transport",
+                    "monetary_exposure_inr": 50.0,
+                    "anomaly_metrics": {"amount_inr": 50.0, "loss_note": bad_note},
+                    "benign_explanations": [
+                        "Standard statutory permit fee revision pending notification.",
+                        "Rounding difference in monthly transport register."
+                    ],
+                    "evidence_quotes": [{
+                        "reading_task_id": "r-rupee",
+                        "document_sha256": SHA_A,
+                        "page": 1,
+                        "verbatim_quote": "Goa Transport Permit Fee Rs. 50"
+                    }]
+                }]
+            });
+            assert!(
+                !verify_cross_check_submission(
+                    &sub,
+                    std::slice::from_ref(&rupee_reading),
+                    &json!({})
+                )
+                .accepted,
+                "VER-11 must reject {bad_note:?} against a Rs. 50 rupee row"
+            );
+        }
+
+        // 3. Legitimate Rs. '000 and Hindi करोड़ notes against properly scaled rows MUST pass.
+        let k_reading = json!({
+            "reading_task_id": "r-k",
+            "document_sha256": SHA_A,
+            "source_url": "https://ibm.gov.in/minerals.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Odisha Minerals",
+                "label": "Ore Value",
+                "amount_printed": 50.0,
+                "unit": "Rs. '000",
+                "amount_inr": 50_000.0,
+                "verbatim_quote": "Odisha Minerals Ore Value 50"
+            }]
+        });
+        let valid_k = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Odisha Minerals ore value observation",
+                "summary": "Odisha Minerals reports ore value of Rs. 50 '000 in published yearbook.",
+                "severity": "medium",
+                "entity_name": "Odisha Minerals",
+                "monetary_exposure_inr": 50_000.0,
+                "anomaly_metrics": {"amount_inr": 50_000.0, "value_note": "Value of Rs. 50 '000"},
+                "benign_explanations": [
+                    "Grade-wise pithead price fluctuation during reporting year.",
+                    "Provisional valuation prior to final royalty assessment."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-k",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Odisha Minerals Ore Value 50"
+                }]
+            }]
+        });
+        let res_k = verify_cross_check_submission(&valid_k, &[k_reading], &json!({}));
+        assert!(
+            res_k.accepted,
+            "VER-11 legitimate Rs. 50 '000 note must pass: {:?}",
+            res_k.errors
+        );
+
+        let hi_reading = json!({
+            "reading_task_id": "r-hi",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/hindi.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Rajasthan Irrigation",
+                "label": "Canal Outlay",
+                "amount_printed": 50.0,
+                "unit": "करोड़",
+                "amount_inr": 500_000_000.0,
+                "verbatim_quote": "Rajasthan Irrigation Canal Outlay 50 करोड़"
+            }]
+        });
+        let valid_hi = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Rajasthan Irrigation canal outlay observation",
+                "summary": "Rajasthan Irrigation published report lists Rs. 50 crore canal outlay.",
+                "severity": "medium",
+                "entity_name": "Rajasthan Irrigation",
+                "monetary_exposure_inr": 500_000_000.0,
+                "anomaly_metrics": {"amount_inr": 500_000_000.0, "outlay_note": "Outlay of Rs. 50 करोड़"},
+                "benign_explanations": [
+                    "Phased multi-year irrigation canal lining disbursements.",
+                    "Land acquisition clearances awaited in command area."
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-hi",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Rajasthan Irrigation Canal Outlay 50 करोड़"
+                }]
+            }]
+        });
+        let res_hi = verify_cross_check_submission(&valid_hi, &[hi_reading], &json!({}));
+        assert!(
+            res_hi.accepted,
+            "VER-11 legitimate Hindi Rs. 50 करोड़ note must pass: {:?}",
+            res_hi.errors
+        );
+    }
+
+    #[test]
+    fn ver14_benign_explanations_preserves_indic_scripts() {
+        let reading = json!({
+            "reading_task_id": "r-hi-benign",
+            "document_sha256": SHA_A,
+            "source_url": "https://cag.gov.in/report.pdf",
+            "rows": [{
+                "page": 1,
+                "entity_name": "Bhopal Transit",
+                "label": "Bus Outlay",
+                "amount_printed": 10.0,
+                "unit": "crore",
+                "amount_inr": 100_000_000.0,
+                "verbatim_quote": "Bhopal Transit Bus Outlay Rs. 10 crore"
+            }]
+        });
+        let distinct_hi = json!({
+            "outcome": "finding",
+            "findings": [{
+                "title": "Bhopal Transit Rs 10 crore outlay observation",
+                "summary": "Bhopal Transit published record shows Rs 10 crore outlay.",
+                "severity": "medium",
+                "entity_name": "Bhopal Transit",
+                "monetary_exposure_inr": 100_000_000.0,
+                "anomaly_metrics": {"amount_crore": 10.0},
+                "benign_explanations": [
+                    "वित्तीय वर्ष 2024 में चरणबद्ध भुगतान की प्रक्रिया जारी है।",
+                    "वर्ष 2024 के लिए उपयोगिता प्रमाणपत्र सत्यापन हेतु लंबित हैं।"
+                ],
+                "evidence_quotes": [{
+                    "reading_task_id": "r-hi-benign",
+                    "document_sha256": SHA_A,
+                    "page": 1,
+                    "verbatim_quote": "Bhopal Transit Bus Outlay Rs. 10 crore"
+                }]
+            }]
+        });
+        let res_ok =
+            verify_cross_check_submission(&distinct_hi, std::slice::from_ref(&reading), &json!({}));
+        assert!(
+            res_ok.accepted,
+            "VER-14 distinct Hindi benign_explanations sharing year '2024' must pass: {:?}",
+            res_ok.errors
+        );
+
+        let mut dup_hi = distinct_hi;
+        dup_hi["findings"][0]["benign_explanations"] = json!([
+            "वित्तीय वर्ष 2024 में चरणबद्ध भुगतान की प्रक्रिया जारी है।",
+            "वित्तीय वर्ष 2024 में चरणबद्ध भुगतान की प्रक्रिया जारी है!"
+        ]);
+        let res_dup = verify_cross_check_submission(&dup_hi, &[reading], &json!({}));
+        assert!(
+            !res_dup.accepted,
+            "VER-14 duplicate Hindi benign_explanations must still be rejected"
+        );
+        assert_eq!(
+            res_dup.checks.get("benign_explanations"),
+            Some(&json!("fail"))
+        );
+    }
+
+    #[test]
+    fn ver15_verbatim_quote_asymmetric_omission_and_scale_percent_parity() {
+        // 1. One-sided omitted verbatim_quote strips uncorroborated quote instead of rejecting row.
+        let r1_no_quote = json!({
+            "rows": [{
+                "page": 1,
+                "label": "District Alpha",
+                "cases": 12
+            }]
+        });
+        let r2_with_quote = json!({
+            "rows": [{
+                "page": 1,
+                "label": "District Alpha",
+                "cases": 12,
+                "verbatim_quote": "District Alpha recorded 12 pending cases"
+            }]
+        });
+        let res_omit =
+            verify_generalized_reading_agreement(&r1_no_quote, &r2_with_quote, &json!({}));
+        assert!(
+            res_omit.accepted,
+            "VER-15 one-sided omitted verbatim_quote should strip quote cleanly: {:?}",
+            res_omit.errors
+        );
+        assert!(
+            res_omit.sanitized["corroborated_rows"][0]
+                .as_object()
+                .expect("row obj")
+                .get("verbatim_quote")
+                .is_none(),
+            "VER-15 uncorroborated one-sided verbatim_quote must be stripped from corroborated_rows"
+        );
+
+        // 2. Divergent currency scales in verbatim_quote ("50 crore" vs "50 lakh") must fail.
+        let r1_cr = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "amount": 50.0,
+                "verbatim_quote": "Scheme Alpha 50 crore"
+            }]
+        });
+        let r2_lakh = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "amount": 50.0,
+                "verbatim_quote": "Scheme Alpha 50 lakh"
+            }]
+        });
+        assert!(
+            !verify_generalized_reading_agreement(&r1_cr, &r2_lakh, &json!({})).accepted,
+            "VER-15 must reject 50 crore vs 50 lakh scale divergence in verbatim_quote"
+        );
+
+        // 3. Percent vs non-percent divergence in verbatim_quote ("50" vs "50%") must fail.
+        let r1_plain = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "value": 50.0,
+                "verbatim_quote": "Scheme Alpha 50"
+            }]
+        });
+        let r2_pct = json!({
+            "rows": [{
+                "page": 1,
+                "label": "Scheme Alpha",
+                "value": 50.0,
+                "verbatim_quote": "Scheme Alpha 50%"
+            }]
+        });
+        assert!(
+            !verify_generalized_reading_agreement(&r1_plain, &r2_pct, &json!({})).accepted,
+            "VER-15 must reject plain '50' vs percent '50%' divergence in verbatim_quote"
+        );
     }
 }

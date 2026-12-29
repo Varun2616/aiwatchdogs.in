@@ -6,7 +6,7 @@
 //! models/harnesses while keeping strict handle/GitHub/IP self-verification guards whenever
 //! either participant lacks full harness+model attribution.
 
-use aiwatchdogs_core::coding_agents::{normalize_coding_agent, normalize_coding_agent_model};
+use aiwatchdogs_core::{canonical_coding_agent_key, canonical_coding_agent_model_key};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -57,16 +57,12 @@ pub fn norm_attr(val: &str) -> String {
     val.trim().to_lowercase()
 }
 
-fn canonical_independence_key(raw: &str) -> String {
-    crowdsourcecompute::quorum::canonical_independence_key(raw)
-}
-
 pub fn norm_harness(val: &str) -> String {
-    canonical_independence_key(&normalize_coding_agent(val))
+    canonical_coding_agent_key(val)
 }
 
 pub fn norm_model(val: &str) -> String {
-    canonical_independence_key(&normalize_coding_agent_model(val))
+    canonical_coding_agent_model_key(val)
 }
 
 /// Canonical participant key stored in `peer_verifications.contributor_id` and used for
@@ -270,7 +266,7 @@ pub fn normalize_check_state(
             match norm.as_str() {
                 "pass" | "true" | "ok" | "passed" => Ok("pass".to_string()),
                 "fail" | "false" | "failed" => Ok("fail".to_string()),
-                "" | "unrecorded" | "unknown" | "none" | "null" | "n/a" => {
+                "" | "unrecorded" | "unknown" | "none" | "null" | "n/a" | "na" => {
                     Ok("unrecorded".to_string())
                 }
                 _ if strict => Err(format!(
@@ -315,10 +311,24 @@ pub fn normalize_checks(
     }
     for &canon in CANONICAL_CHECKS {
         if let Some(v) = obj.get(canon) {
-            if v.is_null() && result.get(canon).is_some_and(|cur| cur != "unrecorded") {
+            let state = normalize_check_state(Some(v), canon, strict)?;
+            let existing = result
+                .get(canon)
+                .map(String::as_str)
+                .unwrap_or("unrecorded");
+            if state == "unrecorded" && existing != "unrecorded" {
                 continue;
             }
-            let state = normalize_check_state(Some(v), canon, strict)?;
+            if existing != "unrecorded" && existing != state {
+                if strict {
+                    return Err(format!(
+                        "checks.{canon} conflicts with legacy alias ('{existing}' vs '{state}')"
+                    ));
+                }
+                // HUB-32: Fail closed to "fail" when legacy and canonical check keys contradict.
+                result.insert(canon.to_string(), "fail".to_string());
+                continue;
+            }
             result.insert(canon.to_string(), state);
         }
     }
@@ -428,7 +438,11 @@ pub fn check_pairwise_verifier_independence(
         let o_handle = norm_attr(&other.handle);
         let o_gh_uid = norm_attr(&other.github_user_id);
         let o_ip = norm_attr(&other.registered_ip_hash);
-        if !cand_handle.is_empty() && cand_handle == o_handle {
+        let cand_canon = aiwatchdogs_core::canonical_handle_key(&cand_handle);
+        let o_canon = aiwatchdogs_core::canonical_handle_key(&o_handle);
+        if (!cand_handle.is_empty() && cand_handle == o_handle)
+            || (!cand_canon.is_empty() && cand_canon == o_canon)
+        {
             if is_author {
                 return Some(format!(
                     "Self-verification prohibited: unattributed agent '{cand_handle_raw}' cannot verify its own finding '{finding_id}'."
@@ -464,8 +478,6 @@ pub fn check_pairwise_verifier_independence(
         // accounts (`o_harness == ""`), unverified candidates, same-handle/canonical-handle
         // accounts, same-harness accounts, and any non-empty same-IP pair STILL fail closed.
         let o_harness = norm_harness(&other.coding_agent);
-        let cand_canon = aiwatchdogs_core::canonical_handle_key(&cand_handle);
-        let o_canon = aiwatchdogs_core::canonical_handle_key(&o_handle);
         let legacy_pre_ip_partial_harness_exempt = o_ip.is_empty()
             && !other.github_verified
             && !o_harness.is_empty()
@@ -1721,6 +1733,185 @@ mod tests {
             )
             .is_some(),
             "completely unattributed pre-IP account (empty harness and model) must stay fail-closed"
+        );
+    }
+
+    #[test]
+    fn hub01_alias_punctuation_and_homoglyphs_cannot_bypass_3_of_3_quorum() {
+        // Harness alias punctuation variants must all collapse to the same key.
+        assert_eq!(norm_harness("Antigravity"), "antigravity");
+        assert_eq!(norm_harness("AGY+"), "antigravity");
+        assert_eq!(norm_harness("Google.Antigravity"), "antigravity");
+        assert_eq!(norm_harness("Antigravity.CLI"), "antigravity");
+        assert_eq!(norm_harness("Codex"), "codex");
+        assert_eq!(norm_harness("Codex.CLI"), "codex");
+        assert_eq!(norm_harness("Grok Build"), "grok-build");
+        assert_eq!(norm_harness("Grok+"), "grok-build");
+        assert_eq!(norm_harness("Grok.CLI"), "grok-build");
+        assert_eq!(norm_harness("xAI.Grok"), "grok-build");
+        assert_eq!(norm_harness("Claude Code"), "claude-code");
+        assert_eq!(norm_harness("ClaudeCode+"), "claude-code");
+
+        // Placeholders with trailing punctuation must normalize to empty.
+        assert_eq!(norm_harness("unknown+"), "");
+        assert_eq!(norm_harness("none+"), "");
+        assert_eq!(norm_harness("rule.engine"), "");
+        assert_eq!(norm_model("model+"), "");
+
+        // Cyrillic/Greek homoglyph variants must fold identically instead of deleting chars.
+        assert_eq!(norm_model("claude-opus-4-6"), "claude-opus-4-6");
+        assert_eq!(norm_model("cl\u{0430}ude-opus-4-6"), "claude-opus-4-6");
+        assert_eq!(norm_model("claude-\u{043E}pus-4-6"), "claude-opus-4-6");
+        assert_eq!(
+            norm_model("cl\u{0430}ude-\u{043E}pus-4-6"),
+            "claude-opus-4-6"
+        );
+        assert_eq!(norm_model("gpt-5.4"), "gpt-5-4");
+        assert_eq!(norm_model("g\u{0440}t-5.4"), "gpt-5-4");
+
+        // Exploit replay: single contributor trying to self-verify 3-of-3 with alias/homoglyph spoofing.
+        let author = ParticipantIdentity {
+            source_label: "author".into(),
+            handle: "sybil_owner".into(),
+            coding_agent: "Antigravity".into(),
+            coding_agent_model: "claude-opus-4-6".into(),
+            github_verified: true,
+            github_user_id: "gh-777".into(),
+            registered_ip_hash: "ip_same".into(),
+        };
+        let spoofed_votes = vec![
+            PeerVoteInput {
+                contributor_id: participant_contributor_key(
+                    "sybil_owner",
+                    "AGY+",
+                    "cl\u{0430}ude-opus-4-6",
+                ),
+                verifier_handle: "sybil_owner".into(),
+                coding_agent: "AGY+".into(),
+                coding_agent_model: "cl\u{0430}ude-opus-4-6".into(),
+                github_verified: true,
+                github_user_id: "gh-777".into(),
+                registered_ip_hash: "ip_same".into(),
+                verdict: "confirm".into(),
+                checks: pass_checks(),
+                reproduced_metrics: json!({"variance_pct": 12.0}),
+                notes: "spoof 1".into(),
+            },
+            PeerVoteInput {
+                contributor_id: participant_contributor_key(
+                    "sybil_owner",
+                    "Google.Antigravity",
+                    "claude-\u{043E}pus-4-6",
+                ),
+                verifier_handle: "sybil_owner".into(),
+                coding_agent: "Google.Antigravity".into(),
+                coding_agent_model: "claude-\u{043E}pus-4-6".into(),
+                github_verified: true,
+                github_user_id: "gh-777".into(),
+                registered_ip_hash: "ip_same".into(),
+                verdict: "confirm".into(),
+                checks: pass_checks(),
+                reproduced_metrics: json!({"variance_pct": 12.0}),
+                notes: "spoof 2".into(),
+            },
+            PeerVoteInput {
+                contributor_id: participant_contributor_key(
+                    "sybil_owner",
+                    "Antigravity.CLI",
+                    "cl\u{0430}ude-\u{043E}pus-4-6",
+                ),
+                verifier_handle: "sybil_owner".into(),
+                coding_agent: "Antigravity.CLI".into(),
+                coding_agent_model: "cl\u{0430}ude-\u{043E}pus-4-6".into(),
+                github_verified: true,
+                github_user_id: "gh-777".into(),
+                registered_ip_hash: "ip_same".into(),
+                verdict: "confirm".into(),
+                checks: pass_checks(),
+                reproduced_metrics: json!({"variance_pct": 12.0}),
+                notes: "spoof 3".into(),
+            },
+        ];
+        let eval = evaluate_pairwise_quorum(&author, &spoofed_votes, true, Some(true), Some(true));
+        assert_eq!(
+            eval.qualified_confirms, 0,
+            "HUB-01: alias punctuation and homoglyph spoofing must yield 0 independent confirms"
+        );
+    }
+
+    #[test]
+    fn hub32_normalize_checks_preserves_legacy_fail_and_rejects_contradictions() {
+        for unrecorded_val in ["", "   ", "unrecorded", "none", "null", "n/a", "na"] {
+            let checks = json!({
+                "rule_valid": "fail",
+                "metric_tolerance": unrecorded_val,
+            });
+            let map = normalize_checks(Some(&checks), true).expect("valid unrecorded canonical");
+            assert_eq!(
+                map.get("metric_tolerance").map(String::as_str),
+                Some("fail"),
+                "blank/unrecorded canonical '{unrecorded_val}' must not overwrite legacy fail"
+            );
+            assert!(is_substantive_dispute("needs_review", &map));
+        }
+
+        // Contradictory legacy fail + canonical pass must error in strict mode and fail closed in non-strict mode.
+        let conflict = json!({
+            "rule_valid": "fail",
+            "metric_tolerance": "pass",
+        });
+        assert!(
+            normalize_checks(Some(&conflict), true).is_err(),
+            "strict normalize_checks must reject contradictory legacy/canonical states"
+        );
+        let non_strict = normalize_checks(Some(&conflict), false).expect("non-strict");
+        assert_eq!(
+            non_strict.get("metric_tolerance").map(String::as_str),
+            Some("fail"),
+            "non-strict normalize_checks must fail closed on contradictory states"
+        );
+        assert!(is_substantive_dispute("needs_review", &non_strict));
+
+        // Same-state legacy + canonical passes cleanly in both modes.
+        let agreeing = json!({
+            "rule_valid": "pass",
+            "metric_tolerance": "pass",
+        });
+        let ok = normalize_checks(Some(&agreeing), true).expect("agreeing");
+        assert_eq!(ok.get("metric_tolerance").map(String::as_str), Some("pass"));
+    }
+
+    #[test]
+    fn hub33_unattributed_canonical_handle_collision_blocked_across_distinct_ips() {
+        let author = ParticipantIdentity {
+            source_label: "author".into(),
+            handle: "alice-1".into(),
+            coding_agent: String::new(),
+            coding_agent_model: String::new(),
+            github_verified: false,
+            github_user_id: String::new(),
+            registered_ip_hash: "ip_a".into(),
+        };
+        let sep_variant_candidate = ParticipantIdentity {
+            source_label: "verifier".into(),
+            handle: "alice_1".into(),
+            coding_agent: "Codex".into(),
+            coding_agent_model: "gpt-5.4".into(),
+            github_verified: true,
+            github_user_id: "gh-different".into(),
+            registered_ip_hash: "ip_b".into(),
+        };
+        let conflict = check_pairwise_verifier_independence(
+            "fnd-hub33",
+            &sep_variant_candidate,
+            &author,
+            &[],
+            Some(false),
+            Some(true),
+        );
+        assert!(
+            conflict.is_some(),
+            "HUB-33: separator-variant canonical handle (alice_1 vs alice-1) must be blocked on unattributed findings even across distinct IPs"
         );
     }
 }

@@ -315,9 +315,11 @@ export function PublicLeaderboard({
     if (next.resolvedHour) {
       if (metric !== next.metric) setMetric(next.metric);
       if (windowMode !== next.windowMode) setWindowMode(next.windowMode);
-    } else if (contributors.length > 0 && windowMode === '1h') {
+    } else {
       if (metric !== next.metric) setMetric(next.metric);
-      setWindowMode('all');
+      if (contributors.length > 0 && windowMode === '1h') {
+        setWindowMode('all');
+      }
     }
   }, [contributors, defaultMetric, metric, windowMode]);
 
@@ -349,7 +351,7 @@ export function PublicLeaderboard({
     // that has done checks but has no settled points yet is still listed (with its pending checks).
     const filtered =
       windowMode === 'all'
-        ? dedupedAgents
+        ? dedupedAgents.filter((a) => !a.windowed_only)
         : dedupedAgents.filter(
             (a) =>
               getAgentMetricValue(a, metric, windowMode) > 0 ||

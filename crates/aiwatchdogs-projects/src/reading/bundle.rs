@@ -50,13 +50,15 @@ fn read_pages<'de, D: Deserializer<'de>>(
 }
 
 pub(crate) fn safe_page_texts_path(path: &str) -> bool {
-    let norm = path.replace('\\', "/");
     !path.is_empty()
         && path.trim() == path
         && !path.contains('\0')
-        && !norm.starts_with('/')
-        && !norm.contains("..")
-        && !norm.split('/').next().unwrap_or("").contains(':')
+        && !path.contains('\\')
+        && !path.starts_with('/')
+        && path.ends_with(".json")
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !seg.contains(':'))
 }
 
 /// Distinguish an unpinned assignment from incomplete catalog data.
@@ -114,16 +116,31 @@ pub fn load_pinned_reading_bundle(
         .canonicalize()
         .map_err(|e| format!("cannot resolve project root ({e})"))?;
     let candidate = base.join(rel);
+    // Reject any symlink on any intermediate directory or the final file component under `base`.
+    let mut cur = base.clone();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur)
+            .map_err(|e| format!("missing pinned page_texts_path ({rel:?}): {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "page_texts_path must not traverse symlinks ({rel:?})"
+            ));
+        }
+    }
     let target = candidate
         .canonicalize()
         .map_err(|e| format!("missing pinned page_texts_path ({rel:?}): {e}"))?;
-    if !target.starts_with(&base) {
+    if target != candidate || !target.starts_with(&base) {
         return Err(format!(
-            "page_texts_path escapes projects directory ({rel:?})"
+            "page_texts_path escapes projects directory or traverses a symlink ({rel:?})"
         ));
     }
-    let bytes = read_regular_project_bytes_bounded(&candidate)
+    let bytes = read_regular_project_bytes_bounded(&target)
         .map_err(|e| format!("unreadable page_texts file ({e})"))?;
+    if candidate.canonicalize().ok().as_ref() != Some(&target) {
+        return Err(format!("page_texts_path changed during read ({rel:?})"));
+    }
     let expected = reading["page_texts_sha256"].as_str().unwrap_or_default();
     if !compute_sha256(&bytes).eq_ignore_ascii_case(expected) {
         return Err(format!("page_texts SHA-256 mismatch for {rel}"));
@@ -243,5 +260,85 @@ mod tests {
             "context":{"reading":{"page_texts_path":"with_url.json","page_texts_sha256":sha}}
         });
         assert!(load_pinned_reading_bundle(root.path(), "x", &ok_url_payload).is_ok());
+    }
+
+    #[test]
+    fn proj09_rejects_backslashes_dots_colons_non_json_and_intermediate_dir_symlinks() {
+        let sha = "a".repeat(64);
+        for bad in [
+            ".",
+            "./sample.json",
+            "sub/./sample.json",
+            "sub//sample.json",
+            "sub/sample.json/",
+            "sub\\sample.json",
+            "union-budget-unspent-funds\\reading_pages\\r1.json",
+            "sub/file.json:ads",
+            "sub/a:b/file.json",
+            "sub/file.txt",
+        ] {
+            assert!(
+                !safe_page_texts_path(bad),
+                "safe_page_texts_path must reject {bad:?}"
+            );
+            assert!(
+                pinned_page_texts_path(&json!({"page_texts_path": bad, "page_texts_sha256": sha}))
+                    .is_err(),
+                "pinned_page_texts_path must reject {bad:?}"
+            );
+        }
+        assert!(safe_page_texts_path("sub/r1.json"));
+        assert!(safe_page_texts_path("sample.json"));
+
+        #[cfg(unix)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let real_dir = root.path().join("real_dir");
+            std::fs::create_dir(&real_dir).unwrap();
+            let bytes =
+                br#"{"page_texts":{"1":"Sufficient official report text for symlink testing"}}"#;
+            let real_file = real_dir.join("bundle.json");
+            std::fs::write(&real_file, bytes).unwrap();
+            let digest = compute_sha256(bytes);
+
+            // Real non-symlink path loads cleanly.
+            let ok_payload = json!({
+                "context": {
+                    "reading": {
+                        "page_texts_path": "real_dir/bundle.json",
+                        "page_texts_sha256": digest
+                    }
+                }
+            });
+            assert!(load_pinned_reading_bundle(root.path(), "x", &ok_payload).is_ok());
+
+            // Intermediate directory symlink inside projects_dir must be rejected.
+            std::os::unix::fs::symlink(&real_dir, root.path().join("alias_dir")).unwrap();
+            let dir_link_payload = json!({
+                "context": {
+                    "reading": {
+                        "page_texts_path": "alias_dir/bundle.json",
+                        "page_texts_sha256": digest
+                    }
+                }
+            });
+            let dir_err = load_pinned_reading_bundle(root.path(), "x", &dir_link_payload)
+                .expect_err("intermediate dir symlink must be rejected");
+            assert!(dir_err.contains("symlink"), "unexpected error: {dir_err}");
+
+            // Direct file symlink inside projects_dir must also be rejected.
+            std::os::unix::fs::symlink(&real_file, real_dir.join("link.json")).unwrap();
+            let file_link_payload = json!({
+                "context": {
+                    "reading": {
+                        "page_texts_path": "real_dir/link.json",
+                        "page_texts_sha256": digest
+                    }
+                }
+            });
+            let file_err = load_pinned_reading_bundle(root.path(), "x", &file_link_payload)
+                .expect_err("file symlink must be rejected");
+            assert!(file_err.contains("symlink"), "unexpected error: {file_err}");
+        }
     }
 }

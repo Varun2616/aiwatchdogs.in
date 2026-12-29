@@ -1,4 +1,79 @@
-import React from 'react';
+import React, { useId, useRef } from 'react';
+import { useDialogFocus } from '../hooks/useDialogFocus';
+
+interface ErrorBoundaryOverlayProps {
+  target: string;
+  hasDismiss: boolean;
+  onRetry: () => void;
+  onDismiss: () => void;
+  onReload: () => void;
+}
+
+function ErrorBoundaryOverlayDialog({
+  target,
+  hasDismiss,
+  onRetry,
+  onDismiss,
+  onReload,
+}: ErrorBoundaryOverlayProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useDialogFocus(true, dialogRef, hasDismiss ? onDismiss : () => {});
+
+  return (
+    <div
+      className="overlay-backdrop centered"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && hasDismiss) {
+          onDismiss();
+        }
+      }}
+    >
+      <div
+        ref={dialogRef}
+        className="card card-pad"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        style={{
+          maxWidth: 480,
+          width: '100%',
+          borderLeft: '3px solid var(--red)',
+          boxShadow: 'var(--shadow-pop)',
+        }}
+      >
+        <div className="section-kicker" style={{ color: 'var(--red)', marginBottom: 6 }}>
+          AI Watchdogs India
+        </div>
+        <h2
+          id={titleId}
+          className="font-serif"
+          style={{ margin: '0 0 8px', fontSize: 20, lineHeight: 1.3 }}
+        >
+          Something went wrong while rendering {target}
+        </h2>
+        <p style={{ margin: '0 0 14px', fontSize: 14, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+          The rest of the page is unaffected. Try rendering {target} again
+          {hasDismiss ? ', close this dialog,' : ''} or reload the page.
+        </p>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          <button type="button" className="btn btn-primary btn-sm" onClick={onRetry}>
+            Try again
+          </button>
+          {hasDismiss && (
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onDismiss}>
+              Close
+            </button>
+          )}
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onReload}>
+            Reload page
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -65,55 +140,13 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     if (this.props.overlay) {
       const target = this.props.label?.trim() || 'this dialog';
       return (
-        <div
-          className="overlay-backdrop centered"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && this.props.onDismiss) {
-              this.handleDismiss();
-            }
-          }}
-        >
-          <div
-            className="card card-pad"
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="error-boundary-overlay-title"
-            style={{
-              maxWidth: 480,
-              width: '100%',
-              borderLeft: '3px solid var(--red)',
-              boxShadow: 'var(--shadow-pop)',
-            }}
-          >
-            <div className="section-kicker" style={{ color: 'var(--red)', marginBottom: 6 }}>
-              AI Watchdogs India
-            </div>
-            <h2
-              id="error-boundary-overlay-title"
-              className="font-serif"
-              style={{ margin: '0 0 8px', fontSize: 20, lineHeight: 1.3 }}
-            >
-              Something went wrong while rendering {target}
-            </h2>
-            <p style={{ margin: '0 0 14px', fontSize: 14, lineHeight: 1.55, color: 'var(--ink-2)' }}>
-              The rest of the page is unaffected. Try rendering {target} again
-              {this.props.onDismiss ? ', close this dialog,' : ''} or reload the page.
-            </p>
-            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-              <button type="button" className="btn btn-primary btn-sm" onClick={this.handleRetry}>
-                Try again
-              </button>
-              {this.props.onDismiss && (
-                <button type="button" className="btn btn-secondary btn-sm" onClick={this.handleDismiss}>
-                  Close
-                </button>
-              )}
-              <button type="button" className="btn btn-ghost btn-sm" onClick={this.handleReload}>
-                Reload page
-              </button>
-            </div>
-          </div>
-        </div>
+        <ErrorBoundaryOverlayDialog
+          target={target}
+          hasDismiss={Boolean(this.props.onDismiss)}
+          onRetry={this.handleRetry}
+          onDismiss={this.handleDismiss}
+          onReload={this.handleReload}
+        />
       );
     }
 

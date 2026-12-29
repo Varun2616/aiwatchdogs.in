@@ -196,15 +196,54 @@ impl DeskService {
             return Err(HubError::internal(msg));
         }
 
-        // D-79: Fail closed if projects_dir is unreadable instead of treating it as an empty catalog!
-        // Compute BOTH fingerprint and lightweight headers in ONE pass (or via `_catalog_index.json`
-        // with zero manifest reads) so fast-path hydration never rescans 68+ MiB of manifests.
-        let (fp_hex, headers) = match try_fingerprint_and_headers(projects_dir) {
-            Ok(pair) => pair,
-            Err(err) => {
+        // D-79 + HUB-26: Fail closed if projects_dir is unreadable instead of treating it as an empty
+        // catalog, and run synchronous filesystem/JSON I/O inside `spawn_blocking` so Tokio async
+        // worker threads serving live HTTP traffic are never stalled.
+        let projects_dir_owned = projects_dir.to_path_buf();
+        let (fp_hex, headers) = match tokio::task::spawn_blocking(move || {
+            try_fingerprint_and_headers(&projects_dir_owned)
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
                 self.record_catalog_sync_error(&err);
                 return Err(HubError::internal(err));
             }
+            Err(join_err) => {
+                let msg = format!("Project header scan task failed: {join_err}");
+                self.record_catalog_sync_error(&msg);
+                return Err(HubError::internal(msg));
+            }
+        };
+        let hydrate_headers_only = |headers: &[aiwatchdogs_projects::ProjectHeader],
+                                    empty_err: Option<&str>| {
+            let mut new_aliases = HashMap::new();
+            let mut new_codes: HashMap<String, String> = CANONICAL_PROJECT_CODES
+                .iter()
+                .map(|(slug, code)| ((*slug).to_string(), (*code).to_string()))
+                .collect();
+            for h in headers {
+                if let Some(ref code) = h.project_code {
+                    new_codes.insert(h.slug.clone(), code.clone());
+                }
+                for old in &h.formerly {
+                    new_aliases.insert(old.clone(), h.slug.clone());
+                }
+            }
+            *self.slug_aliases.write() = new_aliases;
+            *self.project_codes.write() = new_codes;
+            *self.auto_project_codes_cache.write() = None;
+            let mut ch = self.catalog_health.write();
+            ch.attempted = true;
+            ch.synced = headers.len();
+            ch.invalid = 0;
+            ch.ok = !headers.is_empty();
+            ch.last_error = if headers.is_empty() {
+                empty_err.map(ToString::to_string)
+            } else {
+                None
+            };
         };
         // The version column is a 32-bit integer on PostgreSQL. Keep the
         // complete digest in the text key instead of truncating it to 28 bits.
@@ -248,36 +287,10 @@ impl DeskService {
         };
 
         if already_synced {
-            {
-                let mut new_aliases = HashMap::new();
-                let mut new_codes: HashMap<String, String> = CANONICAL_PROJECT_CODES
-                    .iter()
-                    .map(|(slug, code)| ((*slug).to_string(), (*code).to_string()))
-                    .collect();
-                for h in &headers {
-                    if let Some(ref code) = h.project_code {
-                        new_codes.insert(h.slug.clone(), code.clone());
-                    }
-                    for old in &h.formerly {
-                        new_aliases.insert(old.clone(), h.slug.clone());
-                    }
-                }
-                *self.slug_aliases.write() = new_aliases;
-                *self.project_codes.write() = new_codes;
-                *self.auto_project_codes_cache.write() = None;
-            }
-            {
-                let mut ch = self.catalog_health.write();
-                ch.attempted = true;
-                ch.synced = headers.len();
-                ch.invalid = 0;
-                ch.ok = !headers.is_empty();
-                ch.last_error = if headers.is_empty() {
-                    Some("No active projects found during fast-path hydration.".to_string())
-                } else {
-                    None
-                };
-            }
+            hydrate_headers_only(
+                &headers,
+                Some("No active projects found during fast-path hydration."),
+            );
             return Ok(json!({
                 "synced": headers.len(),
                 "invalid": 0,
@@ -286,12 +299,12 @@ impl DeskService {
             }));
         }
 
-        // VB-M30: On PostgreSQL, acquire the non-blocking advisory lock BEFORE calling
-        // `try_load_projects` (68+ MiB) so lock-busy concurrent cold starts never waste RAM/CPU.
-        let now = utc_now_iso();
-        let mut pg_tx: Option<DbTx<'_>> = if self.db.is_postgres() {
-            let mut tx = self.db.tx().await?;
-            let locked = tx
+        // VB-M30 + HUB-26: On PostgreSQL, do a brief non-blocking probe of the advisory lock
+        // BEFORE reading 68+ MiB of manifests (releasing the probe tx immediately so no DB
+        // connection stays idle-in-transaction during manifest parsing!).
+        if self.db.is_postgres() {
+            let mut probe_tx = self.db.tx_no_bump().await?;
+            let probe_locked = probe_tx
                 .query_opt(
                     "SELECT pg_try_advisory_xact_lock(?) AS locked",
                     &[DbValue::Int(PG_PROJECT_SYNC_ADVISORY_LOCK_KEY)],
@@ -299,46 +312,30 @@ impl DeskService {
                 .await?
                 .map(|r| r.get_bool("locked"))
                 .unwrap_or(true);
-            if !locked {
-                // Hydrate lightweight aliases/codes from headers without reading full manifests.
-                let mut new_aliases = HashMap::new();
-                let mut new_codes: HashMap<String, String> = CANONICAL_PROJECT_CODES
-                    .iter()
-                    .map(|(slug, code)| ((*slug).to_string(), (*code).to_string()))
-                    .collect();
-                for h in &headers {
-                    if let Some(ref code) = h.project_code {
-                        new_codes.insert(h.slug.clone(), code.clone());
-                    }
-                    for old in &h.formerly {
-                        new_aliases.insert(old.clone(), h.slug.clone());
-                    }
-                }
-                *self.slug_aliases.write() = new_aliases;
-                *self.project_codes.write() = new_codes;
-                *self.auto_project_codes_cache.write() = None;
-                let mut ch = self.catalog_health.write();
-                ch.attempted = true;
-                ch.synced = headers.len();
-                ch.invalid = 0;
-                ch.ok = !headers.is_empty();
-                ch.last_error = None;
+            drop(probe_tx);
+            if !probe_locked {
+                hydrate_headers_only(&headers, None);
                 return Ok(json!({
                     "synced": headers.len(),
                     "invalid": 0,
                     "skipped_lock_busy": true,
                 }));
             }
-            Some(tx)
-        } else {
-            None
-        };
+        }
 
-        let loaded = match try_load_projects(projects_dir) {
-            Ok(l) => l,
-            Err(err) => {
+        // HUB-26: Parse & validate 68+ MiB of project manifests in `spawn_blocking` strictly
+        // OUTSIDE any open DB transaction so HTTP workers and PG pool connections are never stalled.
+        let load_dir = projects_dir.to_path_buf();
+        let loaded = match tokio::task::spawn_blocking(move || try_load_projects(&load_dir)).await {
+            Ok(Ok(l)) => l,
+            Ok(Err(err)) => {
                 self.record_catalog_sync_error(&err);
                 return Err(HubError::internal(err));
+            }
+            Err(join_err) => {
+                let msg = format!("Project catalog loader task failed: {join_err}");
+                self.record_catalog_sync_error(&msg);
+                return Err(HubError::internal(msg));
             }
         };
         // D-77 / D-79 / F014: If manifest files fail validation OR an existing non-empty DB catalog
@@ -360,28 +357,19 @@ impl DeskService {
             return Err(HubError::internal(msg));
         }
         if loaded.valid.is_empty() {
-            let existing_active = if let Some(ref mut tx) = pg_tx {
-                tx.query_opt(
+            let existing_active = self
+                .db
+                .read()
+                .await
+                .query_opt(
                     "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
                     &[],
                 )
-                .await?
+                .await
+                .ok()
+                .flatten()
                 .map(|r| r.get_i64("c"))
-                .unwrap_or(0)
-            } else {
-                self.db
-                    .read()
-                    .await
-                    .query_opt(
-                        "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
-                        &[],
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|r| r.get_i64("c"))
-                    .unwrap_or(0)
-            };
+                .unwrap_or(0);
             if existing_active > 0 {
                 let msg = format!(
                     "Refusing to archive {existing_active} active community project(s): '{}' yielded 0 valid manifests.",
@@ -437,10 +425,68 @@ impl DeskService {
             }
         }
 
-        let mut tx = match pg_tx {
-            Some(tx) => tx,
-            None => self.db.tx().await?,
-        };
+        let now = utc_now_iso();
+        let mut tx = self.db.tx().await?;
+        if tx.is_postgres() {
+            let locked = tx
+                .query_opt(
+                    "SELECT pg_try_advisory_xact_lock(?) AS locked",
+                    &[DbValue::Int(PG_PROJECT_SYNC_ADVISORY_LOCK_KEY)],
+                )
+                .await?
+                .map(|r| r.get_bool("locked"))
+                .unwrap_or(true);
+            if !locked {
+                hydrate_headers_only(&headers, None);
+                return Ok(json!({
+                    "synced": headers.len(),
+                    "invalid": 0,
+                    "skipped_lock_busy": true,
+                }));
+            }
+            // Re-check `seed_state` under the advisory lock so a peer that finished syncing
+            // while we parsed manifests in `spawn_blocking` prevents redundant DB writes.
+            let state_matches_under_lock = tx
+                .query_opt(
+                    "SELECT version FROM seed_state WHERE key = ?",
+                    &[DbValue::from(sync_key.as_str())],
+                )
+                .await?
+                .is_some();
+            if state_matches_under_lock && !headers.is_empty() {
+                let missions: HashMap<_, _> = tx
+                    .query_all(
+                        "SELECT slug, status FROM missions WHERE is_community_project = 1 \
+                         AND COALESCE(listing_source, 'manual') != 'auto' AND status != 'archived'",
+                        &[],
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.get_str("slug"), row.get_str("status")))
+                    .collect();
+                let still_synced = missions.len() == headers.len()
+                    && headers
+                        .iter()
+                        .all(|h| missions.get(&h.slug) == Some(&h.status))
+                    && tx
+                        .query_opt("SELECT 1 AS present FROM public_sources LIMIT 1", &[])
+                        .await?
+                        .is_some();
+                if still_synced {
+                    drop(tx);
+                    hydrate_headers_only(
+                        &headers,
+                        Some("No active projects found during fast-path hydration."),
+                    );
+                    return Ok(json!({
+                        "synced": headers.len(),
+                        "invalid": 0,
+                        "cached_fingerprint": true,
+                        "read_only": self.db.is_read_only(),
+                    }));
+                }
+            }
+        }
 
         struct DeferredMissionMeta {
             actual_mid: String,
@@ -1294,21 +1340,21 @@ impl DeskService {
             }
             sql.push_str(
                 " ON CONFLICT (id) DO UPDATE SET \
-                    mission_id = excluded.mission_id, \
-                    mission_slug = excluded.mission_slug, \
+                    mission_id = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.mission_id ELSE tasks.mission_id END, \
+                    mission_slug = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.mission_slug ELSE tasks.mission_slug END, \
                     methodology_code = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.methodology_code ELSE tasks.methodology_code END, \
                     task_type = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.task_type ELSE tasks.task_type END, \
-                    title = CASE WHEN tasks.status != 'completed' THEN excluded.title ELSE tasks.title END, \
-                    instructions = CASE WHEN tasks.status != 'completed' THEN excluded.instructions ELSE tasks.instructions END, \
+                    title = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.title ELSE tasks.title END, \
+                    instructions = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.instructions ELSE tasks.instructions END, \
                     payload_json = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.payload_json ELSE tasks.payload_json END, \
                     status = CASE WHEN tasks.status = 'retired' THEN 'queued' ELSE tasks.status END, \
                     dataset_key = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.dataset_key ELSE tasks.dataset_key END, \
                     financial_quantity_type = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.financial_quantity_type ELSE tasks.financial_quantity_type END, \
                     work_type = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.work_type ELSE tasks.work_type END, \
-                    estimated_tokens = CASE WHEN tasks.status != 'completed' THEN excluded.estimated_tokens ELSE tasks.estimated_tokens END, \
-                    estimate_basis = CASE WHEN tasks.status != 'completed' THEN excluded.estimate_basis ELSE tasks.estimate_basis END, \
+                    estimated_tokens = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.estimated_tokens ELSE tasks.estimated_tokens END, \
+                    estimate_basis = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.estimate_basis ELSE tasks.estimate_basis END, \
                     pending_sync_json = CASE WHEN tasks.status IN ('queued', 'retired') THEN NULL ELSE tasks.pending_sync_json END, \
-                    updated_at = excluded.updated_at",
+                    updated_at = CASE WHEN tasks.status IN ('queued', 'retired') THEN excluded.updated_at ELSE tasks.updated_at END",
             );
             tx.execute(&sql, &params).await?;
         }
@@ -1323,14 +1369,26 @@ impl DeskService {
             .await?;
         }
 
-        // Retire/defer removed manifest tasks that were `claimed` or `queued` at snapshot time,
-        // catching ALL concurrent `claimed -> completed` and `queued -> claimed -> completed` races (`W3-AWD-H06`).
+        // Retire/defer removed manifest tasks that were `claimed` or `queued` at snapshot time.
+        // HUB-26: Lock each row (`FOR UPDATE` on PG, sorted by `id ASC` in Phase 3) and branch on
+        // its live status so `claimed -> queued -> claimed` races can never escape retirement and
+        // concurrently `quarantined` tasks never stall `seed_state` persistence.
         let pending_retire = dumps_json(&json!({"action": "retire"}));
+        let task_lock = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let mut late_completed_retirements: Vec<(String, String)> = Vec::new();
-        for (qid, qstatus, qmid) in retire_active_or_queued {
-            if qstatus == "claimed" {
-                let deferred = tx
-                    .execute(
+        for (qid, _qstatus, qmid) in retire_active_or_queued {
+            let Some(live_row) = tx
+                .query_opt(
+                    &format!("SELECT status FROM tasks WHERE id = ?{task_lock}"),
+                    &[DbValue::from(qid.as_str())],
+                )
+                .await?
+            else {
+                continue;
+            };
+            match live_row.get_str("status").as_str() {
+                "claimed" => {
+                    tx.execute(
                         "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
                          WHERE id = ? AND status = 'claimed'",
                         &[
@@ -1340,44 +1398,22 @@ impl DeskService {
                         ],
                     )
                     .await?;
-                if deferred == 0 {
-                    let retired_idle = tx
-                        .execute(
-                            "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? \
-                             WHERE id = ? AND status IN ('queued', 'retired')",
-                            &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
-                        )
-                        .await?;
-                    if retired_idle == 0 {
-                        // Task concurrently transitioned `claimed -> completed`.
-                        late_completed_retirements.push((qid, qmid));
-                    }
                 }
-            } else {
-                let retired_now = tx
-                    .execute(
+                "queued" | "retired" => {
+                    tx.execute(
                         "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? \
                          WHERE id = ? AND status IN ('queued', 'retired')",
                         &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
                     )
                     .await?;
-                if retired_now == 0 {
-                    let deferred_claimed = tx
-                        .execute(
-                            "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
-                             WHERE id = ? AND status = 'claimed'",
-                            &[
-                                DbValue::from(pending_retire.as_str()),
-                                DbValue::from(now.as_str()),
-                                DbValue::from(qid.as_str()),
-                            ],
-                        )
-                        .await?;
-                    if deferred_claimed == 0 {
-                        // Task concurrently transitioned `queued -> claimed -> completed`.
-                        late_completed_retirements.push((qid, qmid));
-                    }
                 }
+                "completed" => {
+                    // Task concurrently transitioned to `completed` between Phase 0 and Phase 3.
+                    late_completed_retirements.push((qid, qmid));
+                }
+                // Concurrently `quarantined` (preserved for admin review) or other terminal status:
+                // clean no-op that must NOT block writing `seed_state`.
+                _ => {}
             }
         }
         if !late_completed_retirements.is_empty() && !tx.is_postgres() {
@@ -1614,13 +1650,40 @@ impl DeskService {
             for fid in &late_pv_fids {
                 Self::cancel_remaining_peer_verify_tasks(&mut tx2, fid, "", &now).await?;
             }
+            let tx2_lock = if tx2.is_postgres() { " FOR UPDATE" } else { "" };
             for qid in &late_tids {
-                tx2.execute(
-                    "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? \
-                     WHERE id = ? AND status = 'completed'",
-                    &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
-                )
-                .await?;
+                let Some(live_row) = tx2
+                    .query_opt(
+                        &format!("SELECT status FROM tasks WHERE id = ?{tx2_lock}"),
+                        &[DbValue::from(qid.as_str())],
+                    )
+                    .await?
+                else {
+                    continue;
+                };
+                match live_row.get_str("status").as_str() {
+                    "completed" | "queued" | "retired" => {
+                        tx2.execute(
+                            "UPDATE tasks SET status = 'retired', pending_sync_json = NULL, updated_at = ? \
+                             WHERE id = ? AND status IN ('completed', 'queued', 'retired')",
+                            &[DbValue::from(now.as_str()), DbValue::from(qid.as_str())],
+                        )
+                        .await?;
+                    }
+                    "claimed" => {
+                        tx2.execute(
+                            "UPDATE tasks SET pending_sync_json = ?, updated_at = ? \
+                             WHERE id = ? AND status = 'claimed'",
+                            &[
+                                DbValue::from(pending_retire.as_str()),
+                                DbValue::from(now.as_str()),
+                                DbValue::from(qid.as_str()),
+                            ],
+                        )
+                        .await?;
+                    }
+                    _ => {}
+                }
             }
             for mid in &late_mids {
                 Self::refresh_mission_counters_on_tx(&mut tx2, mid).await?;

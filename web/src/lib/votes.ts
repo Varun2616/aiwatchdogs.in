@@ -61,7 +61,7 @@ function readMyVotes(): Record<string, VoteValue> {
   try {
     const parsed = JSON.parse(window.localStorage.getItem(MY_VOTES_KEY) || '{}');
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return { ...memoryMyVotes, ...parsed };
+      return { ...parsed, ...memoryMyVotes };
     }
   } catch {
     // Storage blocked: fall back to the in-memory session map.
@@ -77,13 +77,14 @@ export function getMyVote(findingId: string | number): VoteValue {
 
 export function setMyVote(findingId: string | number, vote: VoteValue): void {
   const key = String(findingId);
-  if (vote === 0) delete memoryMyVotes[key];
-  else memoryMyVotes[key] = vote;
+  memoryMyVotes[key] = vote;
   try {
-    const votes = readMyVotes();
-    if (vote === 0) delete votes[key];
-    else votes[key] = vote;
-    window.localStorage.setItem(MY_VOTES_KEY, JSON.stringify(votes));
+    const merged = readMyVotes();
+    const persisted: Record<string, VoteValue> = {};
+    for (const [k, v] of Object.entries(merged)) {
+      if (v === 1 || v === -1) persisted[k] = v;
+    }
+    window.localStorage.setItem(MY_VOTES_KEY, JSON.stringify(persisted));
   } catch {
     // Storage blocked: the vote is still tracked in memory for this session and counted on the hub.
   }

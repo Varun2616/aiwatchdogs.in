@@ -13314,4 +13314,58 @@ mod tests {
             "VB2-AWD-M49 must detect forbidden BNS terms in provenance/anomaly_metrics/citations, got {bns_hits}"
         );
     }
+
+    #[test]
+    fn eng50_build_task_context_and_engine_hash_parity() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
+        let clean_payload = json!({
+            "methodology_code": "M1",
+            "context": {
+                "single_bid_min_inr": 500000
+            }
+        });
+        let noisy_payload = json!({
+            "methodology_code": "M1",
+            "context": {
+                "single_bid_min_inr": 500000,
+                "allowed_local_dir": "/tmp/machine-specific-dir",
+                "allow_private_urls": true,
+                "require_https": false,
+                "cache_dir": "/var/tmp/custom-cache",
+                "union_budget": {"demand": "42"}
+            }
+        });
+        let clean_ctx = build_task_context_for_methodology(
+            clean_payload.as_object().unwrap(),
+            Some("M1"),
+            false,
+            None,
+            false,
+        );
+        let noisy_ctx = build_task_context_for_methodology(
+            noisy_payload.as_object().unwrap(),
+            Some("M1"),
+            false,
+            None,
+            false,
+        );
+        for key in [
+            "allowed_local_dir",
+            "allow_private_urls",
+            "require_https",
+            "cache_dir",
+            "union_budget",
+        ] {
+            assert!(
+                !noisy_ctx.contains_key(key),
+                "ENG-50: build_task_context_for_methodology must strip {key}"
+            );
+        }
+        assert_eq!(clean_ctx, noisy_ctx);
+        assert_eq!(
+            get_engine_script_hash("M1", &clean_ctx).expect("clean script hash"),
+            get_engine_script_hash("M1", &noisy_ctx).expect("noisy script hash"),
+            "ENG-50: script_hash must be identical across clean vs noisy context"
+        );
+    }
 }

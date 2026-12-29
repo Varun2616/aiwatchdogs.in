@@ -318,8 +318,6 @@ static SERVER_VERSION_LEAK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:apache|nginx|iis|microsoft-iis|tomcat|jetty|openresty|lighttpd|caddy|php|asp\.net|express|gunicorn|uvicorn|werkzeug|openssl|mod_ssl|python|java|node|ruby|perl|jboss|wildfly|weblogic|websphere)[/\s-]+[0-9]+(?:\.[0-9]+)*")
         .expect("valid static regex")
 });
-static HSTS_MAX_AGE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)max-age\s*=\s*([0-9]+)").expect("valid static regex"));
 static HIDDEN_STYLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:display\s*:\s*none|visibility\s*:\s*hidden)\b").expect("valid static regex")
 });
@@ -1165,10 +1163,14 @@ impl ParsedPage {
         }
 
         // Compute accessible text lazily ONLY for element IDs referenced by `aria-labelledby`.
-        let mut referenced_ids: HashSet<&str> = HashSet::new();
+        // Preserve deterministic DOM order so shared `aux_node_budget` exhaustion cannot flip output across runs.
+        let mut referenced_ids: Vec<&str> = Vec::new();
+        let mut seen_ref_ids: HashSet<&str> = HashSet::new();
         for ctrl in &self.form_controls {
             for ref_id in &ctrl.aria_labelledby_ids {
-                referenced_ids.insert(ref_id.as_str());
+                if seen_ref_ids.insert(ref_id.as_str()) {
+                    referenced_ids.push(ref_id.as_str());
+                }
             }
         }
         for ref_id in referenced_ids {
@@ -1669,9 +1671,9 @@ pub fn robots_has_visit_time(robots_body: &str, user_agent: &str) -> bool {
             if !val.is_empty() {
                 cur_agents.push(val.to_ascii_lowercase());
             }
-        } else {
+        } else if !cur_agents.is_empty() && field != "sitemap" {
             seen_non_agent = true;
-            if field == "visit-time" && !cur_agents.is_empty() && !val.is_empty() {
+            if field == "visit-time" && !val.is_empty() {
                 cur_has_vt = true;
             }
         }
@@ -1811,6 +1813,59 @@ fn inspect_csp_frame_ancestors(csp: &str) -> CspFrameAncestors {
     }
 }
 
+fn parse_first_hsts_header_value(hsts_val: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, b) in hsts_val.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => return &hsts_val[..idx],
+            _ => {}
+        }
+    }
+    hsts_val
+}
+
+fn has_valid_hsts_max_age(hsts_val: &str) -> bool {
+    let first_header = parse_first_hsts_header_value(hsts_val);
+    let mut found_max_age: Option<u64> = None;
+    for directive in first_header.split(';') {
+        let trimmed = directive.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_name, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !raw_name.trim().eq_ignore_ascii_case("max-age") {
+            continue;
+        }
+        if found_max_age.is_some() {
+            // RFC 6797 §6.1: duplicate max-age directive invalidates the HSTS header.
+            return false;
+        }
+        let val = raw_val.trim();
+        let unquoted = if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        if unquoted.is_empty() || !unquoted.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        match unquoted.parse::<u64>() {
+            Ok(secs) => found_max_age = Some(secs),
+            Err(_) => return false,
+        }
+    }
+    found_max_age.is_some_and(|v| v > 0)
+}
+
 fn header_security_checks(
     headers: &HashMap<String, String>,
     home_url: &str,
@@ -1822,11 +1877,7 @@ fn header_security_checks(
         .get("strict-transport-security")
         .map(String::as_str)
         .unwrap_or("");
-    let hsts_ok = HSTS_MAX_AGE_RE
-        .captures(hsts_val)
-        .and_then(|c| c.get(1))
-        .and_then(|m| m.as_str().parse::<u64>().ok())
-        .is_some_and(|v| v > 0);
+    let hsts_ok = has_valid_hsts_max_age(hsts_val);
 
     let nosniff = headers.get("x-content-type-options").is_some_and(|v| {
         v.split(',')
@@ -4199,5 +4250,112 @@ mod tests {
             start.elapsed()
         );
         assert!(!parsed.body.is_empty());
+    }
+
+    #[test]
+    fn eng03_aria_labelledby_budget_consumption_is_deterministic() {
+        // Put "real" first vs "huge" first: DOM/attribute order must be 100% deterministic across repeated parses.
+        let huge_div = format!("<div id=\"huge\">{}</div>", "<hr>".repeat(55_000));
+        let portal_body = "<main><p>Official Ministry public information portal with citizen services, right to information disclosures, and scheme dashboards.</p></main>";
+        let html_real_first = format!(
+            "<!doctype html><html lang=\"en\"><head><title>Determinism</title></head><body>\
+             {portal_body}<span id=\"real\">Search Portal</span>\
+             <form><input type=\"text\" aria-labelledby=\"real huge\"></form>{huge_div}</body></html>"
+        );
+        let html_huge_first = format!(
+            "<!doctype html><html lang=\"en\"><head><title>Determinism</title></head><body>\
+             {portal_body}<span id=\"real\">Search Portal</span>\
+             <form><input type=\"text\" aria-labelledby=\"huge real\"></form>{huge_div}</body></html>"
+        );
+        for _ in 0..8 {
+            let p1 = ParsedPage::parse(&html_real_first).expect("real-first parses");
+            assert_eq!(
+                p1.element_text_by_id.get("real").map(String::as_str),
+                Some("Search Portal"),
+                "real-first must deterministically resolve 'real' before exhausting budget on 'huge'"
+            );
+            let p2 = ParsedPage::parse(&html_huge_first).expect("huge-first parses");
+            assert!(
+                !p2.element_text_by_id.contains_key("real"),
+                "huge-first must deterministically exhaust budget on 'huge' before visiting 'real'"
+            );
+        }
+    }
+
+    #[test]
+    fn eng49_robots_has_visit_time_ignores_leading_sitemap_and_host_directives() {
+        let robots_sitemap_first = "\
+Sitemap: https://ministry.gov.in/sitemap.xml
+User-agent: AIWatchdogs
+User-agent: *
+Visit-time: 0200-0400
+";
+        assert!(
+            robots_has_visit_time(robots_sitemap_first, AGENT),
+            "leading Sitemap before User-agent must not split the User-agent group"
+        );
+
+        let robots_host_first = "\
+Host: ministry.gov.in
+User-agent: AIWatchdogs
+User-agent: *
+Visit-time: 0200-0400
+";
+        assert!(
+            robots_has_visit_time(robots_host_first, AGENT),
+            "leading Host before User-agent must not split the User-agent group"
+        );
+
+        let robots_mid_sitemap = "\
+User-agent: AIWatchdogs
+Sitemap: https://ministry.gov.in/sitemap.xml
+User-agent: *
+Visit-time: 0200-0400
+";
+        assert!(
+            robots_has_visit_time(robots_mid_sitemap, AGENT),
+            "mid-group Sitemap must not terminate the User-agent group"
+        );
+    }
+
+    #[test]
+    fn eng60_hsts_max_age_rfc6797_quoted_first_header_and_strict_directives() {
+        assert!(has_valid_hsts_max_age(
+            "max-age=31536000; includeSubDomains"
+        ));
+        assert!(has_valid_hsts_max_age(
+            "max-age=\"31536000\"; includeSubDomains"
+        ));
+        assert!(has_valid_hsts_max_age(
+            "includeSubDomains; MAX-AGE = \"86400\""
+        ));
+        assert!(!has_valid_hsts_max_age("max-age=0"));
+        assert!(!has_valid_hsts_max_age("max-age=\"0\""));
+        assert!(!has_valid_hsts_max_age("x-max-age=31536000"));
+        assert!(!has_valid_hsts_max_age("max-age=31536000s"));
+        assert!(!has_valid_hsts_max_age("max-age=+31536000"));
+        assert!(!has_valid_hsts_max_age("max-age=31536000; max-age=86400"));
+        // RFC 6797 §8.1: only first Strict-Transport-Security header counts.
+        assert!(!has_valid_hsts_max_age("max-age=0, max-age=31536000"));
+        assert!(has_valid_hsts_max_age("max-age=31536000, max-age=0"));
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert(
+            "strict-transport-security".to_string(),
+            "max-age=\"31536000\"".to_string(),
+        );
+        let checks: HashMap<_, _> = header_security_checks(&hdrs, "https://ministry.gov.in/")
+            .into_iter()
+            .collect();
+        assert_eq!(checks["hsts_header"], "observed");
+
+        hdrs.insert(
+            "strict-transport-security".to_string(),
+            "x-max-age=31536000".to_string(),
+        );
+        let bad_checks: HashMap<_, _> = header_security_checks(&hdrs, "https://ministry.gov.in/")
+            .into_iter()
+            .collect();
+        assert_eq!(bad_checks["hsts_header"], "not_observed");
     }
 }

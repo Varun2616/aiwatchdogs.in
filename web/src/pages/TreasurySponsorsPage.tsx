@@ -507,31 +507,46 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
             </span>
           </div>
 
-          {ledgerLoading ? (
-            <div className="state-banner">Loading ledger entries…</div>
-          ) : treasuryError && !treasury ? (
-            <div className="state-banner" role="alert">
-              <div
-                className="state-banner-row"
-                style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
-              >
-                <span>Could not load treasury ledger transactions: {treasuryError}</span>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-xs"
-                  onClick={() => setRetryTick((n) => n + 1)}
-                >
-                  Retry
-                </button>
-              </div>
-            </div>
-          ) : entries.length === 0 ? (
-            <div className="state-banner">
-              {ledgerPage > 0
-                ? 'No ledger entries on this page.'
-                : 'No treasury ledger transactions have been recorded yet.'}
-            </div>
-          ) : (
+          {(() => {
+            const pageMatchesRequested =
+              treasury != null && treasury.offset === ledgerPage * LEDGER_PAGE_SIZE;
+            if (ledgerLoading) {
+              return <div className="state-banner">Loading ledger entries…</div>;
+            }
+            if (treasuryError && !pageMatchesRequested) {
+              return (
+                <div className="state-banner" role="alert">
+                  <div
+                    className="state-banner-row"
+                    style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
+                  >
+                    <span>Could not load treasury ledger transactions: {treasuryError}</span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      onClick={() => setRetryTick((n) => n + 1)}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              );
+            }
+            if (!pageMatchesRequested || entries.length === 0) {
+              return (
+                <div className="state-banner">
+                  {ledgerPage > 0
+                    ? 'No ledger entries on this page.'
+                    : 'No treasury ledger transactions have been recorded yet.'}
+                </div>
+              );
+            }
+            return null;
+          })()}
+          {!ledgerLoading &&
+            treasury != null &&
+            treasury.offset === ledgerPage * LEDGER_PAGE_SIZE &&
+            entries.length > 0 && (
             <div className="table-wrap">
               <table className="ledger-table">
                 <thead>

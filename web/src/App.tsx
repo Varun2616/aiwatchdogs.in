@@ -67,7 +67,7 @@ export function matchSingleSegment(cleanPath: string, prefix: string): string | 
   const rest = cleanPath.slice(prefix.length);
   if (!rest || rest.includes('/') || rest.includes('\\')) return null;
   const decoded = safeDecodeURIComponent(rest);
-  if (!decoded || decoded.includes('/') || decoded.includes('\\')) return null;
+  if (!decoded || !decoded.trim() || decoded.includes('/') || decoded.includes('\\')) return null;
   return decoded;
 }
 
@@ -403,19 +403,58 @@ function AppShell() {
     initAnalytics();
   }, []);
 
-  // Belt-and-suspenders Vite lazy chunk preload recovery after deploys (mirrors theme-init.js)
+  // Fallback Vite lazy chunk preload recovery when theme-init.js did not run.
+  // When theme-init.js is present it already owns vite:preloadError with an async
+  // cache-busting fetch probe; never race it with a synchronous reload (WEB-01).
   useEffect(() => {
+    const win = window as Window & { __awTriggerStaleReload?: () => void };
+    if (typeof win.__awTriggerStaleReload === 'function') return;
+    let inFlight = false;
     const onPreloadError = (event: Event) => {
       event.preventDefault();
+      if (inFlight) return;
+      const key = 'aw.staleReload';
       try {
-        const key = 'aw.staleReload';
         const last = Number(window.sessionStorage.getItem(key) || 0);
         if (Date.now() - last < 60_000) return;
-        window.sessionStorage.setItem(key, String(Date.now()));
       } catch {
         return;
       }
-      window.location.reload();
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const doReload = () => {
+        try {
+          window.sessionStorage.setItem(key, String(Date.now()));
+        } catch {
+          return;
+        }
+        window.location.reload();
+      };
+      if (typeof window.fetch === 'function') {
+        inFlight = true;
+        window
+          .fetch(window.location.href, {
+            cache: 'reload',
+            credentials: 'same-origin',
+            headers: { Accept: 'text/html,application/xhtml+xml' },
+          })
+          .then((res) => {
+            if (!res || !res.ok) return null;
+            const ct = (res.headers?.get('content-type') || '').toLowerCase();
+            if (!ct.includes('text/html')) return null;
+            return res.text().then(() => {
+              if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+              doReload();
+            });
+          })
+          .catch(() => {
+            // Never reload or stamp throttle on transient network/offline failures.
+          })
+          .finally(() => {
+            inFlight = false;
+          });
+      } else {
+        doReload();
+      }
     };
     window.addEventListener('vite:preloadError', onPreloadError);
     return () => window.removeEventListener('vite:preloadError', onPreloadError);

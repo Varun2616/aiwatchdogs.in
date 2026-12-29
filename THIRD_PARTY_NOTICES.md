@@ -222,7 +222,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `cfg-if` | `1.0.5` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cfg-if |
 | `cfg_aliases` | `0.2.2` | `MIT` | https://github.com/katharostech/cfg_aliases |
 | `chacha20` | `0.10.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/stream-ciphers |
-| `chrono` | `0.4.45` | `MIT OR Apache-2.0` | https://github.com/chronotope/chrono |
+| `chrono` | `0.4.46` | `MIT OR Apache-2.0` | https://github.com/chronotope/chrono |
 | `cipher` | `0.4.4` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `cipher` | `0.5.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `clap` | `4.6.10` | `MIT OR Apache-2.0` | https://github.com/clap-rs/clap |
@@ -247,7 +247,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `crossbeam-epoch` | `0.9.21` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-queue` | `0.3.14` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | `0.8.23` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
-| `crowdsourcecompute` | `2.9.0` | `MIT` | https://github.com/aiwatchdogsindia/crowdsourcecompute |
+| `crowdsourcecompute` | `2.10.0` | `MIT` | https://github.com/aiwatchdogsindia/crowdsourcecompute |
 | `crypto-common` | `0.1.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `crypto-common` | `0.2.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `cssparser` | `0.38.0` | `MPL-2.0` | https://github.com/servo/rust-cssparser |
@@ -419,9 +419,9 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `scraper` | `0.29.0` | `ISC` | https://github.com/rust-scraper/scraper |
 | `selectors` | `0.41.0` | `MPL-2.0` | https://github.com/servo/stylo |
 | `semver` | `1.0.28` | `MIT OR Apache-2.0` | https://github.com/dtolnay/semver |
-| `serde` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
-| `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
-| `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
+| `serde` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
+| `serde_core` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
+| `serde_derive` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
 | `serde_path_to_error` | `0.1.20` | `MIT OR Apache-2.0` | https://github.com/dtolnay/path-to-error |
 | `serde_urlencoded` | `0.7.1` | `MIT/Apache-2.0` | https://github.com/nox/serde_urlencoded |
@@ -464,7 +464,7 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `thread_local` | `1.1.10` | `MIT OR Apache-2.0` | https://github.com/Amanieu/thread_local-rs |
 | `tinystr` | `0.8.5` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `tinyvec` | `1.13.3` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/tinyvec |
-| `tokio` | `1.54.1` | `MIT` | https://github.com/tokio-rs/tokio |
+| `tokio` | `1.54.2` | `MIT` | https://github.com/tokio-rs/tokio |
 | `tokio-macros` | `2.7.2` | `MIT` | https://github.com/tokio-rs/tokio |
 | `tokio-rustls` | `0.26.6` | `MIT OR Apache-2.0` | https://github.com/rustls/tokio-rustls |
 | `tokio-stream` | `0.1.19` | `MIT` | https://github.com/tokio-rs/tokio |
@@ -594,23 +594,23 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `@esbuild/win32-arm64` | `0.28.2` | `MIT` | dev (transitive) |
 | `@esbuild/win32-ia32` | `0.28.2` | `MIT` | dev (transitive) |
 | `@esbuild/win32-x64` | `0.28.2` | `MIT` | dev (transitive) |
-| `@oxc-project/types` | `0.160.0` | `MIT` | dev (transitive) |
-| `@rolldown/binding-android-arm-eabi` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-android-arm64` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-darwin-arm64` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-darwin-x64` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-freebsd-x64` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-linux-arm-gnueabihf` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-linux-arm64-gnu` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-linux-arm64-musl` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-linux-ppc64-gnu` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-linux-s390x-gnu` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-linux-x64-gnu` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-linux-x64-musl` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-openharmony-arm64` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-wasm32-wasi` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-win32-arm64-msvc` | `1.3.4` | `MIT` | dev (transitive) |
-| `@rolldown/binding-win32-x64-msvc` | `1.3.4` | `MIT` | dev (transitive) |
+| `@oxc-project/types` | `0.161.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-android-arm-eabi` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-android-arm64` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-darwin-arm64` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-darwin-x64` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-freebsd-x64` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-linux-arm-gnueabihf` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-linux-arm64-gnu` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-linux-arm64-musl` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-linux-ppc64-gnu` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-linux-s390x-gnu` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-linux-x64-gnu` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-linux-x64-musl` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-openharmony-arm64` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-wasm32-wasi` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-win32-arm64-msvc` | `1.4.0` | `MIT` | dev (transitive) |
+| `@rolldown/binding-win32-x64-msvc` | `1.4.0` | `MIT` | dev (transitive) |
 | `@rolldown/pluginutils` | `1.1.1` | `MIT` | dev (transitive) |
 | `@types/react` | `19.3.3` | `MIT` | dev (direct) |
 | `@types/react-dom` | `19.3.0` | `MIT` | dev (direct) |
@@ -632,20 +632,20 @@ Per MPL-2.0 Section 3.2, source code for these unmodified upstream crates is ava
 | `lightningcss-linux-x64-musl` | `1.33.0` | `MPL-2.0` | dev (transitive) |
 | `lightningcss-win32-arm64-msvc` | `1.33.0` | `MPL-2.0` | dev (transitive) |
 | `lightningcss-win32-x64-msvc` | `1.33.0` | `MPL-2.0` | dev (transitive) |
-| `lucide-react` | `1.86.0` | `ISC` | runtime (direct) |
+| `lucide-react` | `1.91.0` | `ISC` | runtime (direct) |
 | `nanoid` | `3.3.20` | `MIT` | dev (transitive) |
 | `napi-windows-process-start-time` | `0.1.0` | `MIT` | dev (transitive) |
 | `picocolors` | `1.1.1` | `ISC` | dev (transitive) |
 | `picomatch` | `4.0.7` | `MIT` | dev (transitive) |
-| `postcss` | `8.5.33` | `MIT` | dev (transitive) |
+| `postcss` | `8.5.34` | `MIT` | dev (transitive) |
 | `react` | `19.3.1` | `MIT` | runtime (direct) |
 | `react-dom` | `19.3.1` | `MIT` | runtime (direct) |
-| `rolldown` | `1.3.4` | `MIT` | dev (transitive) |
+| `rolldown` | `1.4.0` | `MIT` | dev (transitive) |
 | `scheduler` | `0.28.0` | `MIT` | runtime (transitive) |
-| `source-map-js` | `1.2.4` | `BSD-3-Clause` | dev (transitive) |
+| `source-map-js` | `1.3.0` | `BSD-3-Clause` | dev (transitive) |
 | `tinyglobby` | `0.2.17` | `MIT` | dev (transitive) |
 | `typescript` | `5.8.3` | `Apache-2.0` | dev (direct) |
-| `vite` | `8.4.0` | `MIT` | dev (direct) |
+| `vite` | `8.4.2` | `MIT` | dev (direct) |
 
 ---
 

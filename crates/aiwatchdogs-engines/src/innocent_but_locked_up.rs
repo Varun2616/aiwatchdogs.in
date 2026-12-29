@@ -226,7 +226,7 @@ static STAGE_2_PASSAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static STAGE_3_PASSAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:contempt(?:\s+of\s+court|\s+petition|\s+case|\s+proceeding|\s+notice|\s+action|\s+jurisdiction)?|contemnor|cocp|cont\.?\s*cas|ccp\s*\(|article\s*215|art\.?\s*215|habeas\s+corpus|compensation|exemplary\s+costs|costs\s+of\s+(?:rs\.?|inr|₹)|show[\s-]*cause\s+notice|judicial\s+inquiry|departmental\s+enquir(?:y|ies)|disciplinary\s+action)\b",
+        r"(?i)(?:\b(?:contempt(?:\s+of\s+court|\s+petition|\s+case|\s+proceeding|\s+notice|\s+action|\s+jurisdiction)?|contemnor|cocp|cont\.?\s*cas|article\s*215|art\.?\s*215|habeas\s+corpus|compensation|exemplary\s+costs|show[\s-]*cause\s+notice|judicial\s+inquiry|departmental\s+enquir(?:y|ies)|disciplinary\s+action)\b|\bccp\s*\(|\bcosts\s+of\s+(?:rs\.?|inr|₹)\s*[0-9])",
     )
     .expect("valid STAGE_3_PASSAGE_RE")
 });
@@ -326,8 +326,16 @@ static DECISION_BREAK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid decision boundary")
 });
 static OTHER_AMOUNT_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:[$€£]|\b(?:usd|eur|gbp|aud|cad|from|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|crores?|lakhs?|lacs?))\s*$")
-        .expect("valid foreign, previous or compound amount")
+    Regex::new(
+        r"(?i)(?:(?:[$€£]|\b(?:usd|eur|gbp|aud|cad|from))\s*|\b(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+|\b(?:hundred|crores?|crs?\.?|lakhs?|lacs?)(?:\s+and)?\s+)$",
+    )
+    .expect("valid foreign, previous or compound amount")
+});
+static HUNDRED_MULTIPLIER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:[0-9]+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)[\s-]+$",
+    )
+    .expect("valid hundred multiplier prefix")
 });
 static OTHER_AMOUNT_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:[.,][0-9]|\s*(?:%|usd\b|eur\b|gbp\b))").expect("valid non-INR suffix")
@@ -758,7 +766,11 @@ fn is_release_remedy_disqualified(raw_text: &str, match_start: usize, match_end:
     if RELEASE_REMEDY_TRAIL_NEG_RE.is_match(trail) {
         return true;
     }
-    if matched.len() >= 5 && matched[..5].eq_ignore_ascii_case("until") {
+    if matched
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"until"))
+    {
         // "not released until the release order dated ..." confirms a delayed release
         // remedy; do NOT run STAGE_4_NEGATION_RE against the preceding delay clause.
         return false;
@@ -1301,6 +1313,11 @@ fn verify_compensation_inr_in_segments(comp_inr: f64, segments: &[TextSegment]) 
                 continue;
             }
             if let (Some(w), Some(u)) = (caps.get(1), caps.get(2)) {
+                if w.as_str().eq_ignore_ascii_case("hundred")
+                    && HUNDRED_MULTIPLIER_PREFIX_RE.is_match(&folded[..full.start()])
+                {
+                    continue;
+                }
                 if let Some(base) = parse_indian_word_number(w.as_str()) {
                     if matches_amount(base * unit_multiplier(Some(u.as_str()))) {
                         return true;
@@ -1514,10 +1531,11 @@ fn strip_invisible_and_nfkc(text: &str) -> String {
         if ch.is_control() && !matches!(ch, '\n' | '\t' | ' ') {
             continue;
         }
+        if ch.is_whitespace() && !matches!(ch, '\n' | '\t' | ' ') {
+            out.push(' ');
+            continue;
+        }
         match ch {
-            '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
-                out.push(' ');
-            }
             '\u{FB00}' => out.push_str("ff"),
             '\u{FB01}' => out.push_str("fi"),
             '\u{FB02}' => out.push_str("fl"),
@@ -1943,6 +1961,7 @@ fn flatten_record_text(rec: &Record, depth: usize) -> String {
                 return s.clone();
             }
         }
+        return String::new();
     }
     let mut parts = Vec::new();
     for (k, v) in rec {
@@ -2812,15 +2831,18 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
         (None, None) => None,
     };
 
-    // Never clear timely_release_or_compliant when overrun_days > 1, stage_2, or stage_3 contempt is set.
+    // Never clear timely_release_or_compliant when overrun_days > 1, stage_2, stage_3 contempt, or compensation > 0 is set.
     if overrun_mechanism == "timely_release_or_compliant"
-        && (contradiction_overrun_days.is_some_and(|d| d > 1) || claimed_stage_2 || claimed_stage_3)
+        && (contradiction_overrun_days.is_some_and(|d| d > 1)
+            || claimed_stage_2
+            || claimed_stage_3
+            || explicit_compensation_inr.is_some_and(|c| c > 0.0))
     {
         return Ok(make_unevaluable(
             meta,
             "contradictory_compliant_spec",
             format!(
-                "P10 unevaluable ({case_key}): timely_release_or_compliant conflicts with custody overrun > 1 day or continued detention/contempt."
+                "P10 unevaluable ({case_key}): timely_release_or_compliant conflicts with custody overrun > 1 day, continued detention/contempt, or claimed compensation."
             ),
             &case_key,
         ));
@@ -3299,9 +3321,9 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                     || derived_overrun_days.is_some_and(|d| d != 0);
                 let compliant_zero_supported = overrun_mechanism == "timely_release_or_compliant"
                     && !stage_2
-                    && !interval_conflict
                     && !all_stage_segments.is_empty();
                 if !stage_2
+                    && !interval_conflict
                     && (compliant_zero_supported
                         || verify_overrun_days_in_segments(
                             0,
@@ -3686,7 +3708,17 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             acq_dt,
         )
         .verified;
-        if compensation_inr.is_some_and(|c| c > 0.0) || doc_has_stage_2 || doc_has_stage_3 {
+        let doc_order_dt = verified_order_dt.or(acq_dt);
+        let doc_release_overrun = doc_order_dt.is_some_and(|odt| {
+            extract_explicit_release_dates(&all_stage_segments, Some(odt))
+                .into_iter()
+                .any(|rel_dt| (rel_dt - odt).num_days() > 1)
+        });
+        if compensation_inr.is_some_and(|c| c > 0.0)
+            || doc_has_stage_2
+            || doc_has_stage_3
+            || doc_release_overrun
+        {
             meta.insert(
                 "contradicting_stage_2_detected".into(),
                 json!(doc_has_stage_2),
@@ -3695,12 +3727,16 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
                 "contradicting_stage_3_detected".into(),
                 json!(doc_has_stage_3),
             );
+            meta.insert(
+                "contradicting_release_overrun_detected".into(),
+                json!(doc_release_overrun),
+            );
             meta.insert("compensation_inr".into(), json!(compensation_inr));
             return Ok(make_unevaluable(
                 meta,
                 "contradictory_compliant_spec",
                 format!(
-                    "P10 unevaluable ({case_key}): timely_release_or_compliant conflicts with verified continued detention, contempt/remedial passage, or ordered compensation in official document bytes."
+                    "P10 unevaluable ({case_key}): timely_release_or_compliant conflicts with verified continued detention, release overrun > 1 day, contempt/remedial passage, or ordered compensation in official document bytes."
                 ),
                 &case_key,
             ));
@@ -3913,11 +3949,15 @@ pub fn run_p10(records: &[Record], ctx: &Context) -> Result<EngineOutput, Engine
             .or(verified_order_dt),
         Some(year),
     );
-    let fy_start = indian_fy_from_date(verified_order_dt.or(doc_dt), Some(year));
-    let fy_end = indian_fy_from_date(
-        effective_release_dt.or(contempt_order_dt).or(doc_dt),
-        Some(year),
-    );
+    let observed_event_dates = [
+        verified_order_dt,
+        effective_release_dt,
+        contempt_order_dt,
+        doc_dt,
+    ];
+    let fy_start =
+        indian_fy_from_date(observed_event_dates.into_iter().flatten().min(), Some(year));
+    let fy_end = indian_fy_from_date(observed_event_dates.into_iter().flatten().max(), Some(year));
 
     let custody_cit = build_citation(
         "acquittal_and_custody_order",
@@ -7156,5 +7196,272 @@ mod tests {
             .verified,
             "negated release order must remain rejected"
         );
+    }
+
+    #[test]
+    fn eng02_release_remedy_utf8_and_unicode_whitespace_no_panic() {
+        // Must not panic on U+2028 (Line Separator), U+2029 (Paragraph Separator), U+1680 (Ogham Space),
+        // or U+017F (Latin long s 'ſ').
+        for text in [
+            "Court sent\u{2028}release order on 2025-06-24.",
+            "Court sent\u{2029}release order on 2025-06-24.",
+            "Court sent\u{1680}release order on 2025-06-24.",
+            "Court pa\u{017f}\u{017f}ed release order on 2025-06-24.",
+        ] {
+            let ev = verify_passage(
+                4,
+                true,
+                &[],
+                &[custody_segment(text)],
+                None,
+                None,
+                &RELEASE_REMEDY,
+                true,
+            );
+            assert!(
+                ev.verified,
+                "expected non-panicking verification for: {text:?}"
+            );
+        }
+        assert_eq!(
+            strip_invisible_and_nfkc("a\u{2028}b\u{2029}c\u{1680}d"),
+            "a b c d"
+        );
+    }
+
+    #[test]
+    fn eng24_compound_compensation_amounts_reject_undercount_suffixes() {
+        // Hyphenated tens ("twenty-two lakh"), 'and'-joined compound ("Rs 5 lakh and 25 thousand",
+        // "Rs 1 crore and 5 lakh"), and multiplied hundred ("five hundred thousand") must NOT verify
+        // their trailing sub-parts alone.
+        let s1 = [custody_segment(
+            "The High Court awarded twenty-two lakh rupees as compensation for illegal detention.",
+        )];
+        assert!(
+            !verify_compensation_inr_in_segments(200_000.0, &s1),
+            "twenty-two lakh must not verify 2 lakh"
+        );
+
+        let s2 = [custody_segment(
+            "The High Court awarded compensation of Rs 5 lakh and 25 thousand for unlawful detention.",
+        )];
+        assert!(
+            !verify_compensation_inr_in_segments(25_000.0, &s2),
+            "Rs 5 lakh and 25 thousand must not verify 25,000"
+        );
+        assert!(
+            !verify_compensation_inr_in_segments(500_000.0, &s2),
+            "Rs 5 lakh and 25 thousand must not verify 5,00,000 alone"
+        );
+
+        let s3 = [custody_segment(
+            "The Court directed payment of compensation of Rs 1 crore and 5 lakh to the petitioner.",
+        )];
+        assert!(
+            !verify_compensation_inr_in_segments(500_000.0, &s3),
+            "Rs 1 crore and 5 lakh must not verify 5 lakh"
+        );
+
+        let s4 = [custody_segment(
+            "The Court awarded five hundred thousand rupees as compensation for illegal custody.",
+        )];
+        assert!(
+            !verify_compensation_inr_in_segments(100_000.0, &s4),
+            "five hundred thousand must not verify 100,000"
+        );
+
+        // Positive control: standalone twenty-five lakh still verifies cleanly.
+        let s_ok = [custody_segment(
+            "The High Court awarded twenty-five lakh rupees as compensation for illegal detention.",
+        )];
+        assert!(verify_compensation_inr_in_segments(2_500_000.0, &s_ok));
+    }
+
+    #[test]
+    fn eng46_overrun_days_zero_blocked_by_interval_conflict() {
+        let mut spec = base_spec("warrant_or_faster_transmission_delay");
+        spec.insert("stage_1_acquittal_verified".into(), json!(true));
+        spec.insert("stage_2_continued_detention_verified".into(), json!(false));
+        spec.insert("stage_3_contempt_verified".into(), json!(false));
+        spec.insert("stage_4_release_verified".into(), json!(true));
+        spec.insert("acquittal_order_date".into(), json!("2025-01-01"));
+        spec.insert("release_date".into(), json!("2025-02-15"));
+        spec.insert("contempt_filing_date".into(), Value::Null);
+        spec.insert("contempt_order_date".into(), Value::Null);
+        spec.insert("compensation_inr".into(), Value::Null);
+        spec.insert("overrun_days".into(), json!(0));
+        spec.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["bail order", "FASTER"]),
+        );
+        spec.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["without delay", "subsequently released"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
+        let recs = vec![make_rec(
+            "primary",
+            "Bail order transmitted via FASTER on 01.01.2025. The State shall file a reply without delay. The prisoner was subsequently released.",
+            None,
+            None,
+        )];
+        let out = run_p10(&recs, &ctx).expect("p10 eng46");
+        assert_eq!(out.leads.len(), 1, "expected lead: {:?}", out.engine_meta);
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("overrun_days"),
+            Some(&Value::Null),
+            "overrun_days=0 must NOT verify when derived_overrun_days=45"
+        );
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("overrun_days_verified"),
+            Some(&json!(false))
+        );
+    }
+
+    #[test]
+    fn eng47_timely_release_rejects_claimed_compensation_and_documented_release_overrun() {
+        // 1. Spec claims compensation_inr > 0 alongside timely_release_or_compliant -> contradictory_compliant_spec.
+        let mut spec_comp = base_spec("timely_release_or_compliant");
+        spec_comp.insert("stage_2_continued_detention_verified".into(), json!(false));
+        spec_comp.insert("stage_3_contempt_verified".into(), json!(false));
+        spec_comp.insert("overrun_days".into(), Value::Null);
+        spec_comp.insert("release_date".into(), Value::Null);
+        spec_comp.insert("compensation_inr".into(), json!(500_000.0));
+        let mut ctx_comp = Map::new();
+        ctx_comp.insert("innocent_but_locked_up".into(), Value::Object(spec_comp));
+        let recs_clean = vec![make_rec(
+            "primary",
+            "The accused was acquitted on 01.01.2025 and released from Central Jail on 01.01.2025.",
+            None,
+            None,
+        )];
+        let out_comp = run_p10(&recs_clean, &ctx_comp).expect("p10 eng47 comp");
+        assert_eq!(out_comp.cleared_count, 0);
+        assert_eq!(out_comp.unevaluable_count, 1);
+        assert_eq!(
+            out_comp.engine_meta.get("reason"),
+            Some(&json!("contradictory_compliant_spec"))
+        );
+
+        // 2. Spec sets release_date=null but verified doc shows release 134 days after acquittal -> contradictory_compliant_spec.
+        let mut spec_rel = base_spec("timely_release_or_compliant");
+        spec_rel.insert("stage_1_acquittal_verified".into(), json!(true));
+        spec_rel.insert("stage_2_continued_detention_verified".into(), json!(false));
+        spec_rel.insert("stage_3_contempt_verified".into(), json!(false));
+        spec_rel.insert("stage_4_release_verified".into(), json!(true));
+        spec_rel.insert("acquittal_order_date".into(), json!("2025-01-01"));
+        spec_rel.insert("release_date".into(), Value::Null);
+        spec_rel.insert("contempt_filing_date".into(), Value::Null);
+        spec_rel.insert("contempt_order_date".into(), Value::Null);
+        spec_rel.insert("overrun_days".into(), Value::Null);
+        spec_rel.insert("compensation_inr".into(), Value::Null);
+        spec_rel.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["acquitted", "01.01.2025"]),
+        );
+        spec_rel.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["Central Jail", "15.05.2025"]),
+        );
+        let mut ctx_rel = Map::new();
+        ctx_rel.insert("innocent_but_locked_up".into(), Value::Object(spec_rel));
+        let recs_late = vec![make_rec(
+            "primary",
+            "The petitioner was acquitted on 01.01.2025 and was released from Central Jail on 15.05.2025.",
+            None,
+            None,
+        )];
+        let out_rel = run_p10(&recs_late, &ctx_rel).expect("p10 eng47 doc release overrun");
+        assert_eq!(out_rel.cleared_count, 0);
+        assert_eq!(out_rel.unevaluable_count, 1);
+        assert_eq!(
+            out_rel.engine_meta.get("reason"),
+            Some(&json!("contradictory_compliant_spec"))
+        );
+    }
+
+    #[test]
+    fn eng48_blank_page_records_do_not_synthesize_fake_text() {
+        let blank_pages: Vec<Record> = (1..=6)
+            .map(|p| {
+                serde_json::from_value(json!({
+                    "page": p,
+                    "raw_text": "   "
+                }))
+                .unwrap()
+            })
+            .collect();
+        for rec in &blank_pages {
+            assert!(
+                flatten_record_text(rec, 0).is_empty(),
+                "blank page record must flatten to empty string, not 'page: N'"
+            );
+        }
+        let mut spec = base_spec("timely_release_or_compliant");
+        spec.insert("stage_2_continued_detention_verified".into(), json!(false));
+        spec.insert("stage_3_contempt_verified".into(), json!(false));
+        spec.insert("overrun_days".into(), Value::Null);
+        spec.insert("release_date".into(), Value::Null);
+        spec.insert("compensation_inr".into(), Value::Null);
+        let mut ctx = Map::new();
+        ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
+        let out = run_p10(&blank_pages, &ctx).expect("p10 eng48");
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(
+            out.engine_meta.get("reason"),
+            Some(&json!("unreadable_or_empty_document"))
+        );
+    }
+
+    #[test]
+    fn eng58_fiscal_year_start_never_exceeds_fiscal_year_end() {
+        // Release in Feb 2025 (FY2024-25), contempt/compliance order in May 2025 (FY2025-26),
+        // with verified_order_dt = None (order date not printed in doc).
+        let mut spec = base_spec("post_acquittal_contempt_overrun");
+        spec.insert("year".into(), json!(2025));
+        spec.insert("document_date".into(), json!("2025-05-15"));
+        spec.insert("acquittal_order_date".into(), json!("2025-01-10"));
+        spec.insert("contempt_filing_date".into(), json!("2025-03-01"));
+        spec.insert("contempt_order_date".into(), json!("2025-05-15"));
+        spec.insert("release_date".into(), json!("2025-02-10"));
+        spec.insert("overrun_days".into(), Value::Null);
+        spec.insert("compensation_inr".into(), Value::Null);
+        spec.insert(
+            "custody_order_evidence_tokens".into(),
+            json!(["acquitted", "remained in jail"]),
+        );
+        spec.insert(
+            "contempt_or_outcome_evidence_tokens".into(),
+            json!(["contempt petition", "10.02.2025"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("innocent_but_locked_up".into(), Value::Object(spec));
+        // Note: doc omits 10.01.2025 so verified_order_dt is None, while release 10.02.2025 is verified.
+        let recs = vec![make_rec(
+            "primary",
+            "The accused was acquitted by the Sessions Court but remained in jail despite the order. In the contempt petition, the prisoner was released from District Jail on 10.02.2025.",
+            None,
+            None,
+        )];
+        let out = run_p10(&recs, &ctx).expect("p10 eng58");
+        assert_eq!(out.leads.len(), 1, "expected lead: {:?}", out.engine_meta);
+        assert_eq!(out.leads[0].fiscal_year_start.as_deref(), Some("FY2024-25"));
+        assert_eq!(out.leads[0].fiscal_year_end.as_deref(), Some("FY2025-26"));
+    }
+
+    #[test]
+    fn eng59_stage_3_matches_costs_of_rupee_symbol_amount() {
+        let segs = [custody_segment(
+            "The High Court imposed costs of ₹ 50,000 on the State for delayed release.",
+        )];
+        assert!(
+            verify_stage_passage(3, true, &[], &segs, None, None).verified,
+            "STAGE_3_PASSAGE_RE must match 'costs of ₹ 50,000'"
+        );
+        let segs_tight = [custody_segment(
+            "The High Court imposed costs of ₹50,000 on the State.",
+        )];
+        assert!(verify_stage_passage(3, true, &[], &segs_tight, None, None).verified);
     }
 }

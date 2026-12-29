@@ -919,7 +919,7 @@ fn nit_procurement_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:notice\s+inviting\s+tender|\b(?:e|re)[\s-]?nit\b|\bnit[\s/.-]*(?:cell|division|branch|section|wing|unit|circle|sub[\s-]?division|no\.?|number|ref\.?|reference|date|dated|id|tender|tenders|bid|bids|procurement|notice|work|works)\b|\b(?:pwd|public\s+works|municipal|panchayat|zilla|zila|state\s+govt|state\s+government|tender)\b)",
+            r"(?i)(?:notice\s+inviting\s+tenders?|\b(?:e|re)[\s-]?nits?\b|\bnits?[\s/.-]*(?:cell|division|branch|section|wing|unit|circle|sub[\s-]?division|no\.?|number|ref\.?|reference|date|dated|id|tender|tenders|bid|bids|procurement|notice|work|works)\b|\b(?:pwd|public\s+works|municipal|panchayat|zilla|zila|state\s+govt|state\s+government|tenders?)\b)",
         )
         .expect("valid nit_procurement_re")
     })
@@ -1488,25 +1488,43 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
         .to_ascii_lowercase();
     let combined = format!("{slug} {pillar} {title} {summary} {entity} {authority} {rule}");
 
-    let slice: &[&str] = if pillar == "justice"
-        || contains_any_cue(
-            &combined,
-            &[
-                "judicial",
-                "judiciary",
-                "high court",
-                "district court",
-                "supreme court",
-                "judge",
-                "judges",
-                "court infrastructure",
-                "njdg",
-                "ecourts",
-                "collegium",
-                "tribunal",
-                "tribunals",
-            ],
-        ) {
+    let slice: &[&str] = if pillar == "justice" {
+        JUDICIAL_RECORDS
+    } else if pillar == "procurement" {
+        PROCUREMENT_RECORDS
+    } else if contains_any_cue(
+        &combined,
+        &[
+            "ngt",
+            "national green tribunal",
+            "pollution",
+            "environmental compensation",
+            "cpcb",
+            "spcb",
+            "effluent",
+            "effluents",
+            "air quality",
+        ],
+    ) {
+        POLLUTION_RECORDS
+    } else if contains_any_cue(
+        &combined,
+        &[
+            "judicial",
+            "judiciary",
+            "high court",
+            "district court",
+            "supreme court",
+            "judge",
+            "judges",
+            "court infrastructure",
+            "njdg",
+            "ecourts",
+            "collegium",
+            "tribunal",
+            "tribunals",
+        ],
+    ) {
         JUDICIAL_RECORDS
     } else if contains_any_cue(
         &combined,
@@ -1520,14 +1538,16 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
             "fellowships",
             "iit",
             "iits",
-            "nit",
-            "nits",
+            "national institute of technology",
+            "national institutes of technology",
             "iim",
             "iims",
             "higher education",
             "academic",
         ],
-    ) {
+    ) || is_nit_institute_text(&combined)
+        || (contains_letter_bounded(&combined, "nits") && !nit_procurement_re().is_match(&combined))
+    {
         HIGHER_ED_RECORDS
     } else if contains_any_cue(
         &combined,
@@ -1605,21 +1625,6 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
     } else if contains_any_cue(
         &combined,
         &[
-            "ngt",
-            "national green tribunal",
-            "pollution",
-            "environmental compensation",
-            "cpcb",
-            "spcb",
-            "effluent",
-            "effluents",
-            "air quality",
-        ],
-    ) {
-        POLLUTION_RECORDS
-    } else if contains_any_cue(
-        &combined,
-        &[
             "write-off",
             "write-offs",
             "written off",
@@ -1681,19 +1686,17 @@ fn requested_records_for_finding(method_code: &str, finding: &Value) -> Vec<Stri
         )
     {
         CAG_AUDIT_RECORDS
-    } else if pillar == "procurement"
-        || contains_any_cue(
-            &combined,
-            &[
-                "tender",
-                "tenders",
-                "procurement",
-                "bidder",
-                "bidders",
-                "award of contract",
-            ],
-        )
-    {
+    } else if contains_any_cue(
+        &combined,
+        &[
+            "tender",
+            "tenders",
+            "procurement",
+            "bidder",
+            "bidders",
+            "award of contract",
+        ],
+    ) {
         PROCUREMENT_RECORDS
     } else if pillar == "budget"
         || contains_any_cue(
@@ -2742,5 +2745,171 @@ mod tests {
                 "clean_single_line not idempotent: {cleaned:?}"
             );
         }
+    }
+
+    #[test]
+    fn core02_ngt_pollution_and_nit_procurement_record_routing() {
+        // National Green Tribunal pollution findings must route to POLLUTION_RECORDS, not JUDICIAL_RECORDS
+        let ngt_draft = generate_rti_draft(
+            &json!({
+                "methodology_code": "S1",
+                "pillar": "audit",
+                "title": "Unrecovered environmental compensation ordered by National Green Tribunal",
+                "entity_name": "Central Pollution Control Board",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26"
+            }),
+            None,
+        )
+        .expect("NGT pollution draft");
+        assert!(
+            ngt_draft
+                .body_text
+                .to_ascii_lowercase()
+                .contains("environmental compensation"),
+            "CORE-02 NGT finding misrouted: {}",
+            ngt_draft.body_text
+        );
+        assert!(
+            !ngt_draft.body_text.to_ascii_lowercase().contains("ecourts"),
+            "CORE-02 NGT finding leaked judicial template: {}",
+            ngt_draft.body_text
+        );
+
+        // Non-NGT tribunals still route to JUDICIAL_RECORDS
+        let cat_draft = generate_rti_draft(
+            &json!({
+                "methodology_code": "S1",
+                "pillar": "audit",
+                "title": "Sanctioned post vacancies at Central Administrative Tribunal",
+                "entity_name": "Central Administrative Tribunal",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26"
+            }),
+            None,
+        )
+        .expect("CAT tribunal draft");
+        assert!(
+            cat_draft
+                .body_text
+                .to_ascii_lowercase()
+                .contains("judicial posts"),
+            "non-NGT tribunal should still route to judicial records: {}",
+            cat_draft.body_text
+        );
+
+        // Notice Inviting Tender ("NIT" / "NITs") must route to PROCUREMENT_RECORDS, not HIGHER_ED_RECORDS
+        let nit_proc_draft = generate_rti_draft(
+            &json!({
+                "methodology_code": "S1",
+                "pillar": "procurement",
+                "title": "Single-bid road tender NIT 2025/PWD/12",
+                "entity_name": "Assam Public Works Department",
+                "jurisdiction": "State:Assam",
+                "fiscal_year": "FY2025-26"
+            }),
+            None,
+        )
+        .expect("NIT procurement draft");
+        let nit_low = nit_proc_draft.body_text.to_ascii_lowercase();
+        assert!(
+            nit_low.contains("tender") || nit_low.contains("bid"),
+            "CORE-02 NIT tender misrouted: {}",
+            nit_proc_draft.body_text
+        );
+        assert!(
+            !nit_low.contains("faculty") && !nit_low.contains("scholarship"),
+            "CORE-02 NIT tender leaked higher-ed template: {}",
+            nit_proc_draft.body_text
+        );
+
+        // Even without pillar == "procurement", plural "NITs" in a PWD tender context must not hit HIGHER_ED_RECORDS
+        let nits_audit_draft = generate_rti_draft(
+            &json!({
+                "methodology_code": "S1",
+                "pillar": "audit",
+                "title": "Multiple NITs issued for state road tenders",
+                "entity_name": "Assam Public Works Department",
+                "jurisdiction": "State:Assam",
+                "fiscal_year": "FY2025-26"
+            }),
+            None,
+        )
+        .expect("PWD NITs draft");
+        assert!(
+            !nits_audit_draft
+                .body_text
+                .to_ascii_lowercase()
+                .contains("faculty"),
+            "CORE-02 PWD NITs misrouted to higher-ed: {}",
+            nits_audit_draft.body_text
+        );
+
+        // Plural "NITs" with plural "tenders" on a central agency (no PWD cue) must route to
+        // procurement/infra records, NEVER HIGHER_ED_RECORDS (`CORE-02`).
+        let nhai_nits_proc_draft = generate_rti_draft(
+            &json!({
+                "methodology_code": "S1",
+                "pillar": "audit",
+                "title": "Multiple NITs issued for NHAI road tenders",
+                "entity_name": "NHAI",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26"
+            }),
+            None,
+        )
+        .expect("NHAI NITs procurement draft");
+        let nhai_proc_low = nhai_nits_proc_draft.body_text.to_ascii_lowercase();
+        assert!(
+            nhai_proc_low.contains("tender") || nhai_proc_low.contains("bid"),
+            "CORE-02 NHAI NITs road tenders should route to procurement: {}",
+            nhai_nits_proc_draft.body_text
+        );
+        assert!(
+            !nhai_proc_low.contains("faculty") && !nhai_proc_low.contains("scholarship"),
+            "CORE-02 NHAI NITs road tenders misrouted to higher-ed: {}",
+            nhai_nits_proc_draft.body_text
+        );
+
+        let nhai_full_nits_draft = generate_rti_draft(
+            &json!({
+                "methodology_code": "S1",
+                "pillar": "audit",
+                "title": "Multiple NITs issued for NHAI road tenders",
+                "entity_name": "National Highways Authority of India",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26"
+            }),
+            None,
+        )
+        .expect("NHAI full name NITs draft");
+        let nhai_full_low = nhai_full_nits_draft.body_text.to_ascii_lowercase();
+        assert!(
+            !nhai_full_low.contains("faculty") && !nhai_full_low.contains("scholarship"),
+            "CORE-02 NHAI full name NITs road tenders misrouted to higher-ed: {}",
+            nhai_full_nits_draft.body_text
+        );
+
+        // Real National Institute of Technology campuses still route to HIGHER_ED_RECORDS
+        let nit_campus_draft = generate_rti_draft(
+            &json!({
+                "methodology_code": "S1",
+                "pillar": "scheme",
+                "title": "Teaching staff review at NIT Surathkal",
+                "entity_name": "NIT Surathkal",
+                "jurisdiction": "Union of India",
+                "fiscal_year": "FY2025-26"
+            }),
+            None,
+        )
+        .expect("NIT campus draft");
+        assert!(
+            nit_campus_draft
+                .body_text
+                .to_ascii_lowercase()
+                .contains("faculty and teaching staff strength"),
+            "NIT campus should route to higher-ed records: {}",
+            nit_campus_draft.body_text
+        );
     }
 }

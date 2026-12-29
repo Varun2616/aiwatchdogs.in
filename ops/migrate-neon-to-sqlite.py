@@ -35,7 +35,7 @@ import sqlite3
 import sys
 from typing import Any, Mapping
 
-MIN_SCHEMA_VERSION = 44
+MIN_SCHEMA_VERSION = 48
 
 
 def connect_postgres(url: str):

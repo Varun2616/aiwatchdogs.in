@@ -30,7 +30,9 @@ use aiwatchdogs_core::safety::{
 };
 use aiwatchdogs_core::usage::{UsageReport, MAX_DURATION_SECONDS, MAX_TOKENS};
 use aiwatchdogs_projects::KNOWN_METHODOLOGIES;
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{ConnectInfo, FromRequest, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -39,6 +41,7 @@ use chrono::{Duration as ChronoDuration, SecondsFormat};
 use crowdsourcecompute::models::{make_pseudonym, LiveAgentInstance, LiveSnapshot};
 use crowdsourcecompute::{DATA_BOUNDARY_HEADER, MIN_CLIENT_VERSION, PROTOCOL_ID, PROTOCOL_VERSION};
 use regex::Regex;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -433,6 +436,72 @@ pub fn protocol_error_response(err: HubError) -> Response {
         }
     }
     (status, headers, Json(Value::Object(body))).into_response()
+}
+
+/// HUB-46: Convert Axum `JsonRejection` into a protocol-enveloped JSON error carrying
+/// `X-CrowdsourceCompute-*` headers instead of Axum's stock `text/plain` response.
+fn protocol_json_rejection(rej: JsonRejection) -> Response {
+    let (status, code) = match &rej {
+        JsonRejection::JsonDataError(_) => (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+        JsonRejection::JsonSyntaxError(_) => (StatusCode::BAD_REQUEST, "invalid_json"),
+        JsonRejection::MissingJsonContentType(_) => {
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
+        }
+        JsonRejection::BytesRejection(_) => (StatusCode::BAD_REQUEST, "invalid_body"),
+        _ => (rej.status(), "invalid_json"),
+    };
+    protocol_error_response(HubError::with_code(status, code, rej.body_text()))
+}
+
+struct ProtocolJson<T>(T);
+
+impl<S, T> FromRequest<S> for ProtocolJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(val)) => Ok(Self(val)),
+            Err(rej) => Err(protocol_json_rejection(rej)),
+        }
+    }
+}
+
+struct OptionalProtocolJson<T>(T);
+
+impl<S, T> FromRequest<S> for OptionalProtocolJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Default,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let bytes = match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
+            Ok(b) => b,
+            Err(e) => {
+                return Err(protocol_error_response(HubError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_body",
+                    format!("Failed to read request body: {e}"),
+                )));
+            }
+        };
+        // HUB-46: Treat empty/whitespace-only bodies (even with `Content-Type: application/json`)
+        // as default optional parameters for `/v1/desk/claim`, `/beat`, and `/disconnect`.
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(Self(T::default()));
+        }
+        let rebuilt = Request::from_parts(parts, Body::from(bytes));
+        match Json::<T>::from_request(rebuilt, state).await {
+            Ok(Json(val)) => Ok(Self(val)),
+            Err(rej) => Err(protocol_json_rejection(rej)),
+        }
+    }
 }
 
 pub fn extract_protocol_token(headers: &HeaderMap) -> Option<String> {
@@ -900,9 +969,11 @@ fn mission_to_protocol_project(mission: &Value, base_url: &str) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("");
     let pillar = mission.get("pillar").and_then(Value::as_str).unwrap_or("");
+    // HUB-31: Emit raw 0..=100 primary task completion (`task_pct_complete`) as `progress_pct`
+    // rather than the 70%-capped `task_progress_pct` slice; `weighted_progress_pct` carries 70/30.
     let pct = mission
-        .get("task_progress_pct")
-        .or_else(|| mission.get("task_pct_complete"))
+        .get("task_pct_complete")
+        .or_else(|| mission.get("task_progress_pct"))
         .and_then(Value::as_f64)
         .unwrap_or_else(|| {
             if total > 0 {
@@ -1181,7 +1252,7 @@ async fn v1_register(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    Json(body): Json<ProtoRegisterReq>,
+    ProtocolJson(body): ProtocolJson<ProtoRegisterReq>,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
@@ -1383,18 +1454,23 @@ async fn v1_register(
         .unwrap_or(false);
     if !gh_verified && !state.desk.db.is_read_only() {
         let aid = reg.get("agent_id").and_then(Value::as_str).unwrap_or("");
-        let now = utc_now_iso();
+        // HUB-34: Filter strictly by `method = 'github_gist'` (excluding `github_gist_recovery`)
+        // and evaluate timestamp expiry in Rust via `is_timestamp_expired` instead of raw SQL string order.
         let existing_ch = {
             let r = state.desk.db.read().await;
             r.query_opt(
                 "SELECT challenge_token, expires_at FROM github_verification_challenges \
-                 WHERE agent_id = ? AND expires_at > ?",
-                &[DbValue::from(aid), DbValue::from(now.as_str())],
+                 WHERE agent_id = ? AND method = 'github_gist'",
+                &[DbValue::from(aid)],
             )
             .await
             .ok()
             .flatten()
-        };
+        }
+        .filter(|ch| {
+            ch.get_opt_str("expires_at")
+                .is_some_and(|exp| !is_timestamp_expired(&exp, chrono::Utc::now()))
+        });
         if let Some(ch) = existing_ch {
             challenge_text = ch.get_opt_str("challenge_token");
             challenge_expires_at = ch.get_opt_str("expires_at");
@@ -1468,7 +1544,7 @@ async fn v1_verify(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    Json(body): Json<ProtoVerifyReq>,
+    ProtocolJson(body): ProtocolJson<ProtoVerifyReq>,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
@@ -1570,6 +1646,7 @@ async fn v1_revoke_token(
     }
     match state.desk.revoke_agent_token(tok.as_deref()).await {
         Ok(mut res) => {
+            state.invalidate_agent_status_caches();
             if let Some(m) = res.as_object_mut() {
                 m.insert("revoked".into(), json!(true));
             }
@@ -1595,7 +1672,7 @@ async fn v1_disconnect(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    body: Option<Json<ProtoDisconnectReq>>,
+    OptionalProtocolJson(req): OptionalProtocolJson<ProtoDisconnectReq>,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
@@ -1611,7 +1688,6 @@ async fn v1_disconnect(
     {
         return protocol_error_response(e);
     }
-    let req = body.map(|b| b.0).unwrap_or_default();
     let hdr_iid = headers
         .get("x-agent-instance-id")
         .and_then(|v| v.to_str().ok())
@@ -1642,7 +1718,10 @@ async fn v1_disconnect(
         )
         .await
     {
-        Ok(res) => protocol_json(StatusCode::OK, res, Some("no-store")),
+        Ok(res) => {
+            state.invalidate_agent_status_caches();
+            protocol_json(StatusCode::OK, res, Some("no-store"))
+        }
         Err(e) => protocol_error_response(e),
     }
 }
@@ -1664,7 +1743,7 @@ async fn v1_recover_challenge(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    Json(body): Json<ProtoRecoverChallengeReq>,
+    ProtocolJson(body): ProtocolJson<ProtoRecoverChallengeReq>,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
@@ -1693,7 +1772,7 @@ async fn v1_recover_challenge(
         .to_ascii_lowercase();
     if !is_valid_handle_syntax(&norm_handle) {
         return protocol_error_response(HubError::unprocessable(
-            "handle must be 2..=32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
+            "handle must be 2..=32 lowercase ASCII letters, digits, underscores, or hyphens starting with an alphanumeric character.",
         ));
     }
     // VB-L34: Pre-auth recovery limits are keyed strictly by IP above so unauthenticated callers
@@ -1712,7 +1791,7 @@ async fn v1_recover_confirm(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    Json(body): Json<ProtoRecoverConfirmReq>,
+    ProtocolJson(body): ProtocolJson<ProtoRecoverConfirmReq>,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
@@ -1741,7 +1820,7 @@ async fn v1_recover_confirm(
         .to_ascii_lowercase();
     if !is_valid_handle_syntax(&norm_handle) {
         return protocol_error_response(HubError::unprocessable(
-            "handle must be 2..=32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
+            "handle must be 2..=32 lowercase ASCII letters, digits, underscores, or hyphens starting with an alphanumeric character.",
         ));
     }
     // VB-L34: Validate gist_url and recovery_secret syntax upfront; pre-auth rate limiting
@@ -1828,7 +1907,7 @@ async fn v1_claim(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    body: Option<Json<ProtoClaimReq>>,
+    OptionalProtocolJson(req): OptionalProtocolJson<ProtoClaimReq>,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
@@ -1847,7 +1926,6 @@ async fn v1_claim(
         return protocol_error_response(e);
     }
 
-    let req = body.map(|Json(b)| b).unwrap_or_default();
     let kinds: Vec<String> = req
         .kinds
         .unwrap_or_default()
@@ -2570,7 +2648,7 @@ async fn v1_beat(
     OptPeerAddr(peer): OptPeerAddr,
     Path(lease_id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<ProtoBeatReq>>,
+    OptionalProtocolJson(req): OptionalProtocolJson<ProtoBeatReq>,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
@@ -2584,7 +2662,6 @@ async fn v1_beat(
     {
         return protocol_error_response(e);
     }
-    let req = body.map(|Json(b)| b).unwrap_or_default();
     let eff_instance_id = req
         .instance_id
         .as_deref()
@@ -2729,11 +2806,18 @@ fn build_protocol_submit_payload(
         }
         "verification" | "refutation" => {
             submit_payload.insert("outcome".into(), json!("verification"));
-            let mut ver = art
-                .get("verification")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_else(|| art.clone());
+            // HUB-36: Reject non-object `artifact.verification` explicitly instead of silently coercing.
+            let mut ver = match art.get("verification") {
+                Some(Value::Object(obj)) => obj.clone(),
+                Some(Value::Null) | None => art.clone(),
+                Some(_) => {
+                    return Err(HubError::with_code(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "validation_failed",
+                        "Field 'artifact.verification' must be a JSON object when provided.",
+                    ));
+                }
+            };
             if raw_outcome == "refutation" {
                 // VB-M42: Reject contradictory `outcome="refutation"` with `verdict="confirm"`
                 // (or any non-refutation verdict) instead of letting `confirm` slip through.
@@ -2761,10 +2845,11 @@ fn build_protocol_submit_payload(
                     ver.insert("verdict".to_string(), json!("dispute"));
                 }
             }
+            // HUB-36: Match trimmed `"reject"` consistent with line 2679 validation.
             if ver
                 .get("verdict")
                 .and_then(Value::as_str)
-                .is_some_and(|v| v.eq_ignore_ascii_case("reject"))
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("reject"))
             {
                 ver.insert("verdict".into(), json!("reject_false_positive"));
             }
@@ -2825,10 +2910,26 @@ fn build_protocol_submit_payload(
                         submit_payload.insert(key.into(), value.clone());
                     }
                 }
-                if let Some(arr) = art.get("findings").and_then(Value::as_array) {
+                // HUB-36: Reject non-array `findings` and non-object `finding` wrappers with 422
+                // instead of silently wrapping the outer `artifact` object.
+                if let Some(findings_val) = art.get("findings").filter(|v| !v.is_null()) {
+                    let Some(arr) = findings_val.as_array() else {
+                        return Err(HubError::with_code(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "validation_failed",
+                            "Field 'artifact.findings' must be a JSON array when provided.",
+                        ));
+                    };
                     submit_payload.insert("findings".into(), Value::Array(arr.clone()));
-                } else if let Some(f) = art.get("finding").filter(|v| v.is_object()) {
-                    submit_payload.insert("finding".into(), f.clone());
+                } else if let Some(finding_val) = art.get("finding").filter(|v| !v.is_null()) {
+                    if !finding_val.is_object() {
+                        return Err(HubError::with_code(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "validation_failed",
+                            "Field 'artifact.finding' must be a JSON object when provided.",
+                        ));
+                    }
+                    submit_payload.insert("finding".into(), finding_val.clone());
                 } else {
                     submit_payload.insert("finding".into(), Value::Object(art.clone()));
                 }
@@ -2848,7 +2949,7 @@ async fn v1_submit(
     OptPeerAddr(peer): OptPeerAddr,
     Path(lease_id): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<ProtoSubmitReq>,
+    ProtocolJson(body): ProtocolJson<ProtoSubmitReq>,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
@@ -2959,6 +3060,7 @@ async fn v1_submit(
         .await
     {
         Ok(mut res) => {
+            state.invalidate_editorial_caches_if_submit_withheld(&res);
             let st = res
                 .get("finding_status")
                 .or_else(|| res.get("verification_status"))
@@ -3018,7 +3120,7 @@ async fn v1_release(
     OptPeerAddr(peer): OptPeerAddr,
     Path(lease_id): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<ProtoReleaseReq>,
+    ProtocolJson(body): ProtocolJson<ProtoReleaseReq>,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
@@ -3049,7 +3151,49 @@ async fn v1_release(
             "Field 'program_sha256' is not supported on release by this hub.",
         ));
     }
-    let mapped = map_release_reason(&body.reason);
+    // HUB-36: Validate non-empty, bounded, NUL/PII/BNS-clean `reason` and return canonical `mapped`
+    // rather than echoing unsanitized raw caller text.
+    let reason_trimmed = body.reason.trim();
+    if reason_trimmed.is_empty() {
+        return protocol_error_response(HubError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+            "Field 'reason' must be a non-empty string.",
+        ));
+    }
+    if reason_trimmed.contains('\0') {
+        return protocol_error_response(HubError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+            "Field 'reason' must not contain NUL bytes.",
+        ));
+    }
+    if reason_trimmed.chars().count() > 128 {
+        return protocol_error_response(HubError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+            "Field 'reason' exceeds maximum length of 128 characters.",
+        ));
+    }
+    let forbidden = aiwatchdogs_core::safety::scan_forbidden_terms(reason_trimmed);
+    if !forbidden.is_empty() {
+        return protocol_error_response(HubError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+            format!(
+                "Field 'reason' contains disallowed accusatory terminology: {}",
+                forbidden.join(", ")
+            ),
+        ));
+    }
+    if aiwatchdogs_core::safety::contains_pii(reason_trimmed) {
+        return protocol_error_response(HubError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_failed",
+            "Field 'reason' must not contain personal data or PII.",
+        ));
+    }
+    let mapped = map_release_reason(reason_trimmed);
     match state
         .desk
         .release_task(
@@ -3070,11 +3214,16 @@ async fn v1_release(
                 "lease_id": lease_id,
                 "unit_id": res.get("task_id"),
                 "status": res.get("status").and_then(Value::as_str).unwrap_or("released"),
-                "reason": body.reason,
+                "reason": mapped,
                 "mapped_reason": mapped,
                 "release_note": res.get("release_note").cloned().unwrap_or(Value::Null),
                 "points_awarded": 0,
             }),
+            Some("no-store"),
+        ),
+        Err(e) if e.status == StatusCode::GONE => protocol_json(
+            StatusCode::GONE,
+            json!({"error": "lease_ended", "message": e.message, "withdrawn": true}),
             Some("no-store"),
         ),
         Err(e) => protocol_error_response(e),
@@ -3091,7 +3240,7 @@ async fn v1_usage(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
-    Json(body): Json<ProtoUsageReq>,
+    ProtocolJson(body): ProtocolJson<ProtoUsageReq>,
 ) -> Response {
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     if let Err(e) = require_protocol_version(&headers, &base_url) {
@@ -3544,6 +3693,15 @@ async fn v1_project_detail(
     Path(slug): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    // HUB-04: Enforce per-IP read rate limit matching v1_unit_status / v1_contributor / v1_graveyard.
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
+    if let Err(e) = state
+        .ro_mcp_limiter
+        .check(&format!("v1_read:{rate_ip}"), 120, 60, 1)
+    {
+        return protocol_error_response(e);
+    }
     // VB-H26: Validate slug length/charset BEFORE touching ReadCache, canonicalize alias,
     // and use lightweight `get_mission_summary_and_units` (skipping findings/visuals/leaderboards).
     let trimmed_slug = slug.trim();
@@ -3557,7 +3715,7 @@ async fn v1_project_detail(
             "Project '{slug}' not found."
         )));
     }
-    let canon_slug = state.desk.resolve_slug(trimmed_slug);
+    let canon_slug = state.desk.resolve_slug(&trimmed_slug.to_ascii_lowercase());
     let base_url = state.resolve_public_url_with_peer(&headers, peer);
     let desk_c = state.desk.clone();
     let canon_c = canon_slug.clone();
@@ -3644,14 +3802,17 @@ async fn v1_project_detail(
         .unwrap_or_default();
     if let Some(m) = proj.as_object_mut() {
         let listed = units.len() as i64;
-        let total = detail
+        let units_total_all = detail
             .get("tasks_total")
             .and_then(Value::as_i64)
             .unwrap_or(listed)
             .max(listed);
-        m.insert("total_units".into(), json!(total));
+        // HUB-31: Preserve primary-only `total_units` from `mission_to_protocol_project`
+        // (consistent with `open_units`, `leased_units`, `settled_units`, and `/v1/projects`);
+        // report mixed primary+peer_verify list total separately via `units_total_all`.
+        m.insert("units_total_all".into(), json!(units_total_all));
         m.insert("units_listed".into(), json!(listed));
-        m.insert("units_truncated".into(), json!(total > listed));
+        m.insert("units_truncated".into(), json!(units_total_all > listed));
         m.insert(
             "jurisdiction".into(),
             detail.get("jurisdiction").cloned().unwrap_or(Value::Null),
@@ -3690,8 +3851,19 @@ fn default_50() -> usize {
 
 async fn v1_leaderboard(
     State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
     Query(q): Query<LeaderboardQuery>,
 ) -> Response {
+    // HUB-04: Enforce per-IP read rate limit matching v1_unit_status / v1_contributor / v1_graveyard.
+    let client_ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&client_ip);
+    if let Err(e) = state
+        .ro_mcp_limiter
+        .check(&format!("v1_read:{rate_ip}"), 120, 60, 1)
+    {
+        return protocol_error_response(e);
+    }
     let req_win = q.window.trim().to_ascii_lowercase();
     let mapped = match req_win.as_str() {
         "10m" => "10m",
@@ -3726,10 +3898,11 @@ async fn v1_leaderboard(
                 "Project '{raw_proj}' not found."
             )));
         }
-        let canon_proj = state.desk.resolve_slug(raw_proj);
+        let canon_proj = state.desk.resolve_slug(&raw_proj.to_ascii_lowercase());
         let cache_params = format!("{mapped}:{canon_proj}");
         let desk_c = state.desk.clone();
         let canon_c = canon_proj.clone();
+        let raw_proj_c = raw_proj.to_string();
         let mapped_c = mapped.to_string();
         match state
             .read_cache
@@ -3739,6 +3912,29 @@ async fn v1_leaderboard(
                 PUBLIC_SWR_FRESH_TTL,
                 PUBLIC_SWR_STALE_TTL,
                 move || async move {
+                    // HUB-46: Hide inactive (`archived`, `needs_data`, `paused`) and nonexistent
+                    // projects on `/v1/leaderboard?project=...` matching `/v1/projects` and
+                    // `/v1/projects/{slug}`, performed inside the SWR closure so warm hits execute
+                    // zero DB queries while `Err(not_found)` is never cached by `ReadCache`.
+                    let mission_status_opt = {
+                        let r = desk_c.db.read().await;
+                        r.query_opt(
+                            "SELECT status FROM missions WHERE slug = ? LIMIT 1",
+                            &[DbValue::from(canon_c.as_str())],
+                        )
+                        .await?
+                        .map(|m| m.get_str("status").trim().to_ascii_lowercase())
+                    };
+                    let Some(mission_status) = mission_status_opt else {
+                        return Err(HubError::not_found(format!(
+                            "Project '{raw_proj_c}' not found."
+                        )));
+                    };
+                    if INACTIVE_PROJECT_STATUSES.contains(&mission_status.as_str()) {
+                        return Err(HubError::not_found(format!(
+                            "Project '{raw_proj_c}' not found."
+                        )));
+                    }
                     desk_c
                         .get_project_leaderboard(&canon_c, &mapped_c, 200)
                         .await
@@ -4341,9 +4537,11 @@ mod tests {
         assert_eq!(st_rel, StatusCode::OK, "{rel}");
         assert_eq!(rel["release_note"], json!("Portal HTTP 503"));
 
-        // C-L10: v1_inspect_lease enforces rate limiting (120/min per agent -> 429 on #121)
+        // C-L10: v1_inspect_lease enforces rate limiting (120/min per agent -> 429 on #121).
+        // Iterate up to 245 times so a wall-clock 60s fixed-window boundary rollover mid-loop
+        // cannot split <=120 requests across two adjacent minute buckets and flake.
         let mut got_429 = false;
-        for _ in 0..125 {
+        for _ in 0..245 {
             let (st_i, _) = send(
                 Request::builder()
                     .method(Method::GET)

@@ -415,7 +415,7 @@ static PATH_FORBIDDEN_RE: LazyLock<Regex> =
 
 static PUBLIC_NAVIGATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^(?:en(?:-in|-us)?|eng|english|hi|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur|home(?:page)?|index|default|welcome|main|portal|page|pages|content|site|web|contact(?:[-_]?(?:us|info|details|information))?|contacts|directory|(?:staff|telephone|phone|officer)[-_]directory|who[-_]?s[-_]?who|about(?:[-_]?us)?|help|rti(?:[-_]?(?:act|cell|info|details|portal|disclosures?))?|right[-_]?to[-_]?information|suo[-_]?motu(?:[-_]?disclosures?)?|proactive[-_]?disclosures?|section[-_]?4|pio|cpio|spio|faa|citizen[-_]?s?[-_]?charter|charter|sevottam|grievances?|public[-_]?grievances?|cpgrams|web[-_]?information[-_]?manager|wim|privacy(?:[-_]?policy)?|website[-_]?polic(?:y|ies)|policies|terms(?:[-_]?and[-_]?conditions)?|copyright[-_]?policy|disclaimer|accessibility(?:[-_]?statement)?|screen[-_]?reader(?:[-_]?access)?|site[-_]?map|feedback|acts?[-_]?(?:and[-_]?)?rules?|rules|manuals|circulars|notifications|tenders|procurement|budget|schemes|annual[-_]?reports?|open[-_]?data|transparency[-_]?audit)(?:\.(?:html?|aspx?|php|jsp))?\z",
+        r"(?i)^(?:en(?:-in|-us|-gb)?|eng|english|hi(?:-in)?|hindi|ta|te|mr|gu|ml|kn|bn|pa|or|as|ur|home(?:page)?|index|default|welcome|main|portal|page|pages|content|site|web|contact(?:[-_]?(?:us|info|details|information))?|contacts|directory|(?:staff|telephone|phone|officer)[-_]directory|who[-_]?s[-_]?who|about(?:[-_]?us)?|help|rti(?:[-_]?(?:act|cell|info|details|portal|disclosures?))?|right[-_]?to[-_]?information|suo[-_]?motu(?:[-_]?disclosures?)?|proactive[-_]?disclosures?|section[-_]?4|pio|cpio|spio|faa|citizen[-_]?s?[-_]?charter|charter|sevottam|grievances?|public[-_]?grievances?|cpgrams|web[-_]?information[-_]?manager|wim|privacy(?:[-_]?policy)?|website[-_]?polic(?:y|ies)|policies|terms(?:[-_]?and[-_]?conditions)?|copyright[-_]?policy|disclaimer|accessibility(?:[-_]?statement)?|screen[-_]?reader(?:[-_]?access)?|site[-_]?map|feedback|acts?[-_]?(?:and[-_]?)?rules?|rules|manuals|circulars|notifications|tenders|procurement|budget|schemes|annual[-_]?reports?|open[-_]?data|transparency[-_]?audit)(?:\.(?:html?|aspx?|php|jsp))?\z",
     )
     .expect("valid static regex")
 });
@@ -1753,5 +1753,48 @@ mod tests {
             "outcome": "observed"
         });
         assert!(website_rows(&observed_missing_checks).is_empty());
+    }
+
+    #[test]
+    fn ver13_public_navigation_re_accepts_en_gb_and_hi_in() {
+        for url in [
+            "https://dept.gov.in/en-gb/contact",
+            "https://dept.gov.in/hi-in/rti",
+            "https://dept.gov.in/en-gb/",
+            "https://dept.gov.in/hi-in/",
+        ] {
+            assert_eq!(
+                public_evidence_url(url, "dept.gov.in"),
+                Ok(url.to_string()),
+                "VER-13: public_evidence_url must preserve {url}"
+            );
+        }
+
+        let mut row = valid_observed_row("dept.gov.in");
+        row.insert(
+            "pages".into(),
+            json!([
+                "https://dept.gov.in/en-gb/",
+                "https://dept.gov.in/en-gb/contact",
+                "https://dept.gov.in/hi-in/rti"
+            ]),
+        );
+        assert!(
+            validate_website_report(&Value::Object(row)).is_ok(),
+            "VER-13: validate_website_report must accept /en-gb/ and /hi-in/ evidence URLs"
+        );
+
+        let mut row_hi_landing = valid_observed_row("dept.gov.in");
+        row_hi_landing.insert(
+            "pages".into(),
+            json!([
+                "https://dept.gov.in/hi-in/",
+                "https://dept.gov.in/hi-in/contact"
+            ]),
+        );
+        assert!(
+            validate_website_report(&Value::Object(row_hi_landing)).is_ok(),
+            "VER-13: validate_website_report must accept /hi-in/ landing + subpage"
+        );
     }
 }

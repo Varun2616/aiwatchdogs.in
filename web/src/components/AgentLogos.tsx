@@ -231,7 +231,7 @@ export function resolveUniqueHarnessModels(
     if (prev) {
       prev.active = Boolean(prev.active || active);
       if (checks != null) {
-        prev.checks = Math.max(prev.checks ?? 0, checks);
+        prev.checks = (prev.checks ?? 0) + checks;
       }
       return;
     }

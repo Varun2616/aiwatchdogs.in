@@ -18,8 +18,13 @@ pub const EPOCH: &str = "1970-01-01T00:00:00Z";
 
 const PUBLISHED_SQL: &str =
     "('verified', 'rti_filed', 'corrected', 'official_response_logged', 'cleared', 'resolved_explained')";
-const VISIBLE_SQL: &str =
-    "COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' AND COALESCE(f.editorial_status, 'none') != 'quarantined' AND COALESCE(f.is_demo_sample, 0) = 0";
+const VISIBLE_SQL: &str = "COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+     AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+     AND COALESCE(f.is_demo_sample, 0) = 0 \
+     AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN (\
+       SELECT tq.id FROM tasks tq \
+       WHERE (tq.status = 'retired' OR tq.status = 'quarantined') AND tq.id IS NOT NULL\
+     ))";
 const GRAVEYARD_SQL: &str =
     "('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review', 'editorial_review')";
 
@@ -114,9 +119,15 @@ pub async fn feed_entries(
 
     // 1. Published findings (verified, rti_filed, corrected, official_response_logged, cleared, resolved_explained)
     // HC-11: Never syndicate findings currently under editorial hold/retraction/quarantine as "Verified".
+    // HUB-16: Prefer December 2026 editorial review headlines & notes matching `serialize_finding_row` / OG metadata.
     let (where_f, params_f) = build_scope("f.mission_slug");
+    let mut params_f_review = Vec::with_capacity(params_f.len() + 1);
+    params_f_review.push(DbValue::from(crate::desk::DECEMBER_REVIEW));
+    params_f_review.extend(params_f.iter().cloned());
     let sql_findings = format!(
-        "SELECT f.id, f.title, f.status, f.jurisdiction, f.methodology_code, \
+        "SELECT f.id, COALESCE(NULLIF(TRIM(n.summary), ''), f.title) AS title, \
+         NULLIF(TRIM(n.details), '') AS editorial_note, \
+         f.status, f.jurisdiction, f.methodology_code, \
          COALESCE(f.confirm_count, 0) AS confirm_count, \
          COALESCE(f.required_quorum, 2) AS required_quorum, \
          (SELECT COUNT(*) FROM peer_verifications pv \
@@ -125,13 +136,15 @@ pub async fn feed_entries(
          COALESCE(f.verified_at, f.created_at) AS at \
          FROM findings f \
          JOIN missions m ON m.id = f.mission_id \
+         LEFT JOIN finding_corrections n ON n.finding_id = f.id AND n.reviewed_by = ? \
+           AND (SELECT COUNT(*) FROM finding_corrections c WHERE c.finding_id = f.id) = 1 \
          WHERE m.status != 'archived' \
          AND f.status IN {PUBLISHED_SQL} \
          AND COALESCE(f.editorial_status, 'none') NOT IN ('under_review', 'retracted', 'quarantined') \
          AND {VISIBLE_SQL}{where_f} \
          ORDER BY at DESC LIMIT ?"
     );
-    for r in read.query_all(&sql_findings, &params_f).await? {
+    for r in read.query_all(&sql_findings, &params_f_review).await? {
         let fid = r.get_str("id");
         let status = r.get_str("status");
         let verified = matches!(
@@ -169,6 +182,21 @@ pub async fn feed_entries(
         } else {
             "Cleared"
         };
+        let summary = match r.get_opt_str("editorial_note") {
+            Some(note) if !note.trim().is_empty() => format!(
+                "{} · {} · {} · {}",
+                r.get_str("methodology_code"),
+                r.get_str("jurisdiction"),
+                note.trim(),
+                verif_note
+            ),
+            _ => format!(
+                "{} · {} · {}",
+                r.get_str("methodology_code"),
+                r.get_str("jurisdiction"),
+                verif_note
+            ),
+        };
         entries.push(FeedEntry {
             key: format!(
                 "finding-{fid}-{}",
@@ -183,12 +211,7 @@ pub async fn feed_entries(
             title: format!("{label}: {}", r.get_str("title")),
             path: format!("/findings?finding={}", quote_seg(&fid)),
             href: None,
-            summary: format!(
-                "{} · {} · {}",
-                r.get_str("methodology_code"),
-                r.get_str("jurisdiction"),
-                verif_note
-            ),
+            summary,
         });
     }
 
@@ -227,16 +250,19 @@ pub async fn feed_entries(
 
     // 3. Ready-to-file RTI drafts for published non-quarantined findings (never held drafts)
     let sql_rti = format!(
-        "SELECT d.id, d.finding_id, d.public_authority, d.created_at, f.title \
+        "SELECT d.id, d.finding_id, d.public_authority, d.created_at, \
+         COALESCE(NULLIF(TRIM(n.summary), ''), f.title) AS title \
          FROM rti_drafts d JOIN findings f ON f.id = d.finding_id \
          JOIN missions m ON m.id = f.mission_id \
+         LEFT JOIN finding_corrections n ON n.finding_id = f.id AND n.reviewed_by = ? \
+           AND (SELECT COUNT(*) FROM finding_corrections c WHERE c.finding_id = f.id) = 1 \
          WHERE m.status != 'archived' \
          AND d.status NOT IN ('quarantined', 'editorial_hold') \
          AND f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged') \
          AND COALESCE(f.editorial_status, 'none') NOT IN ('under_review', 'retracted', 'quarantined') \
          AND {VISIBLE_SQL}{where_f} ORDER BY d.created_at DESC LIMIT ?"
     );
-    for r in read.query_all(&sql_rti, &params_f).await? {
+    for r in read.query_all(&sql_rti, &params_f_review).await? {
         let fid = r.get_str("finding_id");
         entries.push(FeedEntry {
             key: format!("rti-{}", r.get_str("id")),
@@ -611,5 +637,86 @@ mod tests {
         assert!(entries.iter().any(|e| e.key.contains("fnd-act")));
         assert!(entries.iter().any(|e| e.key.contains("cor-act")));
         assert!(entries.iter().any(|e| e.key.contains("rti-act")));
+    }
+
+    #[tokio::test]
+    async fn hub16_and_hub17_december_review_copy_and_retired_or_quarantined_task_exclusion() {
+        let db = Database::open_in_memory().await.expect("db");
+        {
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+                 VALUES ('m-h16', 'm-h16', 'H16 Mission', 'desc', 'budget', 'P1', 'Union', 'MoF', 'active', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, payload_json, created_at, updated_at) \
+                 VALUES \
+                   ('t-live', 'm-h16', 'm-h16', 'P1', 'audit', 'Live', 'i', 'completed', '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'), \
+                   ('t-ret', 'm-h16', 'm-h16', 'P1', 'audit', 'Retired', 'i', 'retired', '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'), \
+                   ('t-quar', 'm-h16', 'm-h16', 'P1', 'audit', 'Quarantined', 'i', 'quarantined', '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO findings (id, mission_id, mission_slug, task_id, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, status, ever_published, created_at) \
+                 VALUES \
+                   ('fnd-rev', 'm-h16', 'm-h16', 't-live', 'budget', 'P1', 'Stale Raw Wording', 'Old summary', 'MoF', 'Union', '2024-25', 100.0, 'high', 'P1', 'https://cag.gov.in/1.pdf', 'alice', 'verified', 1, '2026-12-02T00:00:00Z'), \
+                   ('fnd-ret-pub', 'm-h16', 'm-h16', 't-ret', 'budget', 'P1', 'Retired Task Finding', 'S', 'MoF', 'Union', '2024-25', 100.0, 'high', 'P1', 'https://cag.gov.in/2.pdf', 'alice', 'verified', 1, '2026-12-02T00:00:01Z'), \
+                   ('fnd-quar-pub', 'm-h16', 'm-h16', 't-quar', 'budget', 'P1', 'Quarantined Task Finding', 'S', 'MoF', 'Union', '2024-25', 100.0, 'high', 'P1', 'https://cag.gov.in/3.pdf', 'alice', 'verified', 1, '2026-12-02T00:00:02Z'), \
+                   ('fnd-ret-gy', 'm-h16', 'm-h16', 't-ret', 'budget', 'P1', 'Retired Graveyard', 'S', 'MoF', 'Union', '2024-25', 100.0, 'high', 'P1', 'https://cag.gov.in/4.pdf', 'alice', 'disputed', 1, '2026-12-02T00:00:03Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO finding_corrections (id, finding_id, correction_type, previous_status, new_status, summary, details, reviewed_by, created_at) \
+                 VALUES ('cor-dec26', 'fnd-rev', 'clarification', 'verified', 'verified', 'Corrected Dec 2026 Headline', 'Clarified scope note from December review.', ?, '2026-12-26T00:00:00Z')",
+                &[DbValue::from(crate::desk::DECEMBER_REVIEW)],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let entries = feed_entries(&db, None, 50).await.expect("feed_entries");
+        let f_entry = entries
+            .iter()
+            .find(|e| e.key == "finding-fnd-rev-verified")
+            .expect("finding-fnd-rev-verified");
+        assert!(
+            f_entry.title.contains("Corrected Dec 2026 Headline"),
+            "HUB-16: Atom feed must prefer December 2026 editorial headline: {}",
+            f_entry.title
+        );
+        assert!(
+            !f_entry.title.contains("Stale Raw Wording"),
+            "HUB-16: Atom feed must not emit raw title when December 2026 headline exists"
+        );
+        assert!(
+            f_entry
+                .summary
+                .contains("Clarified scope note from December review."),
+            "HUB-16: Atom feed summary must include December 2026 editorial note: {}",
+            f_entry.summary
+        );
+
+        // HUB-17: Retired & quarantined task findings must NOT appear in feed_entries or graveyard_feed_entries.
+        assert!(
+            !entries.iter().any(|e| e.key.contains("fnd-ret-pub")),
+            "HUB-17: retired task finding must not leak into /feed.atom"
+        );
+        assert!(
+            !entries.iter().any(|e| e.key.contains("fnd-quar-pub")),
+            "HUB-17: quarantined task finding must not leak into /feed.atom"
+        );
+        let gy = graveyard_feed_entries(&db, 50).await.expect("graveyard");
+        assert!(
+            !gy.iter().any(|e| e.key.contains("fnd-ret-gy")),
+            "HUB-17: retired task finding must not leak into /graveyard.atom"
+        );
     }
 }

@@ -6,14 +6,17 @@
 //! shared PDF + CSV/JSON reading-page extraction, and capped `0600` scan-PDF PNG rendering.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::fs;
+#[cfg(test)]
+use std::io::Read;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use aiwatchdogs_connectors::formats::{audit_pdf_for_scan_render, DEFAULT_MAX_PDF_PAGES};
 use aiwatchdogs_core::safety::{scrub_pii, truncate_preserving_redaction_tokens};
 use aiwatchdogs_engines::{verify_document_extraction, VerificationOutcome};
 use aiwatchdogs_projects::reading::{
@@ -22,17 +25,20 @@ use aiwatchdogs_projects::reading::{
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tempfile::{Builder as TempfileBuilder, TempDir};
+use tempfile::Builder as TempfileBuilder;
+#[cfg(test)]
+use tempfile::TempDir;
 use thiserror::Error;
 
 #[cfg(unix)]
 use crate::config::current_process_uid;
+#[cfg(test)]
+use crate::config::open_file_read_nofollow_nonblock;
 use crate::config::{
     atomic_write_text_0600, ensure_private_dir_chain, fallback_temp_agents_dir,
-    open_file_read_nofollow_nonblock, strip_trailing_path_separators,
-    verify_no_unsafe_ancestor_symlinks,
+    strip_trailing_path_separators, verify_no_unsafe_ancestor_symlinks,
 };
-use crate::identity::{run_command_with_timeout, run_command_with_timeout_cancelable};
+use crate::identity::{run_command_with_stdin_and_timeout_cancelable, run_command_with_timeout};
 use crate::providers::{
     calculate_actual_cost_usd, call_llm_provider_with_usage, estimate_enrichment_cost_usd,
     extract_json_object, is_paid_provider, wrap_untrusted_data_block, BudgetTracker, ProviderError,
@@ -1165,10 +1171,68 @@ where
 // Safe Scan-PDF PNG Rendering (pdftoppm, capped at 20 pages, 0600, no symlinks)
 // ============================================================================
 
+/// Virtual address-space cap (1 GiB) applied to `pdftoppm` via `prlimit --as=...` on Linux (`CLI-01`).
+#[cfg(target_os = "linux")]
+const PDFTOPPM_RLIMIT_AS_BYTES: u64 = 1024 * 1024 * 1024;
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+#[cfg(target_os = "linux")]
+fn probe_prlimit_as(limit_bytes: u64) -> bool {
+    let limit_arg = format!("--as={limit_bytes}");
+    for probe_bin in ["/bin/true", "true"] {
+        let mut cmd = Command::new("prlimit");
+        cmd.arg(&limit_arg).arg("--").arg(probe_bin);
+        if run_command_with_timeout(cmd, PDFTOPPM_PROBE_TIMEOUT, false)
+            .is_some_and(|(st, _, _)| st.success())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+static PRLIMIT_AVAILABLE: LazyLock<bool> =
+    LazyLock::new(|| probe_prlimit_as(PDFTOPPM_RLIMIT_AS_BYTES));
+
 fn pdftoppm_available() -> bool {
     let mut cmd = Command::new("pdftoppm");
     cmd.arg("-v");
     run_command_with_timeout(cmd, PDFTOPPM_PROBE_TIMEOUT, true).is_some()
+}
+
+fn build_pdftoppm_command(eff_dpi: u32, pno: usize) -> Command {
+    let mut cmd = {
+        #[cfg(target_os = "linux")]
+        {
+            if *PRLIMIT_AVAILABLE {
+                let mut c = Command::new("prlimit");
+                c.arg(format!("--as={PDFTOPPM_RLIMIT_AS_BYTES}"))
+                    .arg("--")
+                    .arg("pdftoppm");
+                c
+            } else {
+                Command::new("pdftoppm")
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Command::new("pdftoppm")
+        }
+    };
+    // Direct exec with no shell interpolation: omit PDF-file and PPM-root so Poppler reads raw
+    // PDF bytes from stdin (zero `/tmp` raw PII writes) and emits a single PNG page to stdout.
+    cmd.args([
+        "-png",
+        "-r",
+        &eff_dpi.to_string(),
+        "-f",
+        &pno.to_string(),
+        "-l",
+        &pno.to_string(),
+        "-singlefile",
+    ]);
+    cmd
 }
 
 /// Sanitize an untrusted remote `task.id` into a single strict filename component matching
@@ -1252,6 +1316,7 @@ pub fn safe_child_path(parent: &Path, child_name: &str) -> Result<PathBuf, Strin
     Ok(joined)
 }
 
+#[cfg(test)]
 fn is_cross_device_rename_error(err: &std::io::Error) -> bool {
     if err.kind() == ErrorKind::CrossesDevices {
         return true;
@@ -1266,22 +1331,67 @@ fn is_cross_device_rename_error(err: &std::io::Error) -> bool {
     false
 }
 
-fn write_private_0600_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+fn write_private_png_bytes_atomically(
+    png_bytes: &[u8],
+    out_dir: &Path,
+    final_png: &Path,
+) -> Result<(), String> {
+    if png_bytes.is_empty() {
+        return Err("pdftoppm produced empty PNG stdout".to_string());
+    }
+    if png_bytes.len() as u64 > MAX_RENDERED_PNG_BYTES {
+        return Err(format!(
+            "rendered PNG exceeds maximum allowed size ({MAX_RENDERED_PNG_BYTES} bytes)"
+        ));
+    }
+    if !png_bytes.starts_with(PNG_MAGIC) {
+        return Err("pdftoppm stdout did not start with a valid PNG header".to_string());
+    }
+    if let Ok(meta) = fs::symlink_metadata(final_png) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to overwrite symlink or non-regular target {}",
+                final_png.display()
+            ));
+        }
+    }
+    let mut staged = TempfileBuilder::new()
+        .prefix(".page-")
+        .suffix(".png.tmp")
+        .tempfile_in(out_dir)
+        .map_err(|e| format!("failed creating staging PNG in {}: {e}", out_dir.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed setting 0600 on staging PNG: {e}"))?;
     }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("Could not create private temp PDF {}: {e}", path.display()))?;
-    file.write_all(bytes)
-        .and_then(|_| file.flush())
-        .map_err(|e| format!("Could not write temp PDF {}: {e}", path.display()))
+    staged
+        .as_file_mut()
+        .write_all(png_bytes)
+        .and_then(|_| staged.as_file().sync_all())
+        .map_err(|e| format!("failed writing staging PNG: {e}"))?;
+    if let Ok(meta) = fs::symlink_metadata(final_png) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to overwrite symlink or non-regular target {}",
+                final_png.display()
+            ));
+        }
+    }
+    staged.persist(final_png).map_err(|e| {
+        format!(
+            "failed persisting rendered PNG {}: {}",
+            final_png.display(),
+            e.error
+        )
+    })?;
+    Ok(())
 }
 
+#[cfg(test)]
 fn move_private_png_atomically(
     tmp_png: &Path,
     out_dir: &Path,
@@ -1532,20 +1642,29 @@ fn render_pdf_pages_to_pngs_with_timeout_cancelable(
     if pages.is_empty() {
         return Err("Cannot render scan PNGs: no target PDF pages specified.".to_string());
     }
-    if !pdftoppm_available() {
-        return Err(
-            "Cannot render scan PNGs: 'pdftoppm' (poppler-utils) is not available on PATH."
-                .to_string(),
-        );
-    }
+
+    // CHK-01: Validate out_dir symlinks and ancestor safety BEFORE checking `pdftoppm_available()`
+    // (without creating `out_dir`), so symlinked output targets are always refused fail-closed even
+    // when `poppler-utils` is not installed on `PATH`.
     let clean_out_dir = strip_trailing_path_separators(out_dir);
-    let existed_before = fs::symlink_metadata(&clean_out_dir).is_ok();
-    let verified_out_dir = ensure_private_dir_chain(&clean_out_dir, true).map_err(|e| {
+    verify_no_unsafe_ancestor_symlinks(&clean_out_dir).map_err(|e| {
         format!(
             "Refusing to render PNGs into unsafe directory {}: {e}",
             clean_out_dir.display()
         )
     })?;
+    let existed_before = match fs::symlink_metadata(&clean_out_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "Refusing to render PNGs into unsafe symlink or non-directory {}",
+                    clean_out_dir.display()
+                ));
+            }
+            true
+        }
+        Err(_) => false,
+    };
 
     let eff_max_pages = max_pages.clamp(1, MAX_SCAN_RENDER_PAGES);
     let eff_dpi = dpi.clamp(72, 300);
@@ -1559,36 +1678,37 @@ fn render_pdf_pages_to_pngs_with_timeout_cancelable(
         .collect();
 
     if unique_pages.is_empty() {
-        if !existed_before {
-            let _ = fs::remove_dir(&verified_out_dir);
-        }
         return Err("Cannot render scan PNGs: no valid 1-based page numbers provided.".to_string());
     }
 
-    let tmp_dir = TempDir::new().map_err(|e| {
-        if !existed_before {
-            let _ = fs::remove_dir(&verified_out_dir);
-        }
-        format!("Could not create temp dir: {e}")
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(tmp_dir.path(), fs::Permissions::from_mode(0o700)).map_err(|e| {
-            if !existed_before {
-                let _ = fs::remove_dir(&verified_out_dir);
-            }
-            format!("Could not set 0700 on temp dir: {e}")
-        })?;
-    }
-    let tmp_pdf = tmp_dir.path().join("source.pdf");
-    if let Err(e) = write_private_0600_new_file(&tmp_pdf, pdf_bytes) {
-        if !existed_before {
-            let _ = fs::remove_dir(&verified_out_dir);
-        }
-        return Err(e);
+    // CLI-01: Pre-audit PDF decompression, /MediaBox raster dimensions, and /Subtype /Image
+    // XObjects BEFORE checking/spawning Poppler `pdftoppm`.
+    audit_pdf_for_scan_render(
+        pdf_bytes,
+        "scan-render",
+        &unique_pages,
+        eff_dpi,
+        eff_max_pages.max(DEFAULT_MAX_PDF_PAGES),
+    )
+    .map_err(|e| format!("PDF scan-render security pre-audit rejected document: {e}"))?;
+
+    if !pdftoppm_available() {
+        return Err(
+            "Cannot render scan PNGs: 'pdftoppm' (poppler-utils) is not available on PATH."
+                .to_string(),
+        );
     }
 
+    let verified_out_dir = ensure_private_dir_chain(&clean_out_dir, true).map_err(|e| {
+        format!(
+            "Refusing to render PNGs into unsafe directory {}: {e}",
+            clean_out_dir.display()
+        )
+    })?;
+
+    // CLI-01: Share raw PDF bytes in memory via Arc<[u8]> and stream over stdin to `pdftoppm`
+    // (zero `/tmp/source.pdf` disk writes, eliminating raw DPDP PII tempfile leaks on crash/exit).
+    let shared_pdf: Arc<[u8]> = Arc::from(pdf_bytes);
     let total_requested = unique_pages.len();
     let mut rendered = BTreeMap::new();
     let mut errors: Vec<String> = Vec::new();
@@ -1616,26 +1736,15 @@ fn render_pdf_pages_to_pngs_with_timeout_cancelable(
             }
         }
 
-        // Render inside private 0700 tmp_dir so pdftoppm never opens paths in out_dir directly.
-        let tmp_prefix = tmp_dir.path().join(format!("page-{pno:03}"));
-        let mut cmd = Command::new("pdftoppm");
-        cmd.args([
-            "-png",
-            "-r",
-            &eff_dpi.to_string(),
-            "-f",
-            &pno.to_string(),
-            "-l",
-            &pno.to_string(),
-            "-singlefile",
-            "--",
-        ])
-        .arg(&tmp_pdf)
-        .arg(&tmp_prefix);
-
-        let Some((status, _stdout, stderr_bytes)) =
-            run_command_with_timeout_cancelable(cmd, page_timeout, true, cancel)
-        else {
+        let cmd = build_pdftoppm_command(eff_dpi, pno);
+        let Some(res) = run_command_with_stdin_and_timeout_cancelable(
+            cmd,
+            Arc::clone(&shared_pdf),
+            MAX_RENDERED_PNG_BYTES as usize,
+            page_timeout,
+            true,
+            cancel,
+        ) else {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 cancelled = true;
                 break;
@@ -1646,10 +1755,16 @@ fn render_pdf_pages_to_pngs_with_timeout_cancelable(
             ));
             continue;
         };
-        if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        if res.stdout_exceeded {
+            errors.push(format!(
+                "page {pno}: rendered PNG exceeds maximum allowed size ({MAX_RENDERED_PNG_BYTES} bytes)"
+            ));
+            continue;
+        }
+        if !res.status.success() {
+            let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
             let stderr_low = stderr.to_ascii_lowercase();
-            let is_past_eof = status.code() == Some(99)
+            let is_past_eof = res.status.code() == Some(99)
                 || stderr_low.contains("wrong page range")
                 || stderr_low.contains("can not be after the last page")
                 || stderr_low.contains("cannot be after the last page")
@@ -1658,7 +1773,8 @@ fn render_pdf_pages_to_pngs_with_timeout_cancelable(
                 break;
             }
             errors.push(format!(
-                "page {pno}: pdftoppm exited with {status}{}",
+                "page {pno}: pdftoppm exited with {}{}",
+                res.status,
                 if stderr.is_empty() {
                     String::new()
                 } else {
@@ -1667,32 +1783,20 @@ fn render_pdf_pages_to_pngs_with_timeout_cancelable(
             ));
             continue;
         }
-        let tmp_png = tmp_prefix.with_extension("png");
-        match fs::symlink_metadata(&tmp_png) {
-            Ok(pmeta) if !pmeta.file_type().is_symlink() && pmeta.file_type().is_file() => {
-                if let Err(e) = move_private_png_atomically(&tmp_png, &verified_out_dir, &final_png)
-                {
-                    errors.push(format!("page {pno}: {e}"));
-                    continue;
-                }
-                rendered.insert(pno, final_png.to_string_lossy().to_string());
+        if res.stdout.is_empty() {
+            if stop_on_past_eof && !rendered.is_empty() {
+                break;
             }
-            Ok(_) => {
-                errors.push(format!(
-                    "page {pno}: rendered temp path {} is a symlink or non-regular file",
-                    tmp_png.display()
-                ));
-            }
-            Err(e) => {
-                if stop_on_past_eof && !rendered.is_empty() && e.kind() == ErrorKind::NotFound {
-                    break;
-                }
-                errors.push(format!(
-                    "page {pno}: pdftoppm produced no PNG at {}: {e}",
-                    tmp_png.display()
-                ));
-            }
+            errors.push(format!("page {pno}: pdftoppm produced no PNG output bytes"));
+            continue;
         }
+        if let Err(e) =
+            write_private_png_bytes_atomically(&res.stdout, &verified_out_dir, &final_png)
+        {
+            errors.push(format!("page {pno}: {e}"));
+            continue;
+        }
+        rendered.insert(pno, final_png.to_string_lossy().to_string());
     }
     if cancelled {
         for path_str in rendered.values() {
@@ -4239,5 +4343,87 @@ mod tests {
             assert!(err_sym.contains("symlink"), "{err_sym}");
             assert!(!dst_sym.exists());
         }
+    }
+
+    #[test]
+    fn chk01_and_cli01_symlink_order_and_mediabox_audit_without_pdftoppm() {
+        let _env = crate::test_env::EnvGuard::set(&[("PATH", Some(""))]);
+        let tmp = TempDir::new().expect("tmp");
+
+        // 1. CHK-01: Even with empty PATH (pdftoppm absent), symlinked out_dir (including
+        //    trailing slash) must be rejected BEFORE pdftoppm_available().
+        #[cfg(unix)]
+        {
+            let real_dir = tmp.path().join("real_scans");
+            fs::create_dir_all(&real_dir).expect("mkdir");
+            let sym_dir = tmp.path().join("sym_scans");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).expect("symlink");
+            let trailing_slash = PathBuf::from(format!("{}/", sym_dir.display()));
+
+            assert!(!pdftoppm_available(), "PATH='' must hide pdftoppm");
+            let err = render_pdf_pages_to_pngs(b"%PDF-1.4\n%%EOF\n", &[1], &trailing_slash, 150, 5)
+                .expect_err("CHK-01: symlinked out_dir must fail even without pdftoppm on PATH");
+            assert!(
+                err.to_ascii_lowercase().contains("symlink")
+                    || err.to_ascii_lowercase().contains("unsafe"),
+                "CHK-01: expected symlink/unsafe error, got: {err}"
+            );
+        }
+
+        // 2. CLI-01: Giant /MediaBox bomb must be rejected by pre-audit BEFORE spawning pdftoppm
+        //    and without creating out_dir.
+        let giant_box_pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500000 500000] >>\nendobj\n\
+xref\n0 4\n\
+0000000000 65535 f \n\
+0000000009 00000 n \n\
+0000000058 00000 n \n\
+0000000115 00000 n \n\
+trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n192\n%%EOF\n";
+        let bomb_out = tmp.path().join("bomb_scans");
+        let err_bomb = render_pdf_pages_to_pngs(giant_box_pdf, &[1], &bomb_out, 200, 5)
+            .expect_err("CLI-01: giant /MediaBox must be rejected before pdftoppm");
+        assert!(
+            err_bomb.to_ascii_lowercase().contains("pre-audit")
+                || err_bomb.to_ascii_lowercase().contains("ceiling"),
+            "unexpected giant MediaBox error: {err_bomb}"
+        );
+        assert!(
+            !bomb_out.exists(),
+            "CLI-01: failed pre-audit must not leave newly created scan dir behind"
+        );
+    }
+
+    #[test]
+    fn cli01_build_pdftoppm_command_uses_prlimit_and_stdin() {
+        let _env = crate::test_env::EnvGuard::read_blocking();
+        let cmd = build_pdftoppm_command(200, 1);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                !probe_prlimit_as(1),
+                "CLI-01: prlimit capability probe must fail closed when RLIMIT_AS cannot be applied"
+            );
+            if *PRLIMIT_AVAILABLE {
+                assert_eq!(cmd.get_program().to_string_lossy(), "prlimit");
+                assert!(
+                    args.iter()
+                        .any(|a| a == &format!("--as={PDFTOPPM_RLIMIT_AS_BYTES}")),
+                    "CLI-01: expected prlimit --as cap in args: {args:?}"
+                );
+            } else {
+                assert_eq!(cmd.get_program().to_string_lossy(), "pdftoppm");
+            }
+        }
+        assert!(
+            !args.iter().any(|a| a.contains("source.pdf")),
+            "CLI-01: pdftoppm must stream PDF over stdin with zero source.pdf temp file"
+        );
     }
 }

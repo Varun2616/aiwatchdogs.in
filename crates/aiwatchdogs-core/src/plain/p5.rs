@@ -8,7 +8,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::plain::common::{
-    char_len, clean_str, fmt_num_f64, fmt_pct_f64, metrics, num, title_case_words,
+    char_len, clean_str, fmt_num_f64, fmt_pct_f64, metrics, num, round_to, title_case_words,
 };
 use crate::safety::scan_forbidden_terms;
 
@@ -103,8 +103,17 @@ fn academic_year(finding: &Value) -> String {
     String::new()
 }
 
-fn count_opt(value: Option<&Value>, ceiling: f64) -> Option<f64> {
-    num(value).filter(|&n| n > 0.0 && n <= ceiling)
+fn int_count_opt(value: Option<&Value>, ceiling: f64) -> Option<f64> {
+    num(value).filter(|&n| n >= 1.0 && n <= ceiling && n.fract() == 0.0)
+}
+
+fn ratio_opt(value: Option<&Value>, ceiling: f64, digits: usize) -> Option<f64> {
+    num(value).filter(|&n| n > 0.0 && n <= ceiling && round_to(n, digits) > 0.0)
+}
+
+fn pct_opt(value: Option<&Value>) -> Option<f64> {
+    num(value)
+        .filter(|&n| n > 0.0 && n <= 100.0 && round_to(n, if n < 100.0 { 1 } else { 0 }) > 0.0)
 }
 
 fn signals(finding: &Value) -> HashSet<&'static str> {
@@ -197,32 +206,37 @@ pub fn render(finding: &Value) -> (String, String) {
     };
     let sigs = signals(finding);
 
-    let schools = count_opt(m.get("single_teacher_schools"), 1e10);
-    let mut total = count_opt(m.get("total_schools"), 1e10);
+    let schools = int_count_opt(m.get("single_teacher_schools"), 1e10);
+    let mut total = int_count_opt(m.get("total_schools"), 1e10);
     if let (Some(s), Some(t)) = (schools, total) {
         if s > t {
             total = None;
         }
     }
-    let share = count_opt(m.get("single_teacher_share_pct"), 100.0);
-    let mut enrolled = count_opt(m.get("single_teacher_enrolments"), 1e10);
-    let per_school = count_opt(m.get("students_per_single_teacher"), 100_000.0);
-    let mut gov_schools = count_opt(m.get("gov_primary_1_5_schools"), 1e10);
-    let mut gov_teachers = count_opt(m.get("gov_primary_1_5_teachers"), 1e10);
-    let gov_avg = count_opt(m.get("gov_primary_teachers_per_school"), 1000.0);
+    let raw_share = num(m.get("single_teacher_share_pct")).filter(|&n| n > 0.0 && n <= 100.0);
+    let share = pct_opt(m.get("single_teacher_share_pct"));
+    let mut enrolled = int_count_opt(m.get("single_teacher_enrolments"), 1e10);
+    let raw_per_school =
+        num(m.get("students_per_single_teacher")).filter(|&n| n > 0.0 && n <= 100_000.0);
+    let per_school = ratio_opt(m.get("students_per_single_teacher"), 100_000.0, 1);
+    let mut gov_schools = int_count_opt(m.get("gov_primary_1_5_schools"), 1e10);
+    let mut gov_teachers = int_count_opt(m.get("gov_primary_1_5_teachers"), 1e10);
+    let raw_gov_avg =
+        num(m.get("gov_primary_teachers_per_school")).filter(|&n| n > 0.0 && n <= 1000.0);
+    let gov_avg = ratio_opt(m.get("gov_primary_teachers_per_school"), 1000.0, 2);
 
     // Drop counts that contradict stored ratios.
-    if let (Some(s), Some(t), Some(sh)) = (schools, total, share) {
+    if let (Some(s), Some(t), Some(sh)) = (schools, total, raw_share) {
         if (100.0 * s / t - sh).abs() > 0.06 {
             total = None;
         }
     }
-    if let (Some(s), Some(en), Some(ps)) = (schools, enrolled, per_school) {
+    if let (Some(s), Some(en), Some(ps)) = (schools, enrolled, raw_per_school) {
         if (en / s - ps).abs() > 0.06 {
             enrolled = None;
         }
     }
-    if let (Some(gs), Some(gt), Some(ga)) = (gov_schools, gov_teachers, gov_avg) {
+    if let (Some(gs), Some(gt), Some(ga)) = (gov_schools, gov_teachers, raw_gov_avg) {
         if (gt / gs - ga).abs() > 0.006 {
             gov_schools = None;
             gov_teachers = None;

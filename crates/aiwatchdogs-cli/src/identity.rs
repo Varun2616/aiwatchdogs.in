@@ -8,7 +8,7 @@
 
 use std::env;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -425,6 +425,187 @@ pub(crate) fn run_command_with_timeout_cancelable(
     };
     pg_guard.disarm();
     Some((status, stdout, stderr))
+}
+
+pub(crate) struct StdinCommandResult {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) stdout_exceeded: bool,
+}
+
+fn spawn_capped_stdout_reader(
+    mut reader: impl Read + Send + 'static,
+    max_bytes: usize,
+    stop_flag: Arc<AtomicBool>,
+    exceeded_flag: Arc<AtomicBool>,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 16_384];
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > max_bytes {
+                        exceeded_flag.store(true, Ordering::Release);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// Execute a subprocess piping `stdin_bytes` to stdin (zero `/tmp` writes), streaming stdout up to
+/// `max_stdout_bytes` (killing the child process group immediately if stdout exceeds the cap,
+/// times out, or is cooperatively cancelled).
+pub(crate) fn run_command_with_stdin_and_timeout_cancelable(
+    mut cmd: Command,
+    stdin_bytes: Arc<[u8]>,
+    max_stdout_bytes: usize,
+    timeout: Duration,
+    capture_stderr: bool,
+    cancel: Option<&AtomicBool>,
+) -> Option<StdinCommandResult> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return None;
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stdout_exceeded = Arc::new(AtomicBool::new(false));
+
+    if let Some(mut stdin_pipe) = child.stdin.take() {
+        let stop_writer = Arc::clone(&stop_flag);
+        std::thread::spawn(move || {
+            let mut written = 0usize;
+            while written < stdin_bytes.len() && !stop_writer.load(Ordering::Acquire) {
+                let end = (written + 65_536).min(stdin_bytes.len());
+                match stdin_pipe.write(&stdin_bytes[written..end]) {
+                    Ok(0) => break,
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            drop(stdin_pipe);
+        });
+    }
+
+    let stdout_rx = child.stdout.take().map(|r| {
+        spawn_capped_stdout_reader(
+            r,
+            max_stdout_bytes,
+            Arc::clone(&stop_flag),
+            Arc::clone(&stdout_exceeded),
+        )
+    });
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|r| spawn_bounded_pipe_reader(r, Arc::clone(&stop_flag)));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            stop_flag.store(true, Ordering::Release);
+            pg_guard.kill_group();
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        if stdout_exceeded.load(Ordering::Acquire) {
+            stop_flag.store(true, Ordering::Release);
+            pg_guard.kill_group();
+            let _ = child.kill();
+            let st = child.wait().ok()?;
+            pg_guard.disarm();
+            return Some(StdinCommandResult {
+                status: st,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_exceeded: true,
+            });
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    stop_flag.store(true, Ordering::Release);
+                    pg_guard.kill_group();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(15)));
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                pg_guard.kill_group();
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let status = status?;
+    let reader_deadline = deadline.max(Instant::now() + Duration::from_millis(100));
+    let stdout = match stdout_rx {
+        Some(rx) => match recv_pipe_bounded(rx, reader_deadline, cancel) {
+            Some(buf) => buf,
+            None => {
+                stop_flag.store(true, Ordering::Release);
+                pg_guard.kill_group();
+                return None;
+            }
+        },
+        None => Vec::new(),
+    };
+    let stderr = match stderr_rx {
+        Some(rx) => match recv_pipe_bounded(rx, reader_deadline, cancel) {
+            Some(buf) => buf,
+            None => {
+                stop_flag.store(true, Ordering::Release);
+                pg_guard.kill_group();
+                return None;
+            }
+        },
+        None => Vec::new(),
+    };
+    let hit_cap = stdout_exceeded.load(Ordering::Acquire);
+    stop_flag.store(true, Ordering::Release);
+    pg_guard.disarm();
+    Some(StdinCommandResult {
+        status,
+        stdout,
+        stderr,
+        stdout_exceeded: hit_cap,
+    })
 }
 
 /// Execute a short-lived local subprocess with an explicit wall-clock deadline and bounded

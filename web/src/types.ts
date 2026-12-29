@@ -167,6 +167,8 @@ export interface AgentRecord {
   score_week?: number;
   checks_week?: number;
   window_score?: number;
+  /** True when merged exclusively from a short-window slice (10m/1h/today) without an authoritative all-time row. */
+  windowed_only?: boolean;
   checks_total?: number;
   /** Length 36, index 0 = 35h ago, index 35 = current hour */
   hourly_points_36h?: number[];
@@ -217,6 +219,10 @@ export interface VisualBudgetDivergence {
   monetary_exposure_inr?: number | null;
   monetary_exposure_inr_cr?: number;
   status: string;
+  editorial_status?: string | null;
+  quorum_stale?: boolean;
+  quarantined?: boolean;
+  is_demo_sample?: boolean;
   severity: string;
   fiscal_year: string;
   rule_triggered: string;

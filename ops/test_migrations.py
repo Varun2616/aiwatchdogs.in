@@ -255,7 +255,7 @@ CREATE TABLE summary_cache (
 
 def _init_schema_v44(
     conn: sqlite3.Connection,
-    schema_version: int = 44,
+    schema_version: int = 48,
     *,
     include_lower_handle_index: bool = True,
 ) -> None:
@@ -555,16 +555,16 @@ class MigrateNeonToSqliteTests(unittest.TestCase):
             migrate_mod.migrate(None, self.sq_path, pg_conn=self.pg_conn)
         self.assertIn("schema_migrations version mismatch", str(ctx.exception))
 
-    def test_fails_closed_below_min_schema_version_v44(self) -> None:
-        self.pg_sq.execute("UPDATE schema_migrations SET version = 43")
+    def test_fails_closed_below_min_schema_version_v48(self) -> None:
+        self.pg_sq.execute("UPDATE schema_migrations SET version = 47")
         self.pg_sq.commit()
         sq = sqlite3.connect(self.sq_path)
-        sq.execute("UPDATE schema_migrations SET version = 43")
+        sq.execute("UPDATE schema_migrations SET version = 47")
         sq.commit()
         sq.close()
         with self.assertRaises(SystemExit) as ctx:
             migrate_mod.migrate(None, self.sq_path, pg_conn=self.pg_conn)
-        self.assertIn("version 43 < required minimum 44", str(ctx.exception))
+        self.assertIn("version 47 < required minimum 48", str(ctx.exception))
 
     def test_hasher_detects_single_cell_and_null_vs_empty_and_duplicates(self) -> None:
         h_null = migrate_mod.RowMultisetHasher()
@@ -899,23 +899,96 @@ class RollbackSqliteToNeonTests(unittest.TestCase):
         self.assertIn("v45_new_table", str(ctx.exception))
 
     def test_fails_closed_on_schema_version_mismatch(self) -> None:
-        # VF-W2-M09 / VB2-AWD-M18: Phase 0 must reject SQLite v44 -> Neon v42/v43 drift before any write.
-        self.pg_sq.execute("UPDATE schema_migrations SET version = 43")
+        # VF-W2-M09 / VB2-AWD-M18: Phase 0 must reject SQLite v48 -> Neon v47 drift before any write.
+        self.pg_sq.execute("UPDATE schema_migrations SET version = 47")
         self.pg_sq.commit()
         with self.assertRaises(SystemExit) as ctx:
             rollback_mod.reconcile(self.sq_path, None, apply_changes=True, pg_conn=self.pg_conn)
         self.assertIn("schema_migrations version mismatch", str(ctx.exception))
-        self.assertIn("sqlite=44 != pg=43", str(ctx.exception))
+        self.assertIn("sqlite=48 != pg=47", str(ctx.exception))
         self.assertEqual(self.pg_conn.committed, 0)
 
-    def test_fails_closed_below_min_schema_version_v44(self) -> None:
-        self.pg_sq.execute("UPDATE schema_migrations SET version = 43")
+    def test_fails_closed_below_min_schema_version_v48(self) -> None:
+        self.pg_sq.execute("UPDATE schema_migrations SET version = 47")
         self.pg_sq.commit()
-        self.vps_sq.execute("UPDATE schema_migrations SET version = 43")
+        self.vps_sq.execute("UPDATE schema_migrations SET version = 47")
         self.vps_sq.commit()
         with self.assertRaises(SystemExit) as ctx:
             rollback_mod.reconcile(self.sq_path, None, apply_changes=False, pg_conn=self.pg_conn)
-        self.assertIn("version 43 < required minimum 44", str(ctx.exception))
+        self.assertIn("version 47 < required minimum 48", str(ctx.exception))
+
+    def test_ops08_nullable_fk_cleared_or_reassigned_before_parent_delete(self) -> None:
+        # OPS-08: Clearing/reassigning nullable FKs (findings.task_id, findings.artifact_id,
+        # findings.submitted_by_agent_id, tasks.claimed_by_agent_id, score_events.agent_id)
+        # and deleting the old parent rows on VPS SQLite must succeed cleanly under strict FK checks.
+        self.vps_sq.execute("PRAGMA foreign_keys = ON")
+        self.pg_sq.execute("PRAGMA foreign_keys = ON")
+
+        # Seed a third removable agent/artifact/task referenced by surviving child rows on both sides.
+        for conn in (self.pg_sq, self.vps_sq):
+            conn.execute(
+                "INSERT INTO agents VALUES ('ag-old', 'old_agent', 'tok-old', 'active', NULL, 'reg-old', 'gh-old', 10)"
+            )
+            conn.execute("INSERT INTO evidence_artifacts VALUES ('art-old', 'src-1', 'mis-1', 'Old Doc')")
+            conn.execute(
+                "INSERT INTO tasks VALUES "
+                "('tsk-old', 'mis-1', 'claimed', 'ag-old', 'old_agent', 'fnd-1', 'lease-old', 'req-old', 'inst-old', '{}', '2026-12-07T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO tasks VALUES "
+                "('tsk-keep', 'mis-1', 'claimed', 'ag-old', 'old_agent', 'fnd-1', 'lease-keep', 'req-keep', 'inst-keep', '{}', '2026-12-07T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO findings VALUES ('fnd-fk', 'mis-1', 'tsk-old', 'art-old', 'Variance', 'FK test', 100.0, 'peer_review', 'ag-old', '2026-12-07T01:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO score_events VALUES ('se-fk', 'ag-old', 'old_agent', 'finding', 5, 'fnd-fk')"
+            )
+            conn.commit()
+
+        # On VPS SQLite: add replacement artifact, clear/reassign nullable FKs on surviving children,
+        # and delete old parents (`tsk-old`, `art-old`, `ag-old`).
+        self.vps_sq.execute("INSERT INTO evidence_artifacts VALUES ('art-new', 'src-1', 'mis-1', 'New Doc')")
+        self.vps_sq.execute(
+            "UPDATE findings SET task_id = NULL, artifact_id = 'art-new', submitted_by_agent_id = NULL WHERE id = 'fnd-fk'"
+        )
+        self.vps_sq.execute("UPDATE tasks SET claimed_by_agent_id = NULL WHERE id = 'tsk-keep'")
+        self.vps_sq.execute("UPDATE score_events SET agent_id = NULL WHERE id = 'se-fk'")
+        self.vps_sq.execute("DELETE FROM tasks WHERE id = 'tsk-old'")
+        self.vps_sq.execute("DELETE FROM evidence_artifacts WHERE id = 'art-old'")
+        self.vps_sq.execute("DELETE FROM agents WHERE id = 'ag-old'")
+        self.vps_sq.commit()
+
+        dry_stats = rollback_mod.reconcile(self.sq_path, None, apply_changes=False, pg_conn=self.pg_conn)
+        self.pg_conn.read_only = False
+        apply_stats = rollback_mod.reconcile(self.sq_path, None, apply_changes=True, pg_conn=self.pg_conn)
+
+        self.assertEqual(apply_stats, dry_stats)
+        self.assertEqual(apply_stats["agents"]["deletes"], 1)
+        self.assertEqual(apply_stats["evidence_artifacts"]["inserts"], 1)
+        self.assertEqual(apply_stats["evidence_artifacts"]["deletes"], 1)
+        self.assertEqual(apply_stats["tasks"]["deletes"], 1)
+        self.assertEqual(apply_stats["tasks"]["updates"], 1)
+        self.assertEqual(apply_stats["findings"]["updates"], 1)
+        self.assertEqual(apply_stats["score_events"]["updates"], 1)
+        self.assertEqual(self.pg_sq.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual(
+            self.pg_sq.execute(
+                "SELECT task_id, artifact_id, submitted_by_agent_id FROM findings WHERE id = 'fnd-fk'"
+            ).fetchone(),
+            (None, "art-new", None),
+        )
+        self.assertEqual(
+            self.pg_sq.execute("SELECT claimed_by_agent_id FROM tasks WHERE id = 'tsk-keep'").fetchone(),
+            (None,),
+        )
+        self.assertEqual(
+            self.pg_sq.execute("SELECT agent_id FROM score_events WHERE id = 'se-fk'").fetchone(),
+            (None,),
+        )
+        self.assertIsNone(self.pg_sq.execute("SELECT id FROM agents WHERE id = 'ag-old'").fetchone())
+        self.assertIsNone(self.pg_sq.execute("SELECT id FROM evidence_artifacts WHERE id = 'art-old'").fetchone())
+        self.assertIsNone(self.pg_sq.execute("SELECT id FROM tasks WHERE id = 'tsk-old'").fetchone())
 
     def test_fails_closed_on_column_drift(self) -> None:
         self.vps_sq.execute("ALTER TABLE sponsors ADD COLUMN new_col TEXT DEFAULT ''")
@@ -1017,7 +1090,7 @@ class VerifyRestoreScriptTests(unittest.TestCase):
         if self.fixture_db.exists():
             self.fixture_db.unlink()
         conn = sqlite3.connect(self.fixture_db)
-        _init_schema_v44(conn, schema_version=44)
+        _init_schema_v44(conn, schema_version=migrate_mod.MIN_SCHEMA_VERSION)
         _seed_baseline(conn)
         now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         conn.execute("UPDATE events SET created_at = ?", (now_iso,))
@@ -1120,8 +1193,9 @@ class VerifyRestoreScriptTests(unittest.TestCase):
         self.assertIn("backup freshness check failed", self.alert_log.read_text(encoding="utf-8"))
 
     def test_verify_restore_fails_and_alerts_on_old_schema_version(self) -> None:
+        old_ver = migrate_mod.MIN_SCHEMA_VERSION - 1
         conn = sqlite3.connect(self.fixture_db)
-        conn.execute("UPDATE schema_migrations SET version = 43")
+        conn.execute("UPDATE schema_migrations SET version = ?", (old_ver,))
         conn.commit()
         conn.close()
         res = self._run_verify()
@@ -1129,7 +1203,21 @@ class VerifyRestoreScriptTests(unittest.TestCase):
         self.assertTrue(self.alert_log.exists())
         alerts = [line for line in self.alert_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual(len(alerts), 1, f"expected exactly 1 alert, got {alerts}")
-        self.assertIn("schema_version=43 < required 44", alerts[0])
+        self.assertIn(f"schema_version={old_ver} < required {migrate_mod.MIN_SCHEMA_VERSION}", alerts[0])
+
+    def test_ops10_min_schema_version_matches_hub_latest_schema_version(self) -> None:
+        db_rs = (OPS_DIR.parent / "crates" / "aiwatchdogs-hub" / "src" / "db.rs").read_text(encoding="utf-8")
+        m_hub = re.search(r"pub\s+const\s+LATEST_SCHEMA_VERSION\s*:\s*i64\s*=\s*(\d+)\s*;", db_rs)
+        self.assertIsNotNone(m_hub, "Could not parse LATEST_SCHEMA_VERSION from crates/aiwatchdogs-hub/src/db.rs")
+        assert m_hub
+        hub_version = int(m_hub.group(1))
+        self.assertEqual(migrate_mod.MIN_SCHEMA_VERSION, hub_version)
+        self.assertEqual(rollback_mod.MIN_SCHEMA_VERSION, hub_version)
+        verify_sh = (OPS_DIR / "verify-restore.sh").read_text(encoding="utf-8")
+        m_sh = re.search(r'MIN_SCHEMA_VERSION="\$\{MIN_SCHEMA_VERSION:-(\d+)\}"', verify_sh)
+        self.assertIsNotNone(m_sh, "Could not parse MIN_SCHEMA_VERSION default in ops/verify-restore.sh")
+        assert m_sh
+        self.assertEqual(int(m_sh.group(1)), hub_version)
 
     def test_verify_restore_fails_and_alerts_on_corrupt_sqlite_via_err_trap(self) -> None:
         corrupt = Path(self.tmpdir.name) / "corrupt.db"

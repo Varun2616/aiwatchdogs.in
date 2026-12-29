@@ -11,11 +11,6 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::safety::{scrub_pii, truncate_preserving_redaction_tokens};
 
-const EDGE_PUNCT: &[char] = &[
-    ' ', '<', '>', '[', ']', '{', '}', '!', '?', ',', '.', ';', ':', '\'', '"', '`', '~', '@', '#',
-    '$', '%', '^', '&', '*',
-];
-
 const PLACEHOLDER_AGENTS: &[&str] = &[
     "your product name",
     "product name",
@@ -31,6 +26,7 @@ const PLACEHOLDER_AGENTS: &[&str] = &[
     "none",
     "null",
     "n/a",
+    "n a",
     "na",
     "auto",
 ];
@@ -48,6 +44,7 @@ const PLACEHOLDER_MODELS: &[&str] = &[
     "none",
     "null",
     "n/a",
+    "n a",
     "na",
     "auto",
 ];
@@ -58,7 +55,7 @@ fn canonical_agent_name(key: &str) -> Option<&'static str> {
 
 fn safe_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9_ .+()/-]").expect("valid safe_re"))
+    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9_ .+()/-]+").expect("valid safe_re"))
 }
 
 fn invisible_re() -> &'static Regex {
@@ -85,9 +82,9 @@ fn redaction_token_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\[REDACTED_[A-Z_]+\]").expect("valid redaction_token_re"))
 }
 
-fn sep_collapse_re() -> &'static Regex {
+fn non_alnum_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[-_\s]+").expect("valid sep_collapse_re"))
+    RE.get_or_init(|| Regex::new(r"[^a-z0-9]+").expect("valid non_alnum_re"))
 }
 
 fn hyphen_collapse_re() -> &'static Regex {
@@ -102,7 +99,7 @@ fn ws_re() -> &'static Regex {
 
 const MAX_RAW_NFKC_INPUT_CHARS: usize = 2048;
 
-fn bounded_nfkc(raw: &str) -> String {
+fn bounded_nfkd(raw: &str) -> String {
     let mut end = raw.len();
     for (count, (idx, _)) in raw.char_indices().enumerate() {
         if count >= MAX_RAW_NFKC_INPUT_CHARS {
@@ -110,22 +107,94 @@ fn bounded_nfkc(raw: &str) -> String {
             break;
         }
     }
-    raw[..end].nfkc().collect()
+    raw[..end].nfkd().collect()
+}
+
+fn fold_non_ascii_confusable(ch: char) -> char {
+    match ch {
+        '\u{058A}'
+        | '\u{1806}'
+        | '\u{2010}'..='\u{2015}'
+        | '\u{2043}'
+        | '\u{2212}'
+        | '\u{2E3A}'
+        | '\u{2E3B}' => '-',
+        c if c.is_ascii() => c,
+        c => {
+            let folded = crowdsourcecompute::quorum::fold_confusable_char(c);
+            if c.is_uppercase() {
+                folded.to_ascii_uppercase()
+            } else {
+                folded
+            }
+        }
+    }
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    let mut cur = s;
+    while cur.starts_with('(') && cur.ends_with(')') && cur.len() >= 2 {
+        let inner = &cur[1..cur.len() - 1];
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for c in inner.chars() {
+            if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth -= 1;
+                if depth < 0 {
+                    balanced = false;
+                    break;
+                }
+            }
+        }
+        if balanced && depth == 0 {
+            cur = inner.trim();
+        } else {
+            break;
+        }
+    }
+    cur
 }
 
 fn canonical_key(raw: &str) -> String {
-    let nfkc = bounded_nfkc(raw);
-    let stripped = strip_invisible(&nfkc);
+    let nfkd = bounded_nfkd(raw);
+    let stripped = strip_invisible(&nfkd);
     let folded: String = stripped
         .chars()
         .map(crowdsourcecompute::quorum::fold_confusable_char)
         .collect();
     let lower = folded.to_lowercase();
-    let trimmed = lower.trim_matches(EDGE_PUNCT);
-    sep_collapse_re()
-        .replace_all(trimmed, " ")
-        .trim_matches([' ', '-', '_'])
-        .to_string()
+    non_alnum_re().replace_all(&lower, " ").trim().to_string()
+}
+
+fn clean_unsafe_segment(part: &str, underscores_to_hyphens: bool) -> String {
+    let mut cleaned = String::with_capacity(part.len());
+    let mut last = 0usize;
+    for m in safe_re().find_iter(part) {
+        cleaned.push_str(&part[last..m.start()]);
+        let prev = part[..m.start()].chars().next_back();
+        let next = part[m.end()..].chars().next();
+        let prev_alnum = prev.is_some_and(|c| c.is_ascii_alphanumeric());
+        let next_alnum = next.is_some_and(|c| c.is_ascii_alphanumeric());
+        let prev_sep = prev.is_some_and(|c| matches!(c, '-' | '_' | '.' | '/' | '+'));
+        let next_sep = next.is_some_and(|c| matches!(c, '-' | '_' | '.' | '/' | '+'));
+        if prev_alnum && next_alnum {
+            cleaned.push('-');
+        } else if (prev_alnum || prev_sep) && (next_alnum || next_sep) {
+            // Adjacent to an existing safe delimiter (`-`, `_`, `.`, `/`, `+`), so token
+            // separation is already preserved without inserting a duplicate separator.
+        } else {
+            cleaned.push(' ');
+        }
+        last = m.end();
+    }
+    cleaned.push_str(&part[last..]);
+    if underscores_to_hyphens {
+        hyphen_collapse_re().replace_all(&cleaned, "-").into_owned()
+    } else {
+        cleaned
+    }
 }
 
 fn clean_preserving_redactions(text: &str, underscores_to_hyphens: bool) -> String {
@@ -134,23 +203,13 @@ fn clean_preserving_redactions(text: &str, underscores_to_hyphens: bool) -> Stri
 
     for m in redaction_token_re().find_iter(text) {
         let part = &text[last..m.start()];
-        let stripped = safe_re().replace_all(part, "");
-        if underscores_to_hyphens {
-            out.push_str(&hyphen_collapse_re().replace_all(&stripped, "-"));
-        } else {
-            out.push_str(&stripped);
-        }
+        out.push_str(&clean_unsafe_segment(part, underscores_to_hyphens));
         out.push_str(m.as_str());
         last = m.end();
     }
 
     let tail = &text[last..];
-    let stripped = safe_re().replace_all(tail, "");
-    if underscores_to_hyphens {
-        out.push_str(&hyphen_collapse_re().replace_all(&stripped, "-"));
-    } else {
-        out.push_str(&stripped);
-    }
+    out.push_str(&clean_unsafe_segment(tail, underscores_to_hyphens));
 
     ws_re().replace_all(&out, " ").trim().to_string()
 }
@@ -186,6 +245,13 @@ fn scrub_and_clean_preserving_redactions(trimmed: &str, underscores_to_hyphens: 
             }
         }
     }
+    let stripped_pre = strip_preserving_redactions(&cur, safe_re());
+    if stripped_pre != cur {
+        let resc = scrub_pii(&stripped_pre);
+        if resc != stripped_pre {
+            cur = resc;
+        }
+    }
     cur = clean_preserving_redactions(&cur, underscores_to_hyphens);
     for _ in 0..2 {
         let resc = scrub_pii(&cur);
@@ -204,9 +270,10 @@ fn scrub_and_clean_preserving_redactions(trimmed: &str, underscores_to_hyphens: 
 /// Runs `scrub_pii` both before and after punctuation stripping (including an `@`-preserving
 /// pass) so obfuscated emails, phones, Aadhaar, and PANs can never reassemble after stripping.
 pub fn normalize_coding_agent(raw: &str) -> String {
-    let nfkc = bounded_nfkc(raw);
-    let stripped = strip_invisible(&nfkc);
-    let trimmed: String = stripped.trim().chars().take(256).collect();
+    let nfkd = bounded_nfkd(raw);
+    let stripped = strip_invisible(&nfkd);
+    let folded: String = stripped.chars().map(fold_non_ascii_confusable).collect();
+    let trimmed: String = folded.trim().chars().take(256).collect();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -225,13 +292,17 @@ pub fn normalize_coding_agent(raw: &str) -> String {
     for _ in 0..16 {
         let mut cleaned = scrub_and_clean_preserving_redactions(&out, false);
         if !redaction_token_re().is_match(&cleaned) {
-            cleaned = cleaned.trim_matches([' ', '-', '_', '.']).to_string();
+            cleaned = strip_outer_parens(cleaned.trim_matches([' ', '-', '_', '.', '+', '/']))
+                .trim_matches([' ', '-', '_', '.', '+', '/'])
+                .to_string();
         } else {
             cleaned = cleaned.trim().to_string();
         }
         let mut next = truncate_preserving_redaction_tokens(&cleaned, 40);
         if !redaction_token_re().is_match(&next) {
-            next = next.trim_matches([' ', '-', '_', '.']).to_string();
+            next = strip_outer_parens(next.trim_matches([' ', '-', '_', '.', '+', '/']))
+                .trim_matches([' ', '-', '_', '.', '+', '/'])
+                .to_string();
         } else {
             next = next.trim().to_string();
         }
@@ -257,9 +328,10 @@ pub fn normalize_coding_agent(raw: &str) -> String {
 /// Canonicalize model IDs (`claude-opus-4-5` == `claude_opus_4_5`), PII-scrubbed before
 /// and after character stripping, short (`<= 60` chars), and strictly idempotent.
 pub fn normalize_coding_agent_model(raw: &str) -> String {
-    let nfkc = bounded_nfkc(raw);
-    let stripped = strip_invisible(&nfkc);
-    let trimmed: String = stripped.trim().chars().take(256).collect();
+    let nfkd = bounded_nfkd(raw);
+    let stripped = strip_invisible(&nfkd);
+    let folded: String = stripped.chars().map(fold_non_ascii_confusable).collect();
+    let trimmed: String = folded.trim().chars().take(256).collect();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -275,13 +347,17 @@ pub fn normalize_coding_agent_model(raw: &str) -> String {
     for _ in 0..16 {
         let mut cleaned = scrub_and_clean_preserving_redactions(&out, true);
         if !redaction_token_re().is_match(&cleaned) {
-            cleaned = cleaned.trim_matches([' ', '-', '.']).to_string();
+            cleaned = strip_outer_parens(cleaned.trim_matches([' ', '-', '.', '+', '/']))
+                .trim_matches([' ', '-', '.', '+', '/'])
+                .to_string();
         } else {
             cleaned = cleaned.trim().to_string();
         }
         let mut next = truncate_preserving_redaction_tokens(&cleaned, 60);
         if !redaction_token_re().is_match(&next) {
-            next = next.trim_matches([' ', '-', '.']).to_string();
+            next = strip_outer_parens(next.trim_matches([' ', '-', '.', '+', '/']))
+                .trim_matches([' ', '-', '.', '+', '/'])
+                .to_string();
         } else {
             next = next.trim().to_string();
         }
@@ -299,6 +375,31 @@ pub fn normalize_coding_agent_model(raw: &str) -> String {
         return String::new();
     }
     out
+}
+
+/// Canonical independence key for a coding-agent harness.
+///
+/// Validates non-empty, non-placeholder, PII-scrubbed attribution via [`normalize_coding_agent`]
+/// before delegating to `crowdsourcecompute::quorum::norm_harness_key`.
+pub fn canonical_coding_agent_key(raw: &str) -> String {
+    let normalized = normalize_coding_agent(raw);
+    if normalized.is_empty() {
+        return String::new();
+    }
+    crowdsourcecompute::quorum::norm_harness_key(&normalized)
+}
+
+/// Canonical independence key for a coding-agent model.
+///
+/// Validates non-empty, non-placeholder, PII-scrubbed attribution via
+/// [`normalize_coding_agent_model`] before delegating to
+/// `crowdsourcecompute::quorum::norm_model_key`.
+pub fn canonical_coding_agent_model_key(raw: &str) -> String {
+    let normalized = normalize_coding_agent_model(raw);
+    if normalized.is_empty() {
+        return String::new();
+    }
+    crowdsourcecompute::quorum::norm_model_key(&normalized)
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -730,5 +831,268 @@ mod tests {
                 "model not idempotent: {m:?}"
             );
         }
+    }
+
+    #[test]
+    fn core01_canonicalization_punctuation_placeholders_and_homoglyph_folding() {
+        // Punctuation/separator alias variants must collapse to the same canonical harness & key
+        for (raw, expected_name, expected_key) in [
+            ("Codex", "Codex", "codex"),
+            ("Codex.CLI", "Codex", "codex"),
+            ("Codex/CLI", "Codex", "codex"),
+            ("Codex+", "Codex", "codex"),
+            ("(Codex)", "Codex", "codex"),
+            ("OpenAI.Codex", "Codex", "codex"),
+            ("Antigravity", "Antigravity", "antigravity"),
+            ("AGY+", "Antigravity", "antigravity"),
+            ("(AGY)", "Antigravity", "antigravity"),
+            ("Google.Antigravity", "Antigravity", "antigravity"),
+            ("Antigravity.CLI", "Antigravity", "antigravity"),
+            ("Antigravity/CLI", "Antigravity", "antigravity"),
+            ("\u{0410}ntigravity", "Antigravity", "antigravity"),
+            ("ClaudeCode+", "Claude Code", "claude-code"),
+            ("Claude.Code", "Claude Code", "claude-code"),
+            ("(Claude Code)", "Claude Code", "claude-code"),
+            ("Cl\u{00e1}ude Code", "Claude Code", "claude-code"),
+            ("Grok+", "Grok Build", "grok-build"),
+            ("Grok.CLI", "Grok Build", "grok-build"),
+            ("xAI.Grok", "Grok Build", "grok-build"),
+        ] {
+            assert_eq!(
+                normalize_coding_agent(raw),
+                expected_name,
+                "CORE-01 alias mismatch for {raw:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_key(raw),
+                expected_key,
+                "CORE-01 canonical key mismatch for {raw:?}"
+            );
+            assert_eq!(
+                normalize_coding_agent(&normalize_coding_agent(raw)),
+                expected_name,
+                "CORE-01 non-idempotent for {raw:?}"
+            );
+        }
+
+        // Placeholder variants with punctuation must be rejected
+        for placeholder in [
+            "unknown+",
+            "none+",
+            "(none)",
+            "rule.engine",
+            "n/a",
+            "(n/a)",
+            "n.a.",
+            "auto+",
+            "agent+",
+        ] {
+            assert_eq!(
+                normalize_coding_agent(placeholder),
+                "",
+                "CORE-01 agent placeholder bypassed: {placeholder:?}"
+            );
+            assert_eq!(canonical_coding_agent_key(placeholder), "");
+        }
+        for placeholder in [
+            "(none)",
+            "none+",
+            "model+",
+            "unknown+",
+            "rule.engine",
+            "n/a",
+            "(n/a)",
+            "n.a.",
+            "auto+",
+        ] {
+            assert_eq!(
+                normalize_coding_agent_model(placeholder),
+                "",
+                "CORE-01 model placeholder bypassed: {placeholder:?}"
+            );
+            assert_eq!(canonical_coding_agent_model_key(placeholder), "");
+        }
+
+        // Cyrillic/Greek/accent homoglyphs must fold to ASCII letters instead of being deleted
+        for model_variant in [
+            "claude-opus-4-6",
+            "cl\u{0430}ude-opus-4-6",
+            "claude-\u{043e}pus-4-6",
+            "cl\u{0430}ude-\u{043e}pus-4-6",
+            "cl\u{03b1}ude-\u{03bf}pus-4-6",
+            "cl\u{00e1}ude-opus-4-6",
+            "claude_opus_4_6",
+            "(claude-opus-4-6)",
+            "claude-opus-4-6+",
+        ] {
+            assert_eq!(
+                normalize_coding_agent_model(model_variant),
+                "claude-opus-4-6",
+                "CORE-01 model homoglyph/wrapper mismatch for {model_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_model_key(model_variant),
+                "claude-opus-4-6",
+                "CORE-01 canonical model key mismatch for {model_variant:?}"
+            );
+        }
+        assert_eq!(
+            normalize_coding_agent_model("\u{0421}laude-Opus-4-6"),
+            "Claude-Opus-4-6"
+        );
+        assert_eq!(
+            canonical_coding_agent_model_key("\u{0421}laude-Opus-4-6"),
+            "claude-opus-4-6"
+        );
+        // Leading '+' padding cannot truncate away the model name
+        let padded = format!("{}claude-opus-4-6", "+".repeat(50));
+        assert_eq!(normalize_coding_agent_model(&padded), "claude-opus-4-6");
+        assert_eq!(canonical_coding_agent_model_key(&padded), "claude-opus-4-6");
+
+        // Non-alias custom agents fold homoglyphs cleanly rather than dropping characters
+        assert_eq!(
+            normalize_coding_agent("My\u{200d}Agent\u{034f} \u{0430}1"),
+            "MyAgent a1"
+        );
+        assert_eq!(
+            canonical_coding_agent_key("MyAgent \u{0430}1"),
+            canonical_coding_agent_key("MyAgent a1")
+        );
+        // Balanced inner parens in real model names are preserved
+        assert_eq!(
+            normalize_coding_agent_model("gpt-4o (preview)"),
+            "gpt-4o (preview)"
+        );
+    }
+
+    #[test]
+    fn rev_r05_unicode_dash_homoglyphs_fold_to_ascii_hyphen() {
+        // Every Unicode hyphen/dash/minus lookalike must fold to ASCII '-' instead of being deleted
+        for model_variant in [
+            "claude\u{2010}opus-4-6",
+            "claude-opus\u{2010}4-6",
+            "claude-opus-4\u{2010}6",
+            "claude\u{2011}opus\u{2012}4\u{2013}6",
+            "claude\u{2014}opus\u{2015}4\u{2212}6",
+            "claude\u{fe58}opus\u{fe63}4\u{ff0d}6",
+        ] {
+            assert_eq!(
+                normalize_coding_agent_model(model_variant),
+                "claude-opus-4-6",
+                "REV-R05 model dash homoglyph mismatch for {model_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_model_key(model_variant),
+                "claude-opus-4-6",
+                "REV-R05 canonical model key mismatch for {model_variant:?}"
+            );
+            assert_eq!(
+                normalize_coding_agent_model(&normalize_coding_agent_model(model_variant)),
+                "claude-opus-4-6"
+            );
+        }
+
+        // Non-alias custom harnesses also preserve separator parity with crowdsourcecompute
+        for harness_variant in [
+            "My\u{2010}Custom-Agent",
+            "My-Custom\u{2013}Agent",
+            "My\u{2014}Custom\u{2212}Agent",
+            "My\u{2011}Custom\u{2015}Agent",
+        ] {
+            assert_eq!(
+                normalize_coding_agent(harness_variant),
+                "My-Custom-Agent",
+                "REV-R05 harness dash homoglyph mismatch for {harness_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_key(harness_variant),
+                "my-custom-agent",
+                "REV-R05 canonical harness key mismatch for {harness_variant:?}"
+            );
+        }
+
+        // Dash-separated PII continues to be scrubbed cleanly after folding
+        for pii in [
+            "2345\u{2010}6789\u{2010}0124",
+            "98765\u{2013}43210",
+            "2345:6789:0124",
+            "ABCDE:1234F",
+        ] {
+            let a = normalize_coding_agent(pii);
+            let m = normalize_coding_agent_model(pii);
+            assert!(a.contains("[REDACTED_"), "agent leaked PII: {a:?}");
+            assert!(m.contains("[REDACTED_"), "model leaked PII: {m:?}");
+            assert!(!crate::safety::contains_pii(&a));
+            assert!(!crate::safety::contains_pii(&m));
+        }
+
+        // Non-safe separator punctuation (`:`, `,`, `;`, `~`, `=`, `\u{2043}`, `\u{00b7}`,
+        // `\u{058a}`, `\u{2e3a}`) must fold into token separators for exact parity with
+        // `crowdsourcecompute::quorum::norm_model_key` / `norm_harness_key`.
+        for model_variant in [
+            "claude:opus-4-6",
+            "claude,opus;4~6",
+            "claude=opus-4-6",
+            "claude\u{2043}opus-4-6",
+            "claude\u{00b7}opus-4-6",
+            "claude\u{058a}opus-4-6",
+            "claude\u{2e3a}opus-4-6",
+            "claude::opus-4-6",
+        ] {
+            assert_eq!(
+                normalize_coding_agent_model(model_variant),
+                "claude-opus-4-6",
+                "CORE-01/REV-R05 separator mismatch for {model_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_model_key(model_variant),
+                "claude-opus-4-6",
+                "CORE-01/REV-R05 canonical model key mismatch for {model_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_model_key(model_variant),
+                crowdsourcecompute::quorum::norm_model_key(model_variant),
+                "crowdsourcecompute norm_model_key parity mismatch for {model_variant:?}"
+            );
+        }
+
+        for harness_variant in [
+            "My:Custom-Agent",
+            "My,Custom;Agent",
+            "My~Custom=Agent",
+            "My\u{2043}Custom\u{00b7}Agent",
+            "My\u{058a}Custom\u{2e3a}Agent",
+        ] {
+            assert_eq!(
+                normalize_coding_agent(harness_variant),
+                "My-Custom-Agent",
+                "CORE-01/REV-R05 harness separator mismatch for {harness_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_key(harness_variant),
+                "my-custom-agent",
+                "CORE-01/REV-R05 canonical harness key mismatch for {harness_variant:?}"
+            );
+            assert_eq!(
+                canonical_coding_agent_key(harness_variant),
+                crowdsourcecompute::quorum::norm_harness_key(harness_variant),
+                "crowdsourcecompute norm_harness_key parity mismatch for {harness_variant:?}"
+            );
+        }
+
+        // Provider prefixes remain preserved while inner separator punctuation folds cleanly
+        assert_eq!(
+            normalize_coding_agent_model("anthropic/claude-opus-4-6"),
+            "anthropic/claude-opus-4-6"
+        );
+        assert_eq!(
+            normalize_coding_agent_model("anthropic/claude:opus-4-6"),
+            "anthropic/claude-opus-4-6"
+        );
+        assert_eq!(
+            canonical_coding_agent_model_key("anthropic/claude:opus-4-6"),
+            "anthropic-claude-opus-4-6"
+        );
+        assert_eq!(canonical_coding_agent_key("AGY+"), "antigravity");
     }
 }

@@ -21,8 +21,8 @@ pub mod safety;
 pub mod usage;
 
 pub use coding_agents::{
-    detect_coding_agent, detect_coding_agent_model, normalize_coding_agent,
-    normalize_coding_agent_model,
+    canonical_coding_agent_key, canonical_coding_agent_model_key, detect_coding_agent,
+    detect_coding_agent_model, normalize_coding_agent, normalize_coding_agent_model,
 };
 pub use constants::{
     canonical_handle_key, is_ai_agent_derived_handle, is_deterministic_skip_release_reason,

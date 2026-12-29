@@ -75,25 +75,111 @@ jobs:
           import hashlib
           import json
           import os
+          import random
           import re
           import subprocess
           import sys
           import time
+          import urllib.error
           import urllib.request
 
           UPSTREAM_REPO = "aiwatchdogsindia/crowdsourcecompute"
           SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
           TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]*$")
+          TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+
+          def _retry_sleep(attempt: int, retry_after: str | None = None) -> None:
+              delay = min(30.0, (2 ** attempt) + random.uniform(0.25, 1.25))
+              if retry_after:
+                  try:
+                      ra = float(retry_after.strip())
+                      if 0.0 <= ra <= 30.0:
+                          delay = max(delay, ra)
+                  except ValueError:
+                      pass
+              time.sleep(delay)
+
+          def _gh_api_exec(cmd: list[str], max_attempts: int = 3) -> str:
+              last_err = None
+              for attempt in range(max_attempts):
+                  proc = subprocess.run(cmd, capture_output=True, text=True)
+                  if proc.returncode == 0:
+                      return proc.stdout
+                  last_err = subprocess.CalledProcessError(
+                      proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+                  )
+                  err_low = (proc.stderr or "").lower()
+                  is_transient = any(
+                      tok in err_low
+                      for tok in (
+                          "http 500",
+                          "http 502",
+                          "http 503",
+                          "http 504",
+                          "http 429",
+                          "bad gateway",
+                          "service unavailable",
+                          "timeout",
+                          "connection reset",
+                          "temporary failure",
+                      )
+                  )
+                  if not is_transient or attempt + 1 >= max_attempts:
+                      raise last_err
+                  print(
+                      f"WARNING: transient gh api error (attempt {attempt + 1}/{max_attempts}): {proc.stderr.strip()}",
+                      file=sys.stderr,
+                  )
+                  _retry_sleep(attempt)
+              assert last_err is not None
+              raise last_err
 
           def gh_api(endpoint: str):
-              out = subprocess.check_output(["gh", "api", endpoint], text=True)
-              return json.loads(out)
+              return json.loads(_gh_api_exec(["gh", "api", endpoint]))
 
           def gh_api_raw(endpoint: str) -> str:
-              return subprocess.check_output(
-                  ["gh", "api", "-H", "Accept: application/vnd.github.raw+json", endpoint],
-                  text=True,
+              return _gh_api_exec(
+                  ["gh", "api", "-H", "Accept: application/vnd.github.raw+json", endpoint]
               )
+
+          def fetch_bytes_with_retry(url: str, max_attempts: int = 4) -> bytes:
+              last_err: Exception | None = None
+              for attempt in range(max_attempts):
+                  req = urllib.request.Request(
+                      url,
+                      headers={"User-Agent": "aiwatchdogs-sync-workflow/2.0"},
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          if resp.status != 200:
+                              raise urllib.error.HTTPError(
+                                  url, resp.status, f"unexpected HTTP {resp.status}", resp.headers, None
+                              )
+                          return resp.read()
+                  except urllib.error.HTTPError as exc:
+                      last_err = exc
+                      retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                      exc.close()
+                      if exc.code not in TRANSIENT_HTTP_CODES or attempt + 1 >= max_attempts:
+                          raise
+                      print(
+                          f"WARNING: transient HTTP {exc.code} fetching {url} "
+                          f"(attempt {attempt + 1}/{max_attempts}); retrying...",
+                          file=sys.stderr,
+                      )
+                      _retry_sleep(attempt, retry_after)
+                  except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                      last_err = exc
+                      if attempt + 1 >= max_attempts:
+                          raise
+                      print(
+                          f"WARNING: transient network error fetching {url} "
+                          f"(attempt {attempt + 1}/{max_attempts}): {exc}; retrying...",
+                          file=sys.stderr,
+                      )
+                      _retry_sleep(attempt)
+              assert last_err is not None
+              raise last_err
 
           def write_output(values: dict) -> None:
               out_path = os.environ.get("GITHUB_OUTPUT")
@@ -249,15 +335,7 @@ jobs:
                   pass
 
           install_url = f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{target_rev}/scripts/install.sh"
-          req = urllib.request.Request(
-              install_url,
-              headers={"User-Agent": "aiwatchdogs-sync-workflow/2.0"},
-          )
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              if resp.status != 200:
-                  print(f"ERROR: unexpected HTTP {resp.status} fetching {install_url}", file=sys.stderr)
-                  sys.exit(1)
-              install_bytes = resp.read()
+          install_bytes = fetch_bytes_with_retry(install_url)
 
           if not (100 <= len(install_bytes) <= 1_000_000) or not install_bytes.startswith(b"#!/bin/sh"):
               print(f"ERROR: fetched scripts/install.sh at {target_rev} failed sanity validation", file=sys.stderr)
@@ -425,6 +503,11 @@ jobs:
                       rf"\g<1>{release_tag}\g<2>{target_rev}",
                       updated,
                   )
+                  updated = re.sub(
+                      r"(\(`crowdsourcecompute` )v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]*(\))",
+                      rf"\g<1>{release_tag}\g<2>",
+                      updated,
+                  )
               else:
                   updated = re.sub(
                       r"(pinned to v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]* commit SHA )[0-9a-f]{40}",
@@ -587,6 +670,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SYNC_BRANCH: chore/sync-crowdsourcecompute
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET_REV: ${{ inputs.target_rev || '' }}
           BASE_SHA: ${{ needs.prepare-sync.outputs.base_sha }}
           TARGET_REV: ${{ needs.prepare-sync.outputs.target_rev }}
           PREV_REV: ${{ needs.prepare-sync.outputs.prev_rev }}
@@ -597,16 +682,23 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Treat ALL Job 1 outputs & artifacts as untrusted input: validate formats, verify
-          #    actual pre-apply pins from checked-out base_sha, check patch SHA-256 & strict allowlist.
+          # 1. Treat ALL Job 1 outputs & artifacts as untrusted input: independently verify
+          #    TARGET_REV, scripts/install.sh SHA-256, and RELEASE_TAG against upstream GitHub,
+          #    verify actual pre-apply pins from checked-out base_sha, check patch SHA-256 & strict
+          #    file allowlist, and prepare byte-exact deterministic expectations before applying.
           python3 - <<'PY'
           import hashlib
           import json
           import os
+          import random
           import re
           import subprocess
           import sys
+          import time
+          import urllib.error
+          import urllib.request
 
+          UPSTREAM_REPO = "aiwatchdogsindia/crowdsourcecompute"
           ALLOWLIST = {
               "Cargo.toml",
               "Cargo.lock",
@@ -616,6 +708,79 @@ jobs:
           SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
           SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
           TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]*$")
+          TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+
+          def _retry_sleep(attempt: int, retry_after: str | None = None) -> None:
+              delay = min(30.0, (2 ** attempt) + random.uniform(0.25, 1.25))
+              if retry_after:
+                  try:
+                      ra = float(retry_after.strip())
+                      if 0.0 <= ra <= 30.0:
+                          delay = max(delay, ra)
+                  except ValueError:
+                      pass
+              time.sleep(delay)
+
+          def gh_api(endpoint: str, max_attempts: int = 3):
+              cmd = ["gh", "api", endpoint]
+              last_err = None
+              for attempt in range(max_attempts):
+                  proc = subprocess.run(cmd, capture_output=True, text=True)
+                  if proc.returncode == 0:
+                      return json.loads(proc.stdout)
+                  last_err = subprocess.CalledProcessError(
+                      proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+                  )
+                  err_low = (proc.stderr or "").lower()
+                  is_transient = any(
+                      tok in err_low
+                      for tok in (
+                          "http 500",
+                          "http 502",
+                          "http 503",
+                          "http 504",
+                          "http 429",
+                          "bad gateway",
+                          "service unavailable",
+                          "timeout",
+                          "connection reset",
+                          "temporary failure",
+                      )
+                  )
+                  if not is_transient or attempt + 1 >= max_attempts:
+                      raise last_err
+                  _retry_sleep(attempt)
+              assert last_err is not None
+              raise last_err
+
+          def fetch_bytes_with_retry(url: str, max_attempts: int = 4) -> bytes:
+              last_err: Exception | None = None
+              for attempt in range(max_attempts):
+                  req = urllib.request.Request(
+                      url,
+                      headers={"User-Agent": "aiwatchdogs-sync-workflow/2.0"},
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          if resp.status != 200:
+                              raise urllib.error.HTTPError(
+                                  url, resp.status, f"unexpected HTTP {resp.status}", resp.headers, None
+                              )
+                          return resp.read()
+                  except urllib.error.HTTPError as exc:
+                      last_err = exc
+                      retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                      exc.close()
+                      if exc.code not in TRANSIENT_HTTP_CODES or attempt + 1 >= max_attempts:
+                          raise
+                      _retry_sleep(attempt, retry_after)
+                  except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                      last_err = exc
+                      if attempt + 1 >= max_attempts:
+                          raise
+                      _retry_sleep(attempt)
+              assert last_err is not None
+              raise last_err
 
           def parse_pins(cargo_toml: str, templates_rs: str):
               m_cargo = re.search(
@@ -657,6 +822,54 @@ jobs:
               print(f"ERROR: invalid RELEASE_TAG {release_tag!r}", file=sys.stderr)
               sys.exit(1)
 
+          target_rev = os.environ["TARGET_REV"]
+          expected_install_sha256 = os.environ["INSTALL_SH_SHA256"]
+          event_name = os.environ.get("EVENT_NAME", "").strip()
+          input_rev = os.environ.get("INPUT_TARGET_REV", "").strip().lower()
+
+          # Independently verify TARGET_REV against upstream GitHub (never trust Job 1 output).
+          if event_name == "workflow_dispatch" and input_rev:
+              if input_rev != target_rev:
+                  print(
+                      f"ERROR: Job 1 TARGET_REV ({target_rev}) != workflow_dispatch input ({input_rev})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              commit_info = gh_api(f"repos/{UPSTREAM_REPO}/commits/{target_rev}")
+              if commit_info.get("sha") != target_rev:
+                  print(f"ERROR: upstream commit verification mismatch for {target_rev}", file=sys.stderr)
+                  sys.exit(1)
+          else:
+              cmp_main = gh_api(f"repos/{UPSTREAM_REPO}/compare/{target_rev}...main")
+              if cmp_main.get("status") not in ("identical", "ahead"):
+                  print(
+                      f"ERROR: Job 1 TARGET_REV ({target_rev}) is not on upstream main (compare status={cmp_main.get('status')!r})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          # Independently fetch and hash scripts/install.sh at TARGET_REV inside Job 2 so a
+          # compromised Job 1 cannot forge INSTALL_SH_SHA256 or suppress the CAUTION banner.
+          install_url = f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{target_rev}/scripts/install.sh"
+          install_bytes = fetch_bytes_with_retry(install_url)
+          if not (100 <= len(install_bytes) <= 1_000_000) or not install_bytes.startswith(b"#!/bin/sh"):
+              print(f"ERROR: upstream scripts/install.sh at {target_rev} failed sanity validation", file=sys.stderr)
+              sys.exit(1)
+          verified_install_sha256 = hashlib.sha256(install_bytes).hexdigest()
+          if verified_install_sha256 != expected_install_sha256:
+              print(
+                  f"ERROR: Job 1 INSTALL_SH_SHA256 ({expected_install_sha256}) != independently fetched upstream hash ({verified_install_sha256})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          # Independently verify RELEASE_TAG exists in upstream repository when supplied.
+          if release_tag:
+              tag_ref = gh_api(f"repos/{UPSTREAM_REPO}/git/ref/tags/{release_tag}")
+              if not isinstance(tag_ref, dict) or not tag_ref.get("object"):
+                  print(f"ERROR: Job 1 RELEASE_TAG {release_tag!r} does not exist in {UPSTREAM_REPO}", file=sys.stderr)
+                  sys.exit(1)
+
           # Independently verify pre-apply pins from clean base_sha checkout (never trust Job 1 outputs).
           pre_cargo_rev, _, _, pre_tpl_sha256 = parse_pins(
               open("Cargo.toml", encoding="utf-8").read(),
@@ -674,6 +887,18 @@ jobs:
                   file=sys.stderr,
               )
               sys.exit(1)
+
+          # Independently reject downgrades in Job 2 so a compromised Job 1 cannot roll
+          # crowdsourcecompute + install.sh back to an older commit on upstream main.
+          if not (event_name == "workflow_dispatch" and input_rev) and pre_cargo_rev != target_rev:
+              cmp_local = gh_api(f"repos/{UPSTREAM_REPO}/compare/{target_rev}...{pre_cargo_rev}")
+              if cmp_local.get("status") == "ahead":
+                  print(
+                      f"ERROR: refusing downgrade from checked-out Cargo.toml rev ({pre_cargo_rev}) "
+                      f"to older upstream main commit ({target_rev})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
 
           patch_path = os.path.join(".sync-artifact", "sync.patch")
           meta_path = os.path.join(".sync-artifact", "metadata.json")
@@ -740,19 +965,21 @@ jobs:
               )
               sys.exit(1)
 
-          print(f"Verified pre-apply pins, sync.patch integrity & strict file allowlist: {sorted(stat_paths)}")
+          print(f"Verified upstream target_rev, install.sh SHA-256, pre-apply pins & allowlist: {sorted(stat_paths)}")
           PY
 
           git apply --index .sync-artifact/sync.patch
           rm -rf .sync-artifact
 
-          # 2. Independently verify post-apply working tree, pins, and compute authoritative
-          #    INSTALL_SH_CHANGED directly from actual pre- vs post-apply templates.rs!
+          # 2. Independently verify post-apply working tree byte-for-byte against deterministic
+          #    pin-only transforms computed from clean HEAD (blocking arbitrary code/dep injection
+          #    in Cargo.toml, templates.rs, or README.md) and audit Cargo.lock sources via tomllib!
           VERIFIED_META="$(python3 - <<'PY'
           import os
           import re
           import subprocess
           import sys
+          import tomllib
 
           ALLOWLIST = {
               "Cargo.toml",
@@ -760,6 +987,9 @@ jobs:
               "crates/aiwatchdogs-hub/src/templates.rs",
               "README.md",
           }
+          CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+          SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
+
           lines = subprocess.check_output(
               ["git", "status", "--porcelain=v1", "--untracked-files=all"],
               text=True,
@@ -772,62 +1002,138 @@ jobs:
                   print(f"ERROR: unexpected staged entry after git apply: {line!r}", file=sys.stderr)
                   sys.exit(1)
 
-          cargo_toml = open("Cargo.toml", encoding="utf-8").read()
-          templates_rs = open("crates/aiwatchdogs-hub/src/templates.rs", encoding="utf-8").read()
-          cargo_lock = open("Cargo.lock", encoding="utf-8").read()
+          def git_show_head(path: str) -> str:
+              return subprocess.check_output(["git", "show", f"HEAD:{path}"], text=True)
 
-          m_cargo = re.search(r'crowdsourcecompute\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]{40})"', cargo_toml)
-          m_tpl_commit = re.search(r'pub const CSC_INSTALL_COMMIT:\s*&str\s*=\s*"([0-9a-f]{40})";', templates_rs)
-          m_tpl_url = re.search(
-              r'pub const CSC_INSTALL_SH_URL:\s*&str\s*=\s*"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/([0-9a-f]{40})/scripts/install\.sh";',
-              templates_rs,
-          )
-          m_tpl_sha256 = re.search(r'pub const CSC_INSTALL_SH_SHA256:\s*&str\s*=\s*"([0-9a-f]{64})";', templates_rs)
-          if not (m_cargo and m_tpl_commit and m_tpl_url and m_tpl_sha256):
-              print("ERROR: failed to parse post-apply pins from Cargo.toml or templates.rs", file=sys.stderr)
-              sys.exit(1)
+          def sub_exact_text(text: str, label: str, pattern: str, repl: str, expected_count: int) -> str:
+              new_text, count = re.subn(pattern, repl, text)
+              if count != expected_count:
+                  print(
+                      f"ERROR: expected {expected_count} match(es) for {pattern!r} in {label}, got {count}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              return new_text
 
           target_rev = os.environ["TARGET_REV"]
           expected_sha256 = os.environ["INSTALL_SH_SHA256"]
           prev_sha256 = os.environ["PREV_INSTALL_SH_SHA256"]
-          post_cargo_rev = m_cargo.group(1)
-          post_tpl_commit = m_tpl_commit.group(1)
-          post_tpl_url_rev = m_tpl_url.group(1)
-          post_tpl_sha256 = m_tpl_sha256.group(1)
+          release_tag = os.environ.get("RELEASE_TAG", "")
 
-          if not (post_cargo_rev == post_tpl_commit == post_tpl_url_rev == target_rev):
-              print(
-                  f"ERROR: post-apply rev mismatch: cargo={post_cargo_rev}, tpl_commit={post_tpl_commit}, "
-                  f"tpl_url={post_tpl_url_rev}, expected={target_rev}",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-          if post_tpl_sha256 != expected_sha256:
-              print(
-                  f"ERROR: post-apply CSC_INSTALL_SH_SHA256 ({post_tpl_sha256}) != expected ({expected_sha256})",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-          expected_lock = f"git+https://github.com/aiwatchdogsindia/crowdsourcecompute.git?rev={target_rev}#{target_rev}"
-          if expected_lock not in cargo_lock:
-              print(f"ERROR: post-apply Cargo.lock missing {expected_lock}", file=sys.stderr)
+          # Byte-exact deterministic check for Cargo.toml (only the 1 crowdsourcecompute rev pin may change).
+          expected_cargo_toml = sub_exact_text(
+              git_show_head("Cargo.toml"),
+              "Cargo.toml",
+              r'(crowdsourcecompute\s*=\s*\{[^}]*rev\s*=\s*")[0-9a-f]{40}(")',
+              rf'\g<1>{target_rev}\g<2>',
+              1,
+          )
+          cargo_toml = open("Cargo.toml", encoding="utf-8").read()
+          if cargo_toml != expected_cargo_toml:
+              print("ERROR: post-apply Cargo.toml differs from deterministic rev-only pin update", file=sys.stderr)
               sys.exit(1)
 
+          # Byte-exact deterministic check for crates/aiwatchdogs-hub/src/templates.rs
+          # (only the 3 CSC_INSTALL_* constants may change; blocks arbitrary /join.sh injection).
+          expected_templates = git_show_head("crates/aiwatchdogs-hub/src/templates.rs")
+          expected_templates = sub_exact_text(
+              expected_templates,
+              "templates.rs",
+              r'(pub const CSC_INSTALL_COMMIT:\s*&str\s*=\s*")[0-9a-f]{40}(";)',
+              rf'\g<1>{target_rev}\g<2>',
+              1,
+          )
+          expected_templates = sub_exact_text(
+              expected_templates,
+              "templates.rs",
+              r'(pub const CSC_INSTALL_SH_URL:\s*&str\s*=\s*"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/)[0-9a-f]{40}(/scripts/install\.sh";)',
+              rf'\g<1>{target_rev}\g<2>',
+              1,
+          )
+          expected_templates = sub_exact_text(
+              expected_templates,
+              "templates.rs",
+              r'(pub const CSC_INSTALL_SH_SHA256:\s*&str\s*=\s*")[0-9a-f]{64}(";)',
+              rf'\g<1>{expected_sha256}\g<2>',
+              1,
+          )
+          templates_rs = open("crates/aiwatchdogs-hub/src/templates.rs", encoding="utf-8").read()
+          if templates_rs != expected_templates:
+              print("ERROR: post-apply templates.rs differs from deterministic 3-constant pin update", file=sys.stderr)
+              sys.exit(1)
+
+          # Byte-exact deterministic check for README.md (blocks arbitrary command injection in docs).
           if os.path.exists("README.md"):
+              expected_readme = git_show_head("README.md")
+              expected_readme = re.sub(
+                  r"(https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/)[0-9a-f]{40}(/scripts/install\.(?:sh|ps1))",
+                  rf"\g<1>{target_rev}\g<2>",
+                  expected_readme,
+              )
+              expected_readme = re.sub(
+                  r"(https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/[0-9a-f]{40}/scripts/install\.sh -o \"\$TMP_CSC\" && printf '%s  %s\\n' ')[0-9a-f]{64}(')",
+                  rf"\g<1>{expected_sha256}\g<2>",
+                  expected_readme,
+              )
+              if release_tag:
+                  expected_readme = re.sub(
+                      r"(pinned to )v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]*( commit SHA )[0-9a-f]{40}",
+                      rf"\g<1>{release_tag}\g<2>{target_rev}",
+                      expected_readme,
+                  )
+                  expected_readme = re.sub(
+                      r"(\(`crowdsourcecompute` )v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]*(\))",
+                      rf"\g<1>{release_tag}\g<2>",
+                      expected_readme,
+                  )
+              else:
+                  expected_readme = re.sub(
+                      r"(pinned to v[0-9]+\.[0-9]+\.[0-9A-Za-z._-]* commit SHA )[0-9a-f]{40}",
+                      rf"\g<1>{target_rev}",
+                      expected_readme,
+                  )
               readme = open("README.md", encoding="utf-8").read()
-              sh_urls = re.findall(
-                  r"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/([0-9a-f]{40})/scripts/install\.(?:sh|ps1)",
-                  readme,
-              )
-              sh_hashes = re.findall(
-                  r"https://raw\.githubusercontent\.com/aiwatchdogsindia/crowdsourcecompute/[0-9a-f]{40}/scripts/install\.sh -o \"\$TMP_CSC\" && printf '%s  %s\\n' '([0-9a-f]{64})'",
-                  readme,
-              )
-              if not all(u == target_rev for u in sh_urls) or not all(h == post_tpl_sha256 for h in sh_hashes):
-                  print("ERROR: post-apply README.md installer pins diverge from templates.rs", file=sys.stderr)
+              if readme != expected_readme:
+                  print("ERROR: post-apply README.md differs from deterministic installer pin update", file=sys.stderr)
                   sys.exit(1)
 
-          changed = "true" if post_tpl_sha256 != prev_sha256 else "false"
+          # Strict tomllib audit of Cargo.lock: workspace packages unchanged, crowdsourcecompute
+          # locked to exact target_rev, and all other external crates strictly from crates.io with 64-hex checksum.
+          expected_lock = f"git+https://github.com/aiwatchdogsindia/crowdsourcecompute.git?rev={target_rev}#{target_rev}"
+          pre_lock = tomllib.loads(git_show_head("Cargo.lock"))
+          post_lock = tomllib.loads(open("Cargo.lock", encoding="utf-8").read())
+          pre_ws = {
+              (p["name"], p["version"])
+              for p in pre_lock.get("package", [])
+              if "source" not in p
+          }
+          post_ws = set()
+          csc_entries = []
+          for pkg in post_lock.get("package", []):
+              name = pkg.get("name")
+              ver = pkg.get("version")
+              src = pkg.get("source")
+              if src is None:
+                  post_ws.add((name, ver))
+              elif name == "crowdsourcecompute":
+                  csc_entries.append(src)
+              elif src == CRATES_IO_SOURCE:
+                  chk = pkg.get("checksum", "")
+                  if not isinstance(chk, str) or not SHA64_RE.match(chk):
+                      print(f"ERROR: Cargo.lock crates.io entry {name}@{ver} missing valid 64-hex checksum", file=sys.stderr)
+                      sys.exit(1)
+              else:
+                  print(f"ERROR: Cargo.lock contains disallowed non-crates.io source for {name}@{ver}: {src!r}", file=sys.stderr)
+                  sys.exit(1)
+
+          if post_ws != pre_ws:
+              print(f"ERROR: Cargo.lock workspace crates mutated: pre={sorted(pre_ws)} post={sorted(post_ws)}", file=sys.stderr)
+              sys.exit(1)
+          if csc_entries != [expected_lock]:
+              print(f"ERROR: Cargo.lock crowdsourcecompute source mismatch: {csc_entries!r} != [{expected_lock!r}]", file=sys.stderr)
+              sys.exit(1)
+
+          changed = "true" if expected_sha256 != prev_sha256 else "false"
           print(changed)
           PY
           )"

@@ -739,6 +739,8 @@ pub struct FeedScanResult {
     pub feed_id: String,
     pub items: Vec<ReleaseItem>,
     pub error: Option<String>,
+    pub partial_error: Option<String>,
+    pub failed_pages: usize,
     pub skipped: bool,
     pub not_modified: bool,
     pub etag: Option<String>,
@@ -3315,23 +3317,32 @@ async fn scan_single_feed(
     }
 
     if any_ok {
-        if failed_pages > 0 {
+        let partial_error = if failed_pages > 0 {
+            let sample = first_err.as_deref().unwrap_or("unknown page error");
             tracing::warn!(
                 feed_id = feed.id,
                 failed_pages,
-                sample_error = first_err.as_deref().unwrap_or(""),
+                sample_error = sample,
                 "multi-URL release feed had partial page failures; preserving succeeded items"
             );
-        }
+            Some(format!(
+                "Partial failure ({failed_pages} page(s) failed): {sample}"
+            ))
+        } else {
+            None
+        };
         FeedScanResult {
             feed_id: feed.id.to_string(),
             items: combined,
+            partial_error,
+            failed_pages,
             ..Default::default()
         }
     } else {
         FeedScanResult {
             feed_id: feed.id.to_string(),
             error: first_err.or_else(|| Some("No feed URLs configured".to_string())),
+            failed_pages,
             ..Default::default()
         }
     }
@@ -3340,11 +3351,18 @@ async fn scan_single_feed(
 /// Store scanned feed items with 0-item bootstrap guard: the first successful scan with >0 items
 /// records a baseline (`baseline = true`) and emits zero alerts so new feeds never flood channels.
 ///
-/// Batches URL existence checks and inserts, aggregates per-feed totals in one grouped query,
-/// persists conditional HTTP validators (`etag`/`last_modified`), and only bumps `ReadCache`
-/// generation when new items or feed status changes occurred.
+/// Batches URL existence checks and inserts, processes dedicated `auto_project` feeds before
+/// general aggregator feeds so specialized feeds like `sebi-consultation-reports` are never
+/// shadowed by general feeds like `sebi` (HUB-28), classifies `manual_only` items at insert time
+/// (HUB-12), preserves multi-URL partial failure diagnostics in `last_error` (HUB-44), aggregates
+/// per-feed totals in one grouped query, persists conditional HTTP validators, and only bumps
+/// `ReadCache` generation when new items or feed status changes occurred.
 pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<Value, DbError> {
     let now = utc_now_iso();
+    let has_datagovin_key = !std::env::var("DATA_GOV_IN_API_KEY")
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
     let mut new_items: Vec<Value> = Vec::new();
     let mut feed_summaries: Vec<Value> = Vec::new();
 
@@ -3387,8 +3405,31 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         );
     }
 
-    // Track URLs inserted in earlier feeds within this transaction to avoid cross-feed duplicates.
+    // HUB-28: Process dedicated `auto_project` feeds BEFORE general aggregator feeds (e.g.,
+    // `sebi-consultation-reports` before `sebi`) so cross-feed URL dedup never shadows
+    // auditable consultation papers under non-auditable `regulation` rows.
+    let mut ordered_results: Vec<&FeedScanResult> = Vec::with_capacity(results.len());
+    for res in results {
+        if find_feed(&res.feed_id).is_some_and(|f| f.auto_project.is_some()) {
+            ordered_results.push(res);
+        }
+    }
+    for res in results {
+        if !find_feed(&res.feed_id).is_some_and(|f| f.auto_project.is_some()) {
+            ordered_results.push(res);
+        }
+    }
+    let general_feed_ids: HashSet<&'static str> = FEEDS
+        .iter()
+        .filter(|f| f.auto_project.is_none())
+        .map(|f| f.id)
+        .collect();
+
+    // Track URLs inserted in earlier feeds within this transaction to avoid cross-feed duplicates,
+    // plus any general feed IDs whose rows were upgraded into a dedicated `auto_project` feed so
+    // their `release_feed_status.total_items` stays accurate even if not rescanned in this batch.
     let mut seen_urls_in_tx: HashSet<String> = HashSet::new();
+    let mut displaced_feed_ids: HashSet<String> = HashSet::new();
     let mut any_mutated = false;
 
     struct PendingOkFeed<'a> {
@@ -3404,7 +3445,7 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
     let mut ok_feeds: Vec<PendingOkFeed<'_>> = Vec::with_capacity(results.len());
     let mut needs_count_refresh = false;
 
-    for res in results {
+    for res in ordered_results {
         if res.skipped {
             continue;
         }
@@ -3476,6 +3517,8 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         // 0-item bootstrap guard: never mark baseline established until a feed actually returns >= 1 item!
         let is_bootstrap = (!prev_ok) || (prev_total == 0);
         let status_val = if is_bootstrap { "baseline" } else { "new" };
+        let is_auto_project_feed =
+            find_feed(&res.feed_id).is_some_and(|f| f.auto_project.is_some());
 
         // Deduplicate items within this feed & transaction before querying DB.
         let mut unique_items: Vec<&ReleaseItem> = Vec::with_capacity(res.items.len());
@@ -3487,28 +3530,101 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         }
 
         // Batch-check existing URLs in chunks of 100 so steady-state scans execute 0 INSERTs.
-        let mut existing_urls: HashSet<String> = HashSet::new();
+        let mut existing_urls: HashMap<String, (String, String, String, Option<String>)> =
+            HashMap::new();
         for chunk in unique_items.chunks(100) {
             let ph = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let sql = format!("SELECT url FROM release_items WHERE url IN ({ph})");
+            let sql = format!(
+                "SELECT url, feed_id, category, status, task_id FROM release_items WHERE url IN ({ph})"
+            );
             let params: Vec<DbValue> = chunk
                 .iter()
                 .map(|it| DbValue::from(it.url.as_str()))
                 .collect();
             let rows = tx.query_all(&sql, &params).await?;
             for r in rows {
-                existing_urls.insert(r.get_str("url"));
+                existing_urls.insert(
+                    r.get_str("url"),
+                    (
+                        r.get_str("feed_id"),
+                        r.get_str("category"),
+                        r.get_str("status"),
+                        r.get_opt_str("task_id"),
+                    ),
+                );
+            }
+        }
+
+        let mut inserted_for_feed = 0i64;
+
+        // HUB-28: If a dedicated `auto_project` feed (e.g. `sebi-consultation-reports`) matches an
+        // existing unqueued non-auditable row previously captured by a general feed (e.g. `sebi`
+        // `'regulation'`), upgrade it in place so the dedicated project can audit it.
+        if is_auto_project_feed {
+            for item in &unique_items {
+                if let Some((ex_feed, ex_cat, ex_status, ex_task_id)) = existing_urls.get(&item.url)
+                {
+                    let is_shadowed_general = ex_feed != &item.feed_id
+                        && general_feed_ids.contains(ex_feed.as_str())
+                        && ex_task_id.is_none()
+                        && matches!(ex_status.as_str(), "new" | "baseline")
+                        && !AUDITABLE_CATEGORIES.contains(&ex_cat.as_str())
+                        && AUDITABLE_CATEGORIES.contains(&item.category.as_str());
+                    if is_shadowed_general {
+                        let upgraded_status = if is_bootstrap {
+                            "baseline"
+                        } else if is_manual_only_release(
+                            &item.feed_id,
+                            &item.url,
+                            has_datagovin_key,
+                        ) {
+                            "manual_only"
+                        } else {
+                            "new"
+                        };
+                        let updated = tx
+                            .execute(
+                                "UPDATE release_items SET feed_id = ?, category = ?, status = ? \
+                                 WHERE url = ? AND task_id IS NULL AND status IN ('new', 'baseline')",
+                                &[
+                                    DbValue::from(item.feed_id.as_str()),
+                                    DbValue::from(item.category.as_str()),
+                                    DbValue::from(upgraded_status),
+                                    DbValue::from(item.url.as_str()),
+                                ],
+                            )
+                            .await?;
+                        if updated > 0 {
+                            seen_urls_in_tx.insert(item.url.clone());
+                            displaced_feed_ids.insert(ex_feed.clone());
+                            inserted_for_feed += 1;
+                            needs_count_refresh = true;
+                            any_mutated = true;
+                            if !is_bootstrap && upgraded_status == "new" {
+                                new_items.push(json!({
+                                    "id": item.id,
+                                    "feed_id": item.feed_id,
+                                    "category": item.category,
+                                    "title": item.title,
+                                    "url": item.url,
+                                    "publisher": item.publisher,
+                                    "published_at": item.published_at,
+                                    "first_seen_at": now,
+                                }));
+                            }
+                        }
+                    }
+                }
             }
         }
 
         let to_insert: Vec<&ReleaseItem> = unique_items
             .into_iter()
-            .filter(|it| !existing_urls.contains(&it.url))
+            .filter(|it| !existing_urls.contains_key(&it.url))
             .collect();
 
-        let mut inserted_for_feed = 0i64;
         for chunk in to_insert.chunks(50) {
             let row_tuples = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
                 .collect::<Vec<_>>()
@@ -3520,6 +3636,17 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
             );
             let mut params: Vec<DbValue> = Vec::with_capacity(chunk.len() * 9);
             for item in chunk {
+                // HUB-12: Classify non-automatable auditable releases directly as `manual_only`
+                // on insert so they never pile up as `'new'` and starve the bounded sweep.
+                let item_status = if is_bootstrap {
+                    "baseline"
+                } else if AUDITABLE_CATEGORIES.contains(&item.category.as_str())
+                    && is_manual_only_release(&item.feed_id, &item.url, has_datagovin_key)
+                {
+                    "manual_only"
+                } else {
+                    status_val
+                };
                 params.push(DbValue::from(item.id.as_str()));
                 params.push(DbValue::from(item.feed_id.as_str()));
                 params.push(DbValue::from(item.category.as_str()));
@@ -3528,7 +3655,7 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
                 params.push(DbValue::from(item.publisher.as_str()));
                 params.push(DbValue::from(item.published_at.as_deref()));
                 params.push(DbValue::from(now.as_str()));
-                params.push(DbValue::from(status_val));
+                params.push(DbValue::from(item_status));
             }
             let affected = tx.execute(&sql, &params).await?;
             if affected == chunk.len() as u64 {
@@ -3591,7 +3718,7 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         if inserted_for_feed > 0 || prev_total == 0 || !prev_ok {
             needs_count_refresh = true;
         }
-        if inserted_for_feed > 0 || prev_error.is_some() {
+        if inserted_for_feed > 0 || prev_error.is_some() || res.partial_error.is_some() {
             any_mutated = true;
         }
 
@@ -3621,13 +3748,22 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         HashMap::new()
     };
 
+    let mut refreshed_feeds: HashSet<String> = HashSet::with_capacity(ok_feeds.len());
     for pf in ok_feeds {
+        refreshed_feeds.insert(pf.res.feed_id.clone());
         let new_total = if needs_count_refresh {
             feed_counts.get(&pf.res.feed_id).copied().unwrap_or(0)
         } else {
             pf.prev_total
         };
-        if new_total != pf.prev_total || pf.prev_error.is_some() {
+        // HUB-44: Persist redacted partial failure diagnostics in `last_error` instead of
+        // silently clearing `last_error = NULL` when a multi-URL feed had failed pages.
+        let partial_err_redacted: Option<String> = pf
+            .res
+            .partial_error
+            .as_deref()
+            .map(|e| redact_release_secrets(e, &[]));
+        if new_total != pf.prev_total || pf.prev_error != partial_err_redacted {
             any_mutated = true;
         }
         let eff_last_ok = if new_total > 0 || pf.prev_ok {
@@ -3638,10 +3774,10 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
         tx.execute(
             "INSERT INTO release_feed_status \
              (feed_id, last_checked_at, last_ok_at, last_error, last_new_count, total_items, etag, last_modified) \
-             VALUES (?, ?, ?, NULL, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(feed_id) DO UPDATE SET last_checked_at = excluded.last_checked_at, \
              last_ok_at = COALESCE(excluded.last_ok_at, release_feed_status.last_ok_at), \
-             last_error = NULL, last_new_count = excluded.last_new_count, \
+             last_error = excluded.last_error, last_new_count = excluded.last_new_count, \
              total_items = excluded.total_items, \
              etag = excluded.etag, \
              last_modified = excluded.last_modified",
@@ -3649,6 +3785,7 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
                 DbValue::from(pf.res.feed_id.as_str()),
                 DbValue::from(now.as_str()),
                 DbValue::from(eff_last_ok),
+                DbValue::from(partial_err_redacted.as_deref()),
                 DbValue::Int(if pf.is_bootstrap { 0 } else { pf.inserted_for_feed }),
                 DbValue::Int(new_total),
                 DbValue::from(pf.etag.as_deref()),
@@ -3656,14 +3793,38 @@ pub async fn store_results(db: &Database, results: &[FeedScanResult]) -> Result<
             ],
         )
         .await?;
-        feed_summaries.push(json!({
+        let mut summary = json!({
             "feed_id": pf.res.feed_id,
             "ok": true,
             "baseline": pf.is_bootstrap,
             "not_modified": pf.res.not_modified,
             "new": if pf.is_bootstrap { 0 } else { pf.inserted_for_feed },
             "total": new_total,
-        }));
+        });
+        if let (Some(ref pe), Some(obj)) = (&partial_err_redacted, summary.as_object_mut()) {
+            obj.insert("partial_error".into(), json!(pe));
+            obj.insert("failed_pages".into(), json!(pf.res.failed_pages));
+        }
+        feed_summaries.push(summary);
+    }
+
+    // HUB-28: Recompute `release_feed_status.total_items` for any displaced general feeds whose
+    // items were upgraded into a dedicated `auto_project` feed during this scan, even if the
+    // displaced feed was not included in `ok_feeds`.
+    if needs_count_refresh && !displaced_feed_ids.is_empty() {
+        let mut displaced_sorted: Vec<String> = displaced_feed_ids
+            .into_iter()
+            .filter(|fid| !refreshed_feeds.contains(fid))
+            .collect();
+        displaced_sorted.sort();
+        for old_feed_id in displaced_sorted {
+            let new_total = feed_counts.get(&old_feed_id).copied().unwrap_or(0);
+            tx.execute(
+                "UPDATE release_feed_status SET total_items = ? WHERE feed_id = ?",
+                &[DbValue::Int(new_total), DbValue::from(old_feed_id.as_str())],
+            )
+            .await?;
+        }
     }
 
     if any_mutated {
@@ -4021,18 +4182,23 @@ async fn queue_release_tasks_inner(
     }
     let effective_budget = remaining_daily.min(scan_cap);
 
-    // Mark non-automatable release items (RBI HTTP 418 WAF, PIB HTML /robots.txt, keyless
-    // data.gov.in /resource/*) as `manual_only` in bounded chunks (VB-M49) so they stay
-    // visible on `/releases` without burning automated S1 task retries.
+    // HUB-12: Mark non-automatable release items (`rbi.org.in`, `goir.ap.gov.in`, `pib.gov.in`,
+    // keyless `data.gov.in`) as `manual_only` using a targeted SQL predicate so older normal `'new'`
+    // rows can never crowd out the 500-row sweep window.
     let pending_new = tx
         .query_all(
             "SELECT id, feed_id, url FROM release_items WHERE status = 'new' AND task_id IS NULL \
              AND category IN ('audit', 'dataset', 'bill') \
+             AND (feed_id = 'data-gov-in' \
+               OR LOWER(url) LIKE '%rbi.org.in%' \
+               OR LOWER(url) LIKE '%goir.ap.gov.in%' \
+               OR LOWER(url) LIKE '%pib.gov.in%' \
+               OR LOWER(url) LIKE '%api.data.gov.in%') \
              ORDER BY first_seen_at ASC, id ASC LIMIT 500",
             &[],
         )
         .await?;
-    let manual_only_ids: Vec<String> = pending_new
+    let mut manual_only_ids: Vec<String> = pending_new
         .into_iter()
         .filter_map(|nr| {
             let nr_feed = nr.get_str("feed_id");
@@ -4053,20 +4219,12 @@ async fn queue_release_tasks_inner(
             any_mutated = true;
         }
     }
+    manual_only_ids.clear();
 
-    // Fetch recent eligible 'new' rows across all feeds and apply fair round-robin per-feed cap.
-    let new_rows = tx
-        .query_all(
-            "SELECT id, feed_id, category, title, url, publisher \
-             FROM release_items WHERE status = 'new' AND task_id IS NULL \
-             AND category IN ('audit', 'dataset', 'bill') \
-             ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC, id ASC \
-             LIMIT 1000",
-            &[],
-        )
-        .await?;
-    // VB2-AWD-L06 / HR-16: Exclude feeds whose dedicated auto-project mission is archived BEFORE
-    // fair-share candidate selection so archived auto-projects never burn per-scan task budget slots.
+    // VB2-AWD-L06 / HR-16 / HUB-12: Load archived missions BEFORE fetching candidate `new` rows
+    // and exclude archived auto-project feeds (plus unroutable general feeds when `just-released`
+    // is absent) directly in SQL BEFORE `LIMIT 1000` so an archived feed backlog can never
+    // starve active feeds out of the LIFO window.
     let archived_slug_rows = tx
         .query_all("SELECT slug FROM missions WHERE status = 'archived'", &[])
         .await?;
@@ -4075,11 +4233,54 @@ async fn queue_release_tasks_inner(
         .map(|r| r.get_str("slug"))
         .collect();
 
+    let mut excluded_feed_ids: Vec<&'static str> = Vec::new();
+    for feed in FEEDS {
+        if let Some(ref ap) = feed.auto_project {
+            if archived_mission_slugs.contains(ap.slug) {
+                excluded_feed_ids.push(feed.id);
+            }
+        } else if just_released_mission_id.is_none() {
+            excluded_feed_ids.push(feed.id);
+        }
+    }
+
+    // Fetch recent eligible 'new' rows across active feeds and apply fair round-robin per-feed cap.
+    let (new_rows_sql, new_rows_params): (String, Vec<DbValue>) = if excluded_feed_ids.is_empty() {
+        (
+            "SELECT id, feed_id, category, title, url, publisher \
+             FROM release_items WHERE status = 'new' AND task_id IS NULL \
+             AND category IN ('audit', 'dataset', 'bill') \
+             ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC, id ASC \
+             LIMIT 1000"
+                .to_string(),
+            Vec::new(),
+        )
+    } else {
+        let ph = std::iter::repeat_n("?", excluded_feed_ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT id, feed_id, category, title, url, publisher \
+             FROM release_items WHERE status = 'new' AND task_id IS NULL \
+             AND category IN ('audit', 'dataset', 'bill') \
+             AND feed_id NOT IN ({ph}) \
+             ORDER BY COALESCE(published_at, first_seen_at) DESC, first_seen_at DESC, id ASC \
+             LIMIT 1000"
+        );
+        let params: Vec<DbValue> = excluded_feed_ids
+            .iter()
+            .map(|fid| DbValue::from(*fid))
+            .collect();
+        (sql, params)
+    };
+    let new_rows = tx.query_all(&new_rows_sql, &new_rows_params).await?;
+
     let mut raw_candidates: Vec<QueueCandidate> = Vec::new();
     for r in new_rows {
         let fid = r.get_str("feed_id");
         let url = r.get_str("url");
         if is_manual_only_release(&fid, &url, has_datagovin_key) {
+            manual_only_ids.push(r.get_str("id"));
             continue;
         }
         let auto_slug = find_feed(&fid).and_then(|f| f.auto_project.as_ref().map(|p| p.slug));
@@ -4099,6 +4300,19 @@ async fn queue_release_tasks_inner(
             publisher: r.get_str("publisher"),
             bootstrap_seed: false,
         });
+    }
+    for chunk in manual_only_ids.chunks(100) {
+        let ph = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "UPDATE release_items SET status = 'manual_only' \
+             WHERE status = 'new' AND task_id IS NULL AND id IN ({ph})"
+        );
+        let params: Vec<DbValue> = chunk.iter().map(|id| DbValue::from(id.as_str())).collect();
+        if tx.execute(&sql, &params).await? > 0 {
+            any_mutated = true;
+        }
     }
     let mut selected = select_fair_per_feed(raw_candidates, per_feed_cap, effective_budget);
 
@@ -4634,9 +4848,72 @@ struct ChannelCandidate {
     sort_key: (u32, i64),
 }
 
+/// Build the dialect-specific SQL dead-letter/already-notified filter for `scan_channel_candidates`
+/// (HUB-14). Returns `(sql_fragment, binds_max_attempts_param)`.
+///
+/// - On PostgreSQL >= 16 (`pg_supports_input_is_valid == true`): wraps `::jsonb` inside a
+///   `CASE WHEN pg_input_is_valid(alert_delivery_json, 'jsonb')` branch (which PostgreSQL
+///   guarantees not to evaluate on invalid JSON), validates `attempts` with `~ '^[0-9]+$'` first,
+///   and casts `<= 9` digits to `bigint` while clamping `> 9` digits to `999999999` so neither
+///   malformed JSON (`22P02`) nor oversized attempt counters (`22003`) can abort or bypass the
+///   dead-letter scan filter.
+/// - On PostgreSQL < 16 (`pg_supports_input_is_valid == false`): omits SQL `::jsonb` casts so
+///   the Rust loop filters `alert_delivery_json` safely via `loads_json` without crashing.
+/// - On SQLite: uses `json_valid(alert_delivery_json)` + `json_extract(...)`.
+fn channel_candidate_dl_filter_sql(
+    is_postgres: bool,
+    pg_supports_input_is_valid: bool,
+    channel: &str,
+) -> (String, bool) {
+    if is_postgres {
+        if !pg_supports_input_is_valid {
+            return (String::new(), false);
+        }
+        (
+            format!(
+                "AND CASE \
+                    WHEN alert_delivery_json IS NULL THEN TRUE \
+                    WHEN pg_input_is_valid(alert_delivery_json, 'jsonb') THEN ( \
+                        jsonb_typeof(alert_delivery_json::jsonb) != 'object' \
+                        OR ( \
+                            COALESCE(LOWER(alert_delivery_json::jsonb->'{channel}'->>'dead_letter'), 'false') != 'true' \
+                            AND COALESCE(LOWER(alert_delivery_json::jsonb->'{channel}'->>'ok'), 'false') != 'true' \
+                            AND CASE \
+                                WHEN COALESCE(alert_delivery_json::jsonb->'{channel}'->>'attempts', '') ~ '^[0-9]+$' THEN \
+                                    CASE WHEN LENGTH(alert_delivery_json::jsonb->'{channel}'->>'attempts') <= 9 \
+                                         THEN (alert_delivery_json::jsonb->'{channel}'->>'attempts')::bigint \
+                                         ELSE 999999999 END \
+                                ELSE 0 \
+                            END < ? \
+                        ) \
+                    ) \
+                    ELSE TRUE \
+                 END"
+            ),
+            true,
+        )
+    } else {
+        (
+            format!(
+                "AND ( \
+                    alert_delivery_json IS NULL \
+                    OR NOT json_valid(alert_delivery_json) \
+                    OR ( \
+                        COALESCE(json_extract(alert_delivery_json, '$.{channel}.dead_letter'), 0) != 1 \
+                        AND COALESCE(json_extract(alert_delivery_json, '$.{channel}.ok'), 0) != 1 \
+                        AND COALESCE(CAST(json_extract(alert_delivery_json, '$.{channel}.attempts') AS INTEGER), 0) < ? \
+                    ) \
+                 )"
+            ),
+            true,
+        )
+    }
+}
+
 /// Independently scan eligible pending alert rows for ONE channel (`"discord"` or `"telegram"`),
-/// excluding dead-lettered and already-succeeded rows directly in SQL (VB-H25) so neither a
-/// 50k+ dead-letter backlog nor the other channel's retry queue can starve deliveries.
+/// excluding dead-lettered and already-succeeded rows directly in SQL (VB-H25 / HUB-14) so neither
+/// a 50k+ dead-letter backlog, malformed `alert_delivery_json`, nor the other channel's retry
+/// queue can starve or abort deliveries.
 async fn scan_channel_candidates(
     tx: &mut DbTx<'_>,
     channel: &'static str,
@@ -4649,36 +4926,18 @@ async fn scan_channel_candidates(
     } else {
         "telegram_notified_at"
     };
-    let dl_filter_sql = if tx.is_postgres() {
-        format!(
-            "AND ( \
-                alert_delivery_json IS NULL \
-                OR LEFT(LTRIM(alert_delivery_json), 1) != '{{' \
-                OR ( \
-                    COALESCE(LOWER(alert_delivery_json::jsonb->'{channel}'->>'dead_letter'), 'false') != 'true' \
-                    AND COALESCE(LOWER(alert_delivery_json::jsonb->'{channel}'->>'ok'), 'false') != 'true' \
-                    AND COALESCE( \
-                        CASE WHEN (alert_delivery_json::jsonb->'{channel}'->>'attempts') ~ '^[0-9]+$' \
-                             THEN (alert_delivery_json::jsonb->'{channel}'->>'attempts')::integer \
-                             ELSE 0 END, \
-                        0 \
-                    ) < ? \
-                ) \
-             )"
+    let pg_supports_input_is_valid = if tx.is_postgres() {
+        tx.query_opt(
+            "SELECT to_regprocedure('pg_catalog.pg_input_is_valid(text,text)') IS NOT NULL AS can_validate",
+            &[],
         )
+        .await?
+        .is_some_and(|r| r.get_bool("can_validate"))
     } else {
-        format!(
-            "AND ( \
-                alert_delivery_json IS NULL \
-                OR NOT json_valid(alert_delivery_json) \
-                OR ( \
-                    COALESCE(json_extract(alert_delivery_json, '$.{channel}.dead_letter'), 0) != 1 \
-                    AND COALESCE(json_extract(alert_delivery_json, '$.{channel}.ok'), 0) != 1 \
-                    AND COALESCE(CAST(json_extract(alert_delivery_json, '$.{channel}.attempts') AS INTEGER), 0) < ? \
-                ) \
-             )"
-        )
+        false
     };
+    let (dl_filter_sql, binds_attempts) =
+        channel_candidate_dl_filter_sql(tx.is_postgres(), pg_supports_input_is_valid, channel);
 
     let sql_first = format!(
         "SELECT id, title, url, publisher, first_seen_at, \
@@ -4708,26 +4967,22 @@ async fn scan_channel_candidates(
 
     for _ in 0..max_pages {
         let rows = if let Some((ref seen_at, ref item_id)) = cursor {
-            tx.query_all(
-                &sql_next,
-                &[
-                    DbValue::Int(MAX_ALERT_ATTEMPTS as i64),
-                    DbValue::from(seen_at.as_str()),
-                    DbValue::from(seen_at.as_str()),
-                    DbValue::from(item_id.as_str()),
-                    DbValue::Int(page_size),
-                ],
-            )
-            .await?
+            let mut params: Vec<DbValue> = Vec::with_capacity(5);
+            if binds_attempts {
+                params.push(DbValue::Int(MAX_ALERT_ATTEMPTS as i64));
+            }
+            params.push(DbValue::from(seen_at.as_str()));
+            params.push(DbValue::from(seen_at.as_str()));
+            params.push(DbValue::from(item_id.as_str()));
+            params.push(DbValue::Int(page_size));
+            tx.query_all(&sql_next, &params).await?
         } else {
-            tx.query_all(
-                &sql_first,
-                &[
-                    DbValue::Int(MAX_ALERT_ATTEMPTS as i64),
-                    DbValue::Int(page_size),
-                ],
-            )
-            .await?
+            let mut params: Vec<DbValue> = Vec::with_capacity(2);
+            if binds_attempts {
+                params.push(DbValue::Int(MAX_ALERT_ATTEMPTS as i64));
+            }
+            params.push(DbValue::Int(page_size));
+            tx.query_all(&sql_first, &params).await?
         };
         let fetched = rows.len() as i64;
         let mut next_cursor: Option<(String, String)> = None;
@@ -5345,36 +5600,39 @@ pub async fn list_releases(
     }
     let where_sql = clauses.join(" AND ");
 
-    // VB-L33 / VB2-AWD-H14 (HR-06): Compute filtered total via `COUNT(*) OVER()` on the page
-    // query, and filter joined tasks through `TASK_NOT_QUARANTINED_SQL` while suppressing
-    // `task_id`/`task_status` on quarantined or `manual_only` releases so public UI never displays
-    // quarantined task IDs or mislabels them as "Queued for audit".
-    let mut page_params = params.clone();
-    page_params.push(DbValue::Int(eff_limit));
-    page_params.push(DbValue::Int(eff_offset));
-    let query_sql = format!(
-        "SELECT r.id, r.feed_id, r.category, r.title, r.url, r.publisher, r.published_at, \
-         r.first_seen_at, r.status, \
-         CASE WHEN t.id IS NOT NULL AND r.status != 'manual_only' THEN r.task_id ELSE NULL END AS task_id, \
-         CASE WHEN t.id IS NOT NULL AND r.status != 'manual_only' THEN t.status ELSE NULL END AS task_status, \
-         COUNT(*) OVER() AS total_count \
-         FROM release_items r \
-         LEFT JOIN tasks t ON t.id = r.task_id AND {TASK_NOT_QUARANTINED_SQL} \
-         WHERE {where_sql} \
-         ORDER BY COALESCE(r.published_at, r.first_seen_at) DESC, r.first_seen_at DESC, r.id DESC \
-         LIMIT ? OFFSET ?"
-    );
-    let rows = read.query_all(&query_sql, &page_params).await?;
-    let total = if let Some(first) = rows.first() {
-        first.get_i64("total_count")
-    } else if eff_offset > 0 {
-        let count_sql = format!("SELECT COUNT(*) AS c FROM release_items r WHERE {where_sql}");
-        read.query_opt(&count_sql, &params)
-            .await?
-            .map(|r| r.get_i64("c"))
-            .unwrap_or(0)
+    // HUB-30 / VB2-AWD-H14 (HR-06): Compute filtered total via an index-only COUNT(*) on
+    // `release_items`, then paginate inside a top-N subquery BEFORE `LEFT JOIN tasks` and
+    // `TASK_NOT_QUARANTINED_SQL` so the join & quarantine check execute only on the <=200
+    // returned page rows rather than materializing the entire release history.
+    let count_sql = format!("SELECT COUNT(*) AS c FROM release_items r WHERE {where_sql}");
+    let total = read
+        .query_opt(&count_sql, &params)
+        .await?
+        .map(|r| r.get_i64("c"))
+        .unwrap_or(0);
+    let rows = if total == 0 || eff_offset >= total {
+        Vec::new()
     } else {
-        0
+        let mut page_params = params.clone();
+        page_params.push(DbValue::Int(eff_limit));
+        page_params.push(DbValue::Int(eff_offset));
+        let query_sql = format!(
+            "SELECT r.id, r.feed_id, r.category, r.title, r.url, r.publisher, r.published_at, \
+             r.first_seen_at, r.status, \
+             CASE WHEN t.id IS NOT NULL AND r.status != 'manual_only' THEN r.task_id ELSE NULL END AS task_id, \
+             CASE WHEN t.id IS NOT NULL AND r.status != 'manual_only' THEN t.status ELSE NULL END AS task_status \
+             FROM (\
+               SELECT r.id, r.feed_id, r.category, r.title, r.url, r.publisher, r.published_at, \
+                      r.first_seen_at, r.status, r.task_id \
+               FROM release_items r \
+               WHERE {where_sql} \
+               ORDER BY COALESCE(r.published_at, r.first_seen_at) DESC, r.first_seen_at DESC, r.id DESC \
+               LIMIT ? OFFSET ?\
+             ) r \
+             LEFT JOIN tasks t ON t.id = r.task_id AND {TASK_NOT_QUARANTINED_SQL} \
+             ORDER BY COALESCE(r.published_at, r.first_seen_at) DESC, r.first_seen_at DESC, r.id DESC"
+        );
+        read.query_all(&query_sql, &page_params).await?
     };
     let items: Vec<Value> = rows
         .into_iter()
@@ -7529,5 +7787,332 @@ mod tests {
                 "sansad-ls-questions"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn hub12_hub28_hub30_hub44_releases_pipeline_fixes() {
+        let db = Database::open_in_memory().await.expect("db");
+
+        // 1. HUB-28: Same-scan SEBI consultation PDF emitted by BOTH `sebi` ('regulation') and
+        //    `sebi-consultation-reports` ('dataset') must land under `sebi-consultation-reports`!
+        let shared_url =
+            "https://www.sebi.gov.in/reports-and-statistics/reports/dec-2026/market-report.pdf";
+        let shared_id = ReleaseItem::compute_id(shared_url);
+        let sebi_item = ReleaseItem {
+            id: shared_id.clone(),
+            feed_id: "sebi".into(),
+            category: "regulation".into(),
+            title: "SEBI Market Report".into(),
+            url: shared_url.into(),
+            publisher: "SEBI".into(),
+            published_at: Some("2026-12-20T00:00:00Z".into()),
+        };
+        let sebi_consult_item = ReleaseItem {
+            id: shared_id,
+            feed_id: "sebi-consultation-reports".into(),
+            category: "dataset".into(),
+            title: "SEBI Market Report".into(),
+            url: shared_url.into(),
+            publisher: "SEBI".into(),
+            published_at: Some("2026-12-20T00:00:00Z".into()),
+        };
+        let _ = store_results(
+            &db,
+            &[
+                FeedScanResult {
+                    feed_id: "sebi".into(),
+                    items: vec![sebi_item],
+                    ..Default::default()
+                },
+                FeedScanResult {
+                    feed_id: "sebi-consultation-reports".into(),
+                    items: vec![sebi_consult_item],
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .expect("store_results same-scan");
+        {
+            let r = db.read().await;
+            let row = r
+                .query_opt(
+                    "SELECT feed_id, category FROM release_items WHERE url = ?",
+                    &[DbValue::from(shared_url)],
+                )
+                .await
+                .unwrap()
+                .expect("shared row");
+            assert_eq!(row.get_str("feed_id"), "sebi-consultation-reports");
+            assert_eq!(row.get_str("category"), "dataset");
+        }
+
+        // Cross-scan upgrade: an older unqueued `sebi` ('regulation') row is upgraded when `sebi-consultation-reports` matches it.
+        let cross_url =
+            "https://www.sebi.gov.in/reports-and-statistics/reports/dec-2026/prior-scan.pdf";
+        let cross_id = ReleaseItem::compute_id(cross_url);
+        let _ = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "sebi".into(),
+                items: vec![ReleaseItem {
+                    id: cross_id.clone(),
+                    feed_id: "sebi".into(),
+                    category: "regulation".into(),
+                    title: "Prior Scan Paper".into(),
+                    url: cross_url.into(),
+                    publisher: "SEBI".into(),
+                    published_at: Some("2026-12-21T00:00:00Z".into()),
+                }],
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("prior sebi scan");
+        {
+            let r = db.read().await;
+            let sebi_before = r
+                .query_opt(
+                    "SELECT total_items FROM release_feed_status WHERE feed_id = 'sebi'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .expect("sebi status before upgrade")
+                .get_i64("total_items");
+            assert_eq!(sebi_before, 1);
+        }
+        let _ = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "sebi-consultation-reports".into(),
+                items: vec![ReleaseItem {
+                    id: cross_id,
+                    feed_id: "sebi-consultation-reports".into(),
+                    category: "dataset".into(),
+                    title: "Prior Scan Paper".into(),
+                    url: cross_url.into(),
+                    publisher: "SEBI".into(),
+                    published_at: Some("2026-12-21T00:00:00Z".into()),
+                }],
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("upgrade scan");
+        {
+            let r = db.read().await;
+            let row = r
+                .query_opt(
+                    "SELECT feed_id, category FROM release_items WHERE url = ?",
+                    &[DbValue::from(cross_url)],
+                )
+                .await
+                .unwrap()
+                .expect("cross row");
+            assert_eq!(row.get_str("feed_id"), "sebi-consultation-reports");
+            assert_eq!(row.get_str("category"), "dataset");
+            let sebi_after = r
+                .query_opt(
+                    "SELECT total_items FROM release_feed_status WHERE feed_id = 'sebi'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .expect("sebi status after upgrade")
+                .get_i64("total_items");
+            assert_eq!(
+                sebi_after, 0,
+                "HUB-28: displaced general feed total_items must be refreshed after cross-scan upgrade"
+            );
+            let consult_after = r
+                .query_opt(
+                    "SELECT total_items FROM release_feed_status WHERE feed_id = 'sebi-consultation-reports'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .expect("sebi-consultation-reports status after upgrade")
+                .get_i64("total_items");
+            assert_eq!(consult_after, 2);
+        }
+
+        // 2. HUB-44: Multi-URL partial failure preserves succeeded items AND records redacted `last_error`.
+        let partial_summary = store_results(
+            &db,
+            &[FeedScanResult {
+                feed_id: "haryana-finance".into(),
+                items: vec![ReleaseItem {
+                    id: ReleaseItem::compute_id("https://finhry.gov.in/budget-2026-27/doc1.pdf"),
+                    feed_id: "haryana-finance".into(),
+                    category: "dataset".into(),
+                    title: "Haryana Budget Doc".into(),
+                    url: "https://finhry.gov.in/budget-2026-27/doc1.pdf".into(),
+                    publisher: "Haryana Finance".into(),
+                    published_at: Some("2026-12-22T00:00:00Z".into()),
+                }],
+                partial_error: Some(
+                    "Partial failure (2 page(s) failed): HTTP 503 on ?api-key=TOPSECRET123".into(),
+                ),
+                failed_pages: 2,
+                ..Default::default()
+            }],
+        )
+        .await
+        .expect("store partial failure");
+        assert!(partial_summary["feeds"][0]["partial_error"]
+            .as_str()
+            .is_some_and(
+                |s| s.contains("Partial failure (2 page(s) failed)") && !s.contains("TOPSECRET123")
+            ));
+        {
+            let r = db.read().await;
+            let status_row = r
+                .query_opt(
+                    "SELECT last_ok_at, last_error, total_items FROM release_feed_status WHERE feed_id = 'haryana-finance'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .expect("feed status");
+            assert!(status_row.get_opt_str("last_ok_at").is_some());
+            assert_eq!(status_row.get_i64("total_items"), 1);
+            let le = status_row.get_opt_str("last_error").unwrap_or_default();
+            assert!(
+                le.contains("Partial failure (2 page(s) failed)") && !le.contains("TOPSECRET123"),
+                "HUB-44: partial failure must be recorded redacted in last_error: {le}"
+            );
+        }
+
+        // 3. HUB-12: >1000 archived auto-project 'new' rows MUST NOT starve active feed out of LIMIT 1000,
+        //    AND >500 older normal 'new' rows MUST NOT starve a newer RBI/manual_only item from being marked manual_only.
+        {
+            let mut tx = db.tx().await.unwrap();
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, listing_source, created_at) \
+                 VALUES ('m-arch-12', 'cci-antitrust-orders', 'Archived CCI', 'd', 'procurement', 'S1', 'Union', 'CCI', 'archived', 'auto', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            for i in 0..1050 {
+                let ts = format!(
+                    "2026-12-25T{:02}:{:02}:{:02}Z",
+                    i / 3600,
+                    (i / 60) % 60,
+                    i % 60
+                );
+                tx.execute(
+                    "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                     VALUES (?, 'cci-orders', 'dataset', ?, ?, 'CCI', ?, ?, 'new')",
+                    &[
+                        DbValue::from(format!("rel-cci-arch-{i:04}")),
+                        DbValue::from(format!("Archived CCI Order {i}")),
+                        DbValue::from(format!("https://www.cci.gov.in/orders/arch-{i}.pdf")),
+                        DbValue::from(ts.as_str()),
+                        DbValue::from(ts.as_str()),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                 VALUES ('rel-sansad-old', 'sansad-ls-questions', 'dataset', 'Older Active Sansad Q', 'https://sansad.in/ls/q/old-1.pdf', 'Lok Sabha', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'new')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.execute(
+                "INSERT INTO release_items (id, feed_id, category, title, url, publisher, published_at, first_seen_at, status) \
+                 VALUES ('rel-rbi-new', 'rbi', 'audit', 'RBI Blocked PDF', 'https://rbidocs.rbi.org.in/rdocs/new.pdf', 'RBI', '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z', 'new')",
+                &[],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let queued = queue_release_tasks_inner(&db, 50, 5, 5, false)
+            .await
+            .expect("queue_release_tasks_inner");
+        let queued_ids: Vec<&str> = queued["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str())
+            .collect();
+        assert!(
+            queued_ids.contains(&"rel-sansad-old"),
+            "HUB-12: active feed item must not be starved by >1000 archived-feed rows: {queued_ids:?}"
+        );
+        {
+            let r = db.read().await;
+            let rbi_status = r
+                .query_opt(
+                    "SELECT status FROM release_items WHERE id = 'rel-rbi-new'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .get_str("status");
+            assert_eq!(
+                rbi_status, "manual_only",
+                "HUB-12: RBI item must be classified manual_only even behind >500 older 'new' rows"
+            );
+        }
+
+        // 4. HUB-30: list_releases returns accurate total + paged rows with top-N join plan.
+        let page = list_releases(&db, Some("dataset"), None, 10, 0)
+            .await
+            .expect("list_releases");
+        assert!(page["total"].as_i64().unwrap_or(0) >= 1050);
+        assert_eq!(page["items"].as_array().unwrap().len(), 10);
+        let past_end = list_releases(&db, Some("dataset"), None, 10, 50_000)
+            .await
+            .expect("list_releases past end");
+        assert_eq!(past_end["total"], page["total"]);
+        assert!(past_end["items"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hub14_channel_candidate_dl_filter_sql_is_safe_across_pg16_pg15_and_sqlite() {
+        let (pg16_sql, pg16_binds) = channel_candidate_dl_filter_sql(true, true, "discord");
+        assert!(pg16_binds);
+        assert!(pg16_sql.contains("pg_input_is_valid(alert_delivery_json, 'jsonb')"));
+        let regex_pos = pg16_sql
+            .find("~ '^[0-9]+$'")
+            .expect("HUB-14: regex digit guard must be present");
+        let len_pos = pg16_sql
+            .find("<= 9")
+            .expect("HUB-14: 9-digit length guard must be present");
+        assert!(
+            regex_pos < len_pos,
+            "HUB-14: ~ '^[0-9]+$' must be checked BEFORE LENGTH <= 9: {pg16_sql}"
+        );
+        assert!(pg16_sql.contains("::bigint"));
+        assert!(
+            pg16_sql.contains("ELSE 999999999 END"),
+            "HUB-14: oversized (>9 digit) numeric attempts must clamp to 999999999 rather than 0: {pg16_sql}"
+        );
+        assert!(
+            !pg16_sql.contains("LEFT(LTRIM"),
+            "HUB-14: unsafe LEFT(LTRIM) heuristic must be replaced by pg_input_is_valid"
+        );
+        assert!(
+            !pg16_sql.contains("::integer"),
+            "HUB-14: unsafe 32-bit ::integer cast must be replaced by bounded ::bigint"
+        );
+
+        let (pg15_sql, pg15_binds) = channel_candidate_dl_filter_sql(true, false, "telegram");
+        assert!(!pg15_binds);
+        assert!(
+            pg15_sql.is_empty(),
+            "HUB-14: PG < 16 fallback must omit ::jsonb casts completely"
+        );
+
+        let (sqlite_sql, sqlite_binds) = channel_candidate_dl_filter_sql(false, false, "discord");
+        assert!(sqlite_binds);
+        assert!(sqlite_sql.contains("json_valid(alert_delivery_json)"));
     }
 }

@@ -120,7 +120,7 @@ Field notes:
   proposal without tasks stays open as a draft pull request until runnable tasks
   (such as an `S1` discovery task or pinned files) are attached.
 - Do not set `project_code` — maintainers assign the next sequential code (e.g.
-  `P34`, `P35`) on review so pull requests never collide.
+  `P39`, `P40`) on review so pull requests never collide.
 - For custom deterministic or direct reading projects, `methodology_code` may also be
   an existing code such as `P1`, `UB1`, `OR1`, `P5`, `P6`, `P7`, `P8`, `P9`, `P10`,
   `R1`, `X1`, or `M1`–`M8` (never `W1`, which is reserved for `gov-in-public-information`).

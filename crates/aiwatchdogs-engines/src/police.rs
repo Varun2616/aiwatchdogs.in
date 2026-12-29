@@ -496,6 +496,51 @@ fn invalid_configuration(heads: usize, reason: &str, detail: &str) -> EngineOutp
     }
 }
 
+type PrintedRowCoord = (String, i64, usize);
+type AuditedHeadEntry = (BTreeSet<PrintedRowCoord>, f64);
+
+/// Aggregate audited PDF outlays across evaluated budget lines: lines sharing any printed
+/// PDF row `(document_role, page, line_index)` (e.g., total + capital subset extracted from
+/// the same printed row) take `.max()` to prevent double-counting, while disjoint heads sum.
+fn aggregate_audited_heads(entries: &[AuditedHeadEntry]) -> f64 {
+    let n = entries.len();
+    let mut visited = vec![false; n];
+    let mut clusters: Vec<(Option<PrintedRowCoord>, f64)> = Vec::new();
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let mut stack = vec![i];
+        let mut cluster_max = 0.0f64;
+        let mut min_row: Option<PrintedRowCoord> = None;
+        while let Some(cur) = stack.pop() {
+            cluster_max = cluster_max.max(entries[cur].1);
+            if let Some(first_row) = entries[cur].0.iter().next() {
+                if min_row.as_ref().is_none_or(|m| first_row < m) {
+                    min_row = Some(first_row.clone());
+                }
+            }
+            for j in 0..n {
+                if !visited[j] && !entries[cur].0.is_disjoint(&entries[j].0) {
+                    visited[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        clusters.push((min_row, cluster_max));
+    }
+    clusters.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut total = 0.0f64;
+    for (_, val) in clusters {
+        let next = total + val;
+        if next.is_finite() {
+            total = next;
+        }
+    }
+    total
+}
+
 /// Run the P1 deterministic police budget-head variance engine.
 pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineError> {
     if let Some(fail) =
@@ -643,7 +688,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     let mut leads: Vec<AuditLead> = Vec::new();
     let mut cleared = 0usize;
     let mut unevaluable = 0usize;
-    let mut audited_inr = 0.0f64;
+    let mut audited_entries: Vec<AuditedHeadEntry> = Vec::new();
     let mut readings: Vec<Value> = Vec::new();
 
     for spec in lines.iter().filter_map(Value::as_object) {
@@ -681,6 +726,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             continue;
         };
         let mut used_cells = BTreeSet::new();
+        let mut used_rows: BTreeSet<PrintedRowCoord> = BTreeSet::new();
         let mut values: BTreeMap<String, f64> = BTreeMap::new();
         let mut cites: Vec<Citation> = Vec::new();
         let mut figure_sources = BTreeMap::new();
@@ -713,6 +759,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     ok = false;
                     break;
                 }
+                used_rows.insert((part_doc_role.clone(), page, line));
                 figure_sources.insert(name.to_owned(), cites.len());
                 values.insert(name.to_owned(), value);
             }
@@ -774,12 +821,10 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             continue;
         }
 
-        // Compute monetary_audited_inr strictly from PDF-extracted figures (never static context references).
+        // Compute candidate audited outlay strictly from PDF-extracted figures (never static context references),
+        // credited only if at least one comparison or flag_equal check evaluates cleanly (ENG-25).
         let pdf_max_v = values.values().copied().fold(0.0f64, f64::max);
         let scaled_max = pdf_max_v * mult_val;
-        if scaled_max.is_finite() {
-            audited_inr = audited_inr.max(scaled_max);
-        }
 
         if let Some(refs) = spec.get("references").and_then(Value::as_object) {
             for (name, ref_val) in refs {
@@ -862,6 +907,8 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             "static_reference_figures": safe_static_ref_figures,
         }));
 
+        let mut line_evaluated = false;
+
         for comp in &comparisons {
             let (a_name, b_name) = (comp.a, comp.b);
             let (Some(&a_val), Some(&b_val)) = (values.get(a_name), values.get(b_name)) else {
@@ -889,10 +936,12 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                     && (a_val - b_val).abs() == 0.0;
                 if !will_flag_equal {
                     cleared += 1;
+                    line_evaluated = true;
                 }
                 continue;
             }
 
+            line_evaluated = true;
             let default_comp_lbl = format!("{a_name} vs {b_name}");
             let comp_label = neutralize_text(comp.label.unwrap_or(&default_comp_lbl));
             let a_year = years
@@ -1028,6 +1077,7 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         if flag_equal {
             if let (Some(&re_val), Some(&be_val)) = (values.get("re"), values.get("be")) {
                 if be_val > 0.0 && (re_val - be_val).abs() == 0.0 {
+                    line_evaluated = true;
                     let re_yr = years
                         .get("re")
                         .and_then(Value::as_str)
@@ -1110,7 +1160,13 @@ pub fn run_p1(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 }
             }
         }
+
+        if line_evaluated && scaled_max.is_finite() {
+            audited_entries.push((used_rows, scaled_max));
+        }
     }
+
+    let audited_inr = aggregate_audited_heads(&audited_entries);
 
     leads.sort_by(|a, b| {
         b.monetary_exposure_inr
@@ -2219,5 +2275,92 @@ mod tests {
         assert!(out_l10.leads.is_empty());
         assert_eq!(out_l10.unevaluable_count, 1);
         assert_eq!(out_l10.engine_meta["verdict"], json!("unevaluable"));
+    }
+
+    #[test]
+    fn eng25_monetary_audited_excludes_unevaluable_heads_and_sums_disjoint_heads() {
+        // 1. Negative RE renders the single comparison unevaluable -> monetary_audited_inr MUST be 0.0
+        let neg_rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": "2055 Police Net 100.00 -25.00"
+        }))
+        .unwrap();
+        let neg_ctx: Context = serde_json::from_value(json!({
+            "budget_lines": [{
+                "key": "police_net",
+                "page": 1,
+                "pattern": "Police Net",
+                "unit": "crore",
+                "values": {"be": 1, "re": 2}
+            }],
+            "comparisons": [{"a": "re", "b": "be", "threshold_pct": 10.0}]
+        }))
+        .unwrap();
+        let neg_out = run_p1(&[neg_rec], &neg_ctx).unwrap();
+        assert!(neg_out.leads.is_empty());
+        assert_eq!(neg_out.cleared_count, 0);
+        assert_eq!(neg_out.unevaluable_count, 1);
+        assert_eq!(neg_out.monetary_audited_inr, 0.0);
+
+        // 2. Same printed row (total + capital subset) MUST take max (no double counting)
+        let subset_rec: Record = serde_json::from_value(json!({
+            "page": 1,
+            "raw_text": "1.01 CRPF 900.00 100.00 1000.00 950.00 150.00 1100.00"
+        }))
+        .unwrap();
+        let subset_ctx: Context = serde_json::from_value(json!({
+            "budget_lines": [
+                {
+                    "key": "crpf-total",
+                    "page": 1,
+                    "pattern": r"1\.01 CRPF",
+                    "unit": "crore",
+                    "values": {"be": 3, "re": 6}
+                },
+                {
+                    "key": "crpf-capital",
+                    "page": 1,
+                    "pattern": r"1\.01 CRPF",
+                    "unit": "crore",
+                    "values": {"be": 2, "re": 5}
+                }
+            ],
+            "comparisons": [{"a": "re", "b": "be", "threshold_pct": 10.0}]
+        }))
+        .unwrap();
+        let subset_out = run_p1(&[subset_rec], &subset_ctx).unwrap();
+        assert_eq!(subset_out.unevaluable_count, 0);
+        assert!(
+            (subset_out.monetary_audited_inr - 1100.0 * 1e7).abs() < 1.0,
+            "subset row must take max (1100 Cr), not sum (1250 Cr): {}",
+            subset_out.monetary_audited_inr
+        );
+
+        // 3. Disjoint multi-head task (Hyderabad-style separate pages & Mumbai-style separate sub-heads) MUST sum
+        let disjoint_recs: Vec<Record> = serde_json::from_value(json!([
+            {"page": 98, "raw_text": "Total 2055 800.00 1000.00"},
+            {"page": 155, "raw_text": "Total 2055 200.00 260.00"},
+            {"page": 157, "raw_text": "Total 4055 50.00 52.00"}
+        ]))
+        .unwrap();
+        let disjoint_ctx: Context = serde_json::from_value(json!({
+            "budget_lines": [
+                {"key": "est-2055", "page": 98, "pattern": r"Total 2055\s+\d", "unit": "lakh", "values": {"be": 1, "re": 2}},
+                {"key": "sch-2055", "page": 155, "pattern": r"Total 2055\s+\d", "unit": "lakh", "values": {"be": 1, "re": 2}},
+                {"key": "cap-4055", "page": 157, "pattern": r"Total 4055\s+\d", "unit": "lakh", "values": {"be": 1, "re": 2}}
+            ],
+            "comparisons": [{"a": "re", "b": "be", "threshold_pct": 10.0}]
+        }))
+        .unwrap();
+        let disjoint_out = run_p1(&disjoint_recs, &disjoint_ctx).unwrap();
+        assert_eq!(disjoint_out.unevaluable_count, 0);
+        assert_eq!(disjoint_out.leads.len(), 2);
+        assert_eq!(disjoint_out.cleared_count, 1);
+        let expected_sum = (1000.0 + 260.0 + 52.0) * 1e5;
+        assert!(
+            (disjoint_out.monetary_audited_inr - expected_sum).abs() < 1.0,
+            "disjoint heads must sum ({expected_sum}), got {}",
+            disjoint_out.monetary_audited_inr
+        );
     }
 }

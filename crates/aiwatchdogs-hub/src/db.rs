@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 47;
+pub const LATEST_SCHEMA_VERSION: i64 = 48;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -610,7 +610,6 @@ CREATE INDEX IF NOT EXISTS idx_agent_instances_lease ON agent_instances(current_
 CREATE INDEX IF NOT EXISTS idx_tasks_completed_at ON tasks(completed_at DESC) WHERE status = 'completed';
 CREATE INDEX IF NOT EXISTS idx_findings_task_id ON findings(task_id) WHERE task_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_findings_quarantined_task ON findings(task_id) WHERE quarantined = 1 OR status = 'quarantined';
-CREATE INDEX IF NOT EXISTS idx_agents_lower_handle ON agents(LOWER(handle));
 CREATE INDEX IF NOT EXISTS idx_release_items_feed_id ON release_items(feed_id);
 CREATE INDEX IF NOT EXISTS idx_release_items_queued_at ON release_items(queued_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_mission_status_type_completed ON tasks(mission_id, status, task_type, completed_at);
@@ -1013,7 +1012,7 @@ impl Database {
                     tx.commit().await?;
                     return Ok(());
                 }
-                if (37..=45).contains(&current_ver) {
+                if (37..=47).contains(&current_ver) {
                     let now_up = utc_now_iso();
                     if current_ver == 37 {
                         for stmt in V38_INDEX_STMTS {
@@ -1072,20 +1071,34 @@ impl Database {
                             tx.execute(stmt, &[]).await?;
                         }
                     }
-                    for stmt in V46_INDEX_STMTS {
-                        tx.execute(stmt, &[]).await?;
+                    if current_ver < 46 {
+                        for stmt in V46_INDEX_STMTS {
+                            tx.execute(stmt, &[]).await?;
+                        }
+                        // Refresh planner statistics on hot migrated tables without full-DB ANALYZE lock contention.
+                        for tbl in ["tasks", "findings", "agents"] {
+                            tx.execute(&format!("ANALYZE {tbl}"), &[]).await?;
+                        }
+                    }
+                    if current_ver < 47 {
+                        apply_v47_two_peer_quorum_migration(&mut tx, &now_up).await?;
+                    }
+                    if current_ver < 48 {
+                        apply_v48_null_instance_index_and_agent_cleanup_migration(&mut tx, &now_up)
+                            .await?;
                     }
                     tx.execute(
                         "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
                          VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
                         &[
                             DbValue::Int(LATEST_SCHEMA_VERSION),
-                            DbValue::from("v46_mission_summary_and_visibility_covering_indexes"),
-                            DbValue::from("rust-schema-v46"),
+                            DbValue::from("v48_null_instance_claim_index_and_agent_cleanup"),
+                            DbValue::from("rust-schema-v48"),
                             DbValue::from(utc_now_iso()),
                         ],
                     )
                     .await?;
+                    tx.mark_mutated();
                     tx.commit().await?;
                     return Ok(());
                 }
@@ -1099,6 +1112,7 @@ impl Database {
                 tx.execute(stmt, &[]).await?;
             }
         }
+        let mut schema_mutated = false;
         // 2. Ensure any additive columns on pre-existing pre-v29 tables
         let mut col_cache: HashMap<String, HashSet<String>> = HashMap::new();
         for &(table, col, col_def) in ENSURED_COLUMNS {
@@ -1112,6 +1126,7 @@ impl Database {
             if !cols.contains(col) {
                 let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}");
                 tx.execute(&alter, &[]).await?;
+                schema_mutated = true;
                 if let Some(set) = col_cache.get_mut(table) {
                     set.insert(col.to_string());
                 }
@@ -1140,6 +1155,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v34 {
+            schema_mutated = true;
             let now_v34 = utc_now_iso();
             tx.execute(
                 "UPDATE tasks SET excluded_handles_json = '[]', updated_at = ? \
@@ -1167,6 +1183,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v35 {
+            schema_mutated = true;
             let now_v35 = utc_now_iso();
             apply_v35_queue_hygiene_migration(&mut tx, &now_v35).await?;
         }
@@ -1185,6 +1202,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v36 {
+            schema_mutated = true;
             let now_v36 = utc_now_iso();
             apply_v36_release_items_hygiene_migration(&mut tx, &now_v36).await?;
         }
@@ -1199,6 +1217,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v37 {
+            schema_mutated = true;
             tx.execute("DROP INDEX IF EXISTS uq_tasks_active_claim_finding", &[])
                 .await?;
         }
@@ -1225,6 +1244,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v38 {
+            schema_mutated = true;
             let now_v38 = utc_now_iso();
             apply_v38_live_swarm_remediation_migration(&mut tx, &now_v38).await?;
         }
@@ -1241,6 +1261,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v39 {
+            schema_mutated = true;
             let now_v39 = utc_now_iso();
             apply_v39_legacy_peer_verify_author_exclusion_cleanup(&mut tx, &now_v39).await?;
         }
@@ -1258,6 +1279,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v40 {
+            schema_mutated = true;
             apply_v40_timestamp_normalization_migration(&mut tx).await?;
         }
         // v42 covering index cleanup
@@ -1269,6 +1291,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v42 {
+            schema_mutated = true;
             tx.execute(
                 "DROP INDEX IF EXISTS idx_tasks_lower_claimed_models_cover",
                 &[],
@@ -1286,6 +1309,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v43 {
+            schema_mutated = true;
             apply_v43_audit_hardening_migration(&mut tx).await?;
         }
         // v44 covering-index & quarantine query optimization migration (VB2-AWD-C01, VB2-AWD-M16):
@@ -1301,6 +1325,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v44 {
+            schema_mutated = true;
             for stmt in V44_INDEX_STMTS {
                 tx.execute(stmt, &[]).await?;
             }
@@ -1319,6 +1344,7 @@ impl Database {
             .await?
             .is_some();
         if !already_v45 {
+            schema_mutated = true;
             for stmt in V45_INDEX_STMTS {
                 tx.execute(stmt, &[]).await?;
             }
@@ -1329,7 +1355,7 @@ impl Database {
         //   `/api/missions/{slug}` stay 100% index-only with zero overflow-page walks on 2.67+ GB DBs.
         // - Add tiny partial indexes for retired/quarantined tasks, hidden-coverage findings,
         //   cleared findings, and P8/OR1 positive-exposure findings.
-        // - Refresh SQLite `sqlite_stat1` statistics with a bounded analysis limit.
+        // - Refresh SQLite `sqlite_stat1` / PostgreSQL planner statistics.
         let already_v46 = tx
             .query_opt(
                 "SELECT 1 AS ok FROM schema_migrations WHERE version >= 46 LIMIT 1",
@@ -1338,12 +1364,17 @@ impl Database {
             .await?
             .is_some();
         if !already_v46 {
+            schema_mutated = true;
             for stmt in V46_INDEX_STMTS {
                 tx.execute(stmt, &[]).await?;
             }
             if !tx.is_postgres() {
                 let _ = tx.query_opt("PRAGMA analysis_limit = 400", &[]).await?;
                 tx.execute("ANALYZE", &[]).await?;
+            } else {
+                for tbl in ["tasks", "findings", "agents"] {
+                    tx.execute(&format!("ANALYZE {tbl}"), &[]).await?;
+                }
             }
         }
         // v47 two-peer-quorum migration (1 author + 2 independent peer auditors = 3 AI agents total):
@@ -1361,8 +1392,24 @@ impl Database {
             .await?
             .is_some();
         if !already_v47 {
+            schema_mutated = true;
             let now_v47 = utc_now_iso();
             apply_v47_two_peer_quorum_migration(&mut tx, &now_v47).await?;
+        }
+        // v48 migration (HUB-45): deduplicate any legacy concurrent `instance_id IS NULL` active
+        // finding claims, create `uq_tasks_active_claim_finding_null_inst`, and drop redundant
+        // `idx_agents_lower_handle` whenever `uq_agents_lower_handle` is in place.
+        let already_v48 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 48 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v48 {
+            schema_mutated = true;
+            let now_v48 = utc_now_iso();
+            apply_v48_null_instance_index_and_agent_cleanup_migration(&mut tx, &now_v48).await?;
         }
         // 4. Record schema version idempotently
         tx.execute(
@@ -1370,12 +1417,15 @@ impl Database {
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v47_two_peer_quorum_three_agents_total"),
-                DbValue::from("rust-schema-v47"),
+                DbValue::from("v48_null_instance_claim_index_and_agent_cleanup"),
+                DbValue::from("rust-schema-v48"),
                 DbValue::from(utc_now_iso()),
             ],
         )
         .await?;
+        if schema_mutated {
+            tx.mark_mutated();
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -1461,7 +1511,7 @@ async fn apply_v47_two_peer_quorum_migration(tx: &mut DbTx<'_>, now: &str) -> Re
                 )
                 .await?;
             }
-            if !mid.trim().is_empty() {
+            if !mid.trim().is_empty() && !row.get_bool("is_demo_sample") {
                 tx.execute(
                     "UPDATE missions SET verified_findings_count = verified_findings_count + 1 WHERE id = ?",
                     &[DbValue::from(mid.as_str())],
@@ -1489,6 +1539,7 @@ async fn apply_v47_two_peer_quorum_migration(tx: &mut DbTx<'_>, now: &str) -> Re
                     .await?;
             tx.execute(
                 "UPDATE rti_drafts SET status = 'editorial_hold', \
+                 body_text = '', word_count = 0, \
                  editorial_notice = 'Retracted as false positive by peer review.', \
                  version = version + 1, updated_at = ? WHERE finding_id = ?",
                 &[DbValue::from(now), DbValue::from(fid.as_str())],
@@ -2640,17 +2691,26 @@ async fn apply_v38_live_swarm_remediation_migration(
 
     // 4. Retroactive quorum-integrity hold for pre-v38 auto-verified findings carrying an
     //    unresolved substantive peer dispute (e.g. 3-confirm vs 1-dispute bypass):
-    //    demote to `needs_adjudication`, decrement verified counters, and place draft RTIs on `editorial_hold`.
+    //    demote to `needs_adjudication`, clear `verified_at`, retire any open `peer_verify`
+    //    tasks, decrement verified counters, and place draft RTIs on `editorial_hold` (HUB-35).
     let disputed_verified = tx
         .query_all(
             "SELECT f.id AS finding_id, f.mission_id, f.submitted_by_agent_id, \
              pv.verdict, pv.checks_json, pv.notes \
              FROM findings f \
              JOIN peer_verifications pv ON pv.finding_id = f.id \
+             LEFT JOIN agents a ON a.id = pv.verifier_node_id \
              WHERE f.status = 'verified' \
                AND COALESCE(f.quarantined, 0) = 0 \
                AND COALESCE(f.editorial_status, '') NOT IN ('editorially_verified', 'corrected') \
                AND COALESCE(pv.stale, 0) = 0 \
+               AND COALESCE(a.status, '') != 'revoked' \
+               AND a.revoked_at IS NULL \
+               AND NOT EXISTS (\
+                 SELECT 1 FROM agents ar \
+                 WHERE LOWER(ar.handle) = LOWER(TRIM(COALESCE(pv.verifier_handle, ''))) \
+                   AND (ar.status = 'revoked' OR ar.revoked_at IS NOT NULL)\
+               ) \
                AND LOWER(TRIM(pv.verdict)) IN ('dispute', 'reject_false_positive', 'flag_pii_or_legal', 'needs_review')",
             &[],
         )
@@ -2695,10 +2755,51 @@ async fn apply_v38_live_swarm_remediation_migration(
             let ph = sql_in_placeholders(chunk.len());
             let f_params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
             let f_sql = format!(
-                "UPDATE findings SET status = 'needs_adjudication' \
+                "UPDATE findings SET status = 'needs_adjudication', verified_at = NULL \
                  WHERE id IN ({ph}) AND status = 'verified'"
             );
             tx.execute(&f_sql, &f_params).await?;
+
+            // HUB-35: Retire any remaining open peer_verify tasks on demoted findings and clean up leases.
+            let del_la_sql = format!(
+                "DELETE FROM lease_attributions WHERE lease_id IN (\
+                   SELECT lease_id FROM tasks \
+                   WHERE target_finding_id IN ({ph}) AND task_type = 'peer_verify' \
+                     AND status IN ('queued', 'claimed') AND lease_id IS NOT NULL\
+                 )"
+            );
+            tx.execute(&del_la_sql, &f_params).await?;
+            let clr_inst_sql = format!(
+                "UPDATE agent_instances SET current_lease_id = NULL, current_task_id = NULL \
+                 WHERE current_task_id IN (\
+                   SELECT id FROM tasks \
+                   WHERE target_finding_id IN ({ph}) AND task_type = 'peer_verify' \
+                     AND status IN ('queued', 'claimed')\
+                 )"
+            );
+            tx.execute(&clr_inst_sql, &f_params).await?;
+            let mut now_and_fids = Vec::with_capacity(chunk.len() + 1);
+            now_and_fids.push(DbValue::from(now));
+            for id in chunk {
+                now_and_fids.push(DbValue::from(id.as_str()));
+            }
+            let clr_agent_sql = format!(
+                "UPDATE agents SET current_task_id = NULL \
+                 WHERE current_task_id IN (\
+                   SELECT id FROM tasks \
+                   WHERE target_finding_id IN ({ph}) AND task_type = 'peer_verify' \
+                     AND status IN ('queued', 'claimed')\
+                 )"
+            );
+            tx.execute(&clr_agent_sql, &f_params).await?;
+            let retire_pv_sql = format!(
+                "UPDATE tasks SET status = 'retired', claimed_by_agent_id = NULL, \
+                 claimed_by_handle = NULL, lease_id = NULL, lease_started_at = NULL, \
+                 lease_expires_at = NULL, instance_id = NULL, updated_at = ? \
+                 WHERE target_finding_id IN ({ph}) AND task_type = 'peer_verify' \
+                   AND status IN ('queued', 'claimed')"
+            );
+            tx.execute(&retire_pv_sql, &now_and_fids).await?;
 
             let mut rti_params = Vec::with_capacity(chunk.len() + 2);
             rti_params.push(DbValue::from(hold_notice));
@@ -3013,12 +3114,93 @@ async fn apply_v43_audit_hardening_migration(tx: &mut DbTx<'_>) -> Result<(), Db
         tracing::warn!(
             "Skipping uq_agents_lower_handle creation because case-variant duplicate handles already exist in agents"
         );
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agents_lower_handle ON agents(LOWER(handle))",
+            &[],
+        )
+        .await?;
     } else {
         tx.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_lower_handle ON agents(LOWER(handle))",
             &[],
         )
         .await?;
+        // HUB-45: Drop redundant non-unique index superseded by uq_agents_lower_handle.
+        tx.execute("DROP INDEX IF EXISTS idx_agents_lower_handle", &[])
+            .await?;
+    }
+    Ok(())
+}
+
+/// Schema v48 migration (HUB-45):
+/// - Safely requeues any pre-existing duplicate active `instance_id IS NULL` finding claims by
+///   the same `(target_finding_id, claimed_by_handle)` (keeping the newest claim) so creating
+///   the companion partial unique index never crashes startup on live databases.
+/// - Creates `uq_tasks_active_claim_finding_null_inst`.
+/// - Drops redundant `idx_agents_lower_handle` whenever `uq_agents_lower_handle` is in place.
+async fn apply_v48_null_instance_index_and_agent_cleanup_migration(
+    tx: &mut DbTx<'_>,
+    now: &str,
+) -> Result<(), DbError> {
+    let dup_rows = tx
+        .query_all(
+            "SELECT id, target_finding_id, claimed_by_handle \
+             FROM tasks \
+             WHERE status = 'claimed' \
+               AND target_finding_id IS NOT NULL \
+               AND instance_id IS NULL \
+             ORDER BY target_finding_id ASC, claimed_by_handle ASC, updated_at DESC, id DESC",
+            &[],
+        )
+        .await?;
+    let mut seen_pairs: HashSet<(String, Option<String>)> = HashSet::new();
+    for row in dup_rows {
+        let pair = (
+            row.get_str("target_finding_id"),
+            row.get_opt_str("claimed_by_handle"),
+        );
+        if !seen_pairs.insert(pair) {
+            let tid = row.get_str("id");
+            tx.execute(
+                "UPDATE tasks SET status = 'queued', claimed_by_agent_id = NULL, \
+                 claimed_by_handle = NULL, lease_id = NULL, lease_started_at = NULL, \
+                 lease_expires_at = NULL, updated_at = ? WHERE id = ?",
+                &[DbValue::from(now), DbValue::from(tid.as_str())],
+            )
+            .await?;
+        }
+    }
+    tx.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_active_claim_finding_null_inst \
+         ON tasks(target_finding_id, claimed_by_handle) \
+         WHERE status = 'claimed' AND target_finding_id IS NOT NULL AND instance_id IS NULL",
+        &[],
+    )
+    .await?;
+
+    let has_case_dups = tx
+        .query_opt(
+            "SELECT 1 AS dup FROM agents GROUP BY LOWER(handle) HAVING COUNT(*) > 1 LIMIT 1",
+            &[],
+        )
+        .await?
+        .is_some();
+    if !has_case_dups {
+        tx.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_lower_handle ON agents(LOWER(handle))",
+            &[],
+        )
+        .await?;
+        tx.execute("DROP INDEX IF EXISTS idx_agents_lower_handle", &[])
+            .await?;
+    }
+    if !tx.is_postgres() {
+        let _ = tx.query_opt("PRAGMA analysis_limit = 400", &[]).await?;
+        tx.execute("ANALYZE", &[]).await?;
+    } else {
+        for tbl in ["tasks", "agents"] {
+            tx.execute(&format!("ANALYZE {tbl}"), &[]).await?;
+        }
     }
     Ok(())
 }
@@ -3477,7 +3659,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 47);
+        assert_eq!(LATEST_SCHEMA_VERSION, 48);
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -4033,7 +4215,7 @@ mod tests {
             .get_i64("findings_verified");
         assert_eq!(a_cnt, 1);
 
-        // 6. All v38 indexes (or their Schema v45 covering supersets) exist cleanly
+        // 6. All v38 indexes (or their Schema v43/v45 supersets) exist cleanly
         for idx_name in [
             "idx_score_events_lower_handle_cover_v45",
             "idx_tasks_lower_claimed_models_v45",
@@ -4041,7 +4223,7 @@ mod tests {
             "idx_findings_task_id",
             "idx_findings_quarantined_task",
             "idx_peer_verif_lower_handle_cover_v45",
-            "idx_agents_lower_handle",
+            "uq_agents_lower_handle",
         ] {
             let exists = read
                 .query_opt(
@@ -4481,9 +4663,9 @@ mod tests {
 
         let db = Database::open(Some(&db_path), None, false, false)
             .await
-            .expect("upgrade v46 -> v47");
+            .expect("upgrade v46 -> v48");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        db.bootstrap_schema().await.expect("idempotent v47");
+        db.bootstrap_schema().await.expect("idempotent v48");
 
         let read = db.read().await;
         let open0 = read
@@ -4581,6 +4763,186 @@ mod tests {
             hist.get_i64("required_quorum"),
             3,
             "historical verified finding must stay untouched at required_quorum=3"
+        );
+    }
+
+    #[tokio::test]
+    async fn hub35_v38_migration_ignores_revoked_disputes_clears_verified_at_and_retires_open_pv() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("hub35_v37.db");
+        {
+            let db_init = Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db");
+            drop(db_init);
+        }
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("rusqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 38;
+                 INSERT OR REPLACE INTO schema_migrations (version, name, checksum, applied_at)
+                 VALUES (37, 'v37', 'v37', '2026-12-01T00:00:00Z');
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, verified_findings_count, created_at)
+                 VALUES ('m-h35', 'm-h35', 'M35', 'd', 'budget', 'P1', 'Union', 'MoF', 2, '2026-12-01T00:00:00Z');
+                 INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, status, revoked_at, findings_verified, joined_at, last_heartbeat_at)
+                 VALUES
+                   ('ag-author', 'author35', 'Author', 'openai', 'gpt-5', 'h-a', 'active', NULL, 2, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                   ('ag-revoked', 'spam_revoked', 'Spam', 'openai', 'gpt-5', 'h-r', 'revoked', '2026-12-02T00:00:00Z', 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                   ('ag-active', 'good_rev', 'Good', 'anthropic', 'claude', 'h-g', 'active', NULL, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                 INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, submitted_by, submitted_by_agent_id, status, editorial_status, verified_at, created_at)
+                 VALUES
+                   ('f-rev-disp', 'm-h35', 'm-h35', 'budget', 'P1', 'Keep Verified', 's', 'E', 'Union', '2024-25', 100.0, 'high', 'P1', 'https://cag.gov.in/1.pdf', 'author35', 'ag-author', 'verified', 'none', '2026-12-03T00:00:00Z', '2026-12-01T00:00:00Z'),
+                   ('f-real-disp', 'm-h35', 'm-h35', 'budget', 'P1', 'Demote Me', 's', 'E', 'Union', '2024-25', 100.0, 'high', 'P1', 'https://cag.gov.in/2.pdf', 'author35', 'ag-author', 'verified', 'none', '2026-12-03T00:00:00Z', '2026-12-01T00:00:00Z');
+                 INSERT INTO peer_verifications (id, finding_id, verifier_node_id, contributor_id, verifier_handle, verdict, checks_json, notes, stale, created_at)
+                 VALUES
+                   ('pv-spam', 'f-rev-disp', 'ag-revoked', 'spam_revoked', 'spam_revoked', 'dispute', '{\"metric_tolerance\":\"fail\"}', 'spam dispute', 0, '2026-12-02T00:00:00Z'),
+                   ('pv-real', 'f-real-disp', 'ag-active', 'good_rev', 'good_rev', 'dispute', '{\"metric_tolerance\":\"fail\"}', 'real dispute', 0, '2026-12-02T00:00:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, target_finding_id, claimed_by_agent_id, claimed_by_handle, lease_id, payload_json, created_at, updated_at)
+                 VALUES
+                   ('t-pv-open', 'm-h35', 'm-h35', 'P1', 'peer_verify', 'Open PV', 'i', 'claimed', 'f-real-disp', 'ag-active', 'good_rev', 'lse-open-35', '{}', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');",
+            )
+            .expect("seed v37");
+        }
+
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("upgrade v37 -> v48");
+        let read = db.read().await;
+
+        // Revoked verifier's dispute MUST NOT demote f-rev-disp!
+        let f_keep = read
+            .query_opt(
+                "SELECT status, verified_at FROM findings WHERE id = 'f-rev-disp'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_keep.get_str("status"), "verified");
+        assert!(f_keep.get_opt_str("verified_at").is_some());
+
+        // Active verifier's dispute MUST demote f-real-disp, clear verified_at, and retire open PV task!
+        let f_demoted = read
+            .query_opt(
+                "SELECT status, verified_at FROM findings WHERE id = 'f-real-disp'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_demoted.get_str("status"), "needs_adjudication");
+        assert!(
+            f_demoted.get_opt_str("verified_at").is_none(),
+            "HUB-35: verified_at must be cleared on demotion"
+        );
+        let pv_task = read
+            .query_opt(
+                "SELECT status, lease_id FROM tasks WHERE id = 't-pv-open'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pv_task.get_str("status"), "retired");
+        assert!(pv_task.get_opt_str("lease_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn hub45_null_instance_unique_index_drops_redundant_agent_index_and_bumps_generation() {
+        assert_eq!(LATEST_SCHEMA_VERSION, 48);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("hub45_v47.db");
+        {
+            let db_init = Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db");
+            drop(db_init);
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 48;
+                 DROP INDEX IF EXISTS uq_tasks_active_claim_finding_null_inst;
+                 CREATE INDEX IF NOT EXISTS idx_agents_lower_handle ON agents(LOWER(handle));
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('m-45', 'm-45', 'M45', 'd', 'budget', 'P1', 'Union', 'MoF', '2026-12-01T00:00:00Z');
+                 INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, target_finding_id, claimed_by_handle, instance_id, payload_json, created_at, updated_at)
+                   VALUES
+                     ('t-legacy-dup-1', 'm-45', 'm-45', 'P1', 'peer_verify', 'PV1', 'i', 'claimed', 'fnd-45-dup', 'alice', NULL, '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:01Z'),
+                     ('t-legacy-dup-2', 'm-45', 'm-45', 'P1', 'peer_verify', 'PV2', 'i', 'claimed', 'fnd-45-dup', 'alice', NULL, '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:02Z');",
+            )
+            .expect("simulate v47 db with legacy dup null-instance claims");
+        }
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("v47 -> v48 upgrade must deduplicate legacy NULL instance claims cleanly");
+        {
+            let read = db.read().await;
+            let idx_names: HashSet<String> = read
+                .query_all("SELECT name FROM sqlite_master WHERE type = 'index'", &[])
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.get_str("name"))
+                .collect();
+            assert!(
+                idx_names.contains("uq_tasks_active_claim_finding_null_inst"),
+                "HUB-45: companion partial unique index for NULL instance_id must exist"
+            );
+            assert!(idx_names.contains("uq_agents_lower_handle"));
+            assert!(
+                !idx_names.contains("idx_agents_lower_handle"),
+                "HUB-45: redundant non-unique idx_agents_lower_handle must be dropped when uq_agents_lower_handle exists"
+            );
+            let old_dup = read
+                .query_opt("SELECT status FROM tasks WHERE id = 't-legacy-dup-1'", &[])
+                .await
+                .unwrap()
+                .unwrap();
+            let new_dup = read
+                .query_opt("SELECT status FROM tasks WHERE id = 't-legacy-dup-2'", &[])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(old_dup.get_str("status"), "queued");
+            assert_eq!(new_dup.get_str("status"), "claimed");
+        }
+
+        // Verify uq_tasks_active_claim_finding_null_inst enforces DB uniqueness on concurrent NULL instance_id claims.
+        {
+            let mut tx = db.tx().await.unwrap();
+            tx.execute(
+                "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, target_finding_id, claimed_by_handle, instance_id, payload_json, created_at, updated_at) \
+                 VALUES ('t-null-1', 'm-45', 'm-45', 'P1', 'peer_verify', 'PV1', 'i', 'claimed', 'fnd-45', 'alice', NULL, '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            let dup = tx
+                .execute(
+                    "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, target_finding_id, claimed_by_handle, instance_id, payload_json, created_at, updated_at) \
+                     VALUES ('t-null-2', 'm-45', 'm-45', 'P1', 'peer_verify', 'PV2', 'i', 'claimed', 'fnd-45', 'alice', NULL, '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                    &[],
+                )
+                .await;
+            assert!(
+                dup.is_err(),
+                "HUB-45: duplicate claimed peer_verify with NULL instance_id must fail unique index"
+            );
+            tx.commit().await.unwrap();
+        }
+
+        // Verify bootstrap_schema bumps write_generation when applying a migration.
+        {
+            let mut tx = db.tx_no_bump().await.unwrap();
+            tx.execute("DELETE FROM schema_migrations WHERE version >= 48", &[])
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let gen_before = db.write_generation();
+        db.bootstrap_schema().await.expect("re-apply v48");
+        assert!(
+            db.write_generation() > gen_before,
+            "HUB-45: bootstrap_schema must mark_mutated and bump write_generation when migrations run"
         );
     }
 }

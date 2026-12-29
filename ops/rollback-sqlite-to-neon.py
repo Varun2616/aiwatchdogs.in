@@ -37,7 +37,7 @@ import sys
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
-MIN_SCHEMA_VERSION = 44
+MIN_SCHEMA_VERSION = 48
 
 # Strict topological FK order (parents before children).
 # Excludes `schema_migrations` so rollback never alters Neon's migration ledger.
@@ -86,6 +86,18 @@ NONNULL_UNIQUE_TEXT_COLS: dict[str, tuple[str, ...]] = {
     "agents": ("handle", "api_token_hash"),
     "peer_verifications": ("contributor_id",),
     "release_items": ("url",),
+}
+
+# Nullable foreign-key columns without ON DELETE SET NULL/CASCADE in db.rs.
+# Detached to NULL on surviving child rows whose SQLite FK values changed BEFORE Phase 1
+# parent deletions so clearing/reassigning a child FK + deleting the old parent never raises
+# PostgreSQL ForeignKeyViolation. Phase 2 restores any non-NULL reassigned FK values once
+# new parent rows are in place.
+NULLABLE_FK_COLS: dict[str, tuple[str, ...]] = {
+    "evidence_artifacts": ("source_id", "mission_id"),
+    "tasks": ("claimed_by_agent_id",),
+    "findings": ("task_id", "artifact_id", "submitted_by_agent_id"),
+    "score_events": ("agent_id",),
 }
 
 
@@ -318,21 +330,41 @@ def _fetch_pg_rows_by_pks(
 class _PendingKeys:
     """Spill changed primary keys to temporary SQLite storage between staging passes."""
 
-    def __init__(self, sq: sqlite3.Connection, name: str, width: int) -> None:
+    def __init__(self, sq: sqlite3.Connection, name: str, width: int, unique: bool = False) -> None:
         self.sq = sq
+        self.width = width
         self.table = "temp." + quote_sqlite_ident(name)
         self.count = 0
         self.sq.execute(f"DROP TABLE IF EXISTS {self.table}")
         columns = ", ".join(f"k{i}" for i in range(width))
-        self.sq.execute(f"CREATE TEMP TABLE {self.table} ({columns})")
-        self.sql = f"INSERT INTO {self.table} VALUES ({', '.join('?' for _ in range(width))})"
+        pk_clause = f", PRIMARY KEY ({columns})" if unique else ""
+        self.sq.execute(f"CREATE TEMP TABLE {self.table} ({columns}{pk_clause})")
+        verb = "INSERT OR IGNORE" if unique else "INSERT"
+        self.sql = f"{verb} INTO {self.table} VALUES ({', '.join('?' for _ in range(width))})"
 
     def append(self, key: tuple[Any, ...]) -> None:
-        self.sq.execute(self.sql, key)
-        self.count += 1
+        cur = self.sq.execute(self.sql, key)
+        if cur.rowcount != 0:
+            self.count += 1
 
     def __len__(self) -> int:
         return self.count
+
+    def contains_any(self, keys: Sequence[tuple[Any, ...]], batch_size: int) -> set[tuple[Any, ...]]:
+        if not keys or not self.count:
+            return set()
+        cols = [f"k{i}" for i in range(self.width)]
+        limit = _sqlite_chunk_limit(self.width, batch_size)
+        found: set[tuple[Any, ...]] = set()
+        for start in range(0, len(keys), limit):
+            chunk = keys[start : start + limit]
+            where_sql = _pk_in_clause(cols, len(chunk), "?")
+            for row in self.sq.execute(
+                f"SELECT {', '.join(cols)} FROM {self.table} WHERE {where_sql}",
+                _flatten_pks(chunk),
+            ).fetchall():
+                found.add(tuple(row))
+        return found
 
     def batches(self, size: int) -> Iterator[list[tuple[Any, ...]]]:
         cursor = self.sq.execute(f"SELECT * FROM {self.table}")
@@ -451,6 +483,63 @@ def reconcile(
         total_updates = 0
         total_inserts = 0
 
+        # Phase 0.5: Detach changed nullable FKs on surviving child rows BEFORE Phase 1 deletes.
+        # In db.rs, several nullable FKs (e.g. findings.task_id, findings.artifact_id,
+        # tasks.claimed_by_agent_id, score_events.agent_id) omit ON DELETE SET NULL/CASCADE.
+        # Clearing/reassigning a child's FK and deleting its old parent on VPS SQLite would
+        # otherwise hit PostgreSQL ForeignKeyViolation during Phase 1 parent deletions.
+        pre_detached_by_table: dict[str, _PendingKeys] = {}
+        if apply_changes:
+            for tbl_idx, (table, pk_cols, append_only) in enumerate(plan):
+                if append_only:
+                    continue
+                cols, _ = table_meta[table]
+                fk_cols = [c for c in NULLABLE_FK_COLS.get(table, ()) if c in cols]
+                if not fk_cols:
+                    continue
+                proj_cols = list(pk_cols) + [c for c in fk_cols if c not in pk_cols]
+                pk_len = len(pk_cols)
+                fk_indices = [(c, proj_cols.index(c)) for c in fk_cols]
+                sq_table_q = quote_sqlite_ident(table)
+                pg_table_q = quote_pg_ident(table, pg)
+                sq_proj_sql = ", ".join(quote_sqlite_ident(c) for c in proj_cols)
+                pg_pk_cols_q = [quote_pg_ident(pk, pg) for pk in pk_cols]
+                where_pk_sql = " AND ".join(f"{pk_q} = %s" for pk_q in pg_pk_cols_q)
+                detached = _PendingKeys(sq, f"pre_detach_{tbl_idx}", pk_len, unique=True)
+
+                sq_cur = sq.execute(f"SELECT {sq_proj_sql} FROM {sq_table_q}")
+                while True:
+                    batch = sq_cur.fetchmany(batch_size)
+                    if not batch:
+                        break
+                    chunk_pks = [tuple(row[:pk_len]) for row in batch]
+                    pg_rows = _fetch_pg_rows_by_pks(
+                        pg_cur, pg, table, proj_cols, pk_cols, chunk_pks, batch_size
+                    )
+                    detach_by_col: dict[str, list[tuple[Any, ...]]] = {c: [] for c in fk_cols}
+                    for row, pk_key in zip(batch, chunk_pks):
+                        pg_row = pg_rows.get(pk_key)
+                        if pg_row is None:
+                            continue
+                        row_detached = False
+                        for col_name, col_idx in fk_indices:
+                            pg_val = pg_row[col_idx]
+                            sq_val = row[col_idx]
+                            if pg_val is not None and normalize_for_hash(pg_val) != normalize_for_hash(sq_val):
+                                detach_by_col[col_name].append(pk_key)
+                                row_detached = True
+                        if row_detached:
+                            detached.append(pk_key)
+                    for col_name, col_pks in detach_by_col.items():
+                        if col_pks:
+                            col_q = quote_pg_ident(col_name, pg)
+                            pg_cur.executemany(
+                                f"UPDATE {pg_table_q} SET {col_q} = NULL WHERE {where_pk_sql}",
+                                col_pks,
+                            )
+                if len(detached):
+                    pre_detached_by_table[table] = detached
+
         # Phase 1: Reconcile deletions on mutable tables in REVERSE topological FK order
         # (children before parents), freeing any unique keys held by deleted rows before Phase 2.
         deletes_by_table: dict[str, int] = {t: 0 for t, _, _ in plan}
@@ -499,6 +588,8 @@ def reconcile(
 
             insert_pks = _PendingKeys(sq, "pending_insert", len(pk_cols))
             update_pks = _PendingKeys(sq, "pending_update", len(pk_cols))
+            pre_detached = pre_detached_by_table.get(table)
+            pre_only_updates = 0
 
             sq_cur = sq.execute(f"SELECT {sq_col_sql} FROM {sq_table_q}")
             while True:
@@ -507,6 +598,9 @@ def reconcile(
                     break
                 chunk_pks = [tuple(row[i] for i in pk_indices) for row in batch]
                 pg_rows = _fetch_pg_rows_by_pks(pg_cur, pg, table, cols, pk_cols, chunk_pks, batch_size)
+                detached_in_chunk = (
+                    pre_detached.contains_any(chunk_pks, batch_size) if pre_detached is not None else set()
+                )
                 for row, pk_key in zip(batch, chunk_pks):
                     pg_row = pg_rows.get(pk_key)
                     if pg_row is None:
@@ -515,10 +609,13 @@ def reconcile(
                         if append_only:
                             raise SystemExit(f"ERROR: conflicting append-only row in {table}, refusing rollback.")
                         update_pks.append(pk_key)
+                    elif pk_key in detached_in_chunk:
+                        # Row was already brought into exact parity by Phase 0.5 NULL-FK detach.
+                        pre_only_updates += 1
 
             del_cnt = deletes_by_table[table]
             ins_cnt = len(insert_pks)
-            upd_cnt = len(update_pks)
+            upd_cnt = len(update_pks) + pre_only_updates
             total_inserts += ins_cnt
             total_updates += upd_cnt
             stats[table] = {"inserts": ins_cnt, "updates": upd_cnt, "deletes": del_cnt}

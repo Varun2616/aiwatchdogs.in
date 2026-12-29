@@ -23,7 +23,6 @@ const PROTECTED_CORE_ROUTES: &[&str] = &[
     "/api/head",
     "/api/missions",
     "/api/missions/{slug}",
-    "/api/missions/:slug/leaderboard",
     "/api/missions/{slug}/matrix",
     "/api/live",
     "/api/swarm/live",
@@ -50,6 +49,7 @@ const TTL_ONLY_ROUTES: &[&str] = &[
     "/api/head",
     "/api/missions",
     "/api/missions/{slug}",
+    "/api/missions/{slug}/matrix",
     "/api/missions/:slug/leaderboard",
     "/api/contributors",
     "/api/live",
@@ -283,7 +283,8 @@ mod tests {
 
     #[tokio::test]
     async fn w3_c03_swr_ttl_only_invalidate_and_protected_routes() {
-        assert!(is_protected_route("/api/missions/:slug/leaderboard"));
+        // HUB-03: /api/missions/:slug/leaderboard is parameterized by slug/window and must NOT occupy PROTECTED_CORE_ROUTES.
+        assert!(!is_protected_route("/api/missions/:slug/leaderboard"));
         assert!(is_protected_route("/api/missions/{slug}/matrix"));
         assert!(is_protected_route("/v1/head"));
         assert!(is_protected_route("/v1/head/units"));
@@ -291,6 +292,7 @@ mod tests {
         let gen = Arc::new(AtomicU64::new(1));
         let cache = ReadCache::new(Arc::clone(&gen), Some(Duration::from_secs(20)));
         assert!(cache.is_ttl_only_route("/api/head"));
+        assert!(cache.is_ttl_only_route("/api/missions/{slug}/matrix"));
         assert!(cache.is_ttl_only_route("/api/missions/:slug/leaderboard"));
         assert!(cache.is_ttl_only_route("/api/swarm/live"));
         assert!(cache.is_ttl_only_route("/v1/leaderboard/project"));
@@ -476,6 +478,60 @@ mod tests {
             .await
             .expect("cached leaderboard");
         assert_eq!(lb, json!({"contributors": []}));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn hub03_leaderboard_flood_cannot_evict_core_and_hub27_matrix_is_ttl_only() {
+        let gen = Arc::new(AtomicU64::new(1));
+        let cache = ReadCache::with_limits(Arc::clone(&gen), Some(Duration::from_secs(30)), 4, 4);
+
+        let _ = cache
+            .get_or_compute("/api/head", "", || async { Ok::<_, ()>(json!({"h": 1})) })
+            .await
+            .unwrap();
+        let _ = cache
+            .get_or_compute("/api/missions/{slug}/matrix", "gov-in", || async {
+                Ok::<_, ()>(json!({"m": 1}))
+            })
+            .await
+            .unwrap();
+
+        // Flood /api/missions/:slug/leaderboard well past core capacity.
+        for i in 0..32 {
+            let _ = cache
+                .get_or_compute(
+                    "/api/missions/:slug/leaderboard",
+                    &format!("proj-{i}:all"),
+                    || async move { Ok::<_, ()>(json!({"i": i})) },
+                )
+                .await;
+        }
+
+        // HUB-03: /api/head MUST remain warm in protected core partition.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::clone(&calls);
+        let h = cache
+            .get_or_compute("/api/head", "", || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, ()>(json!({"h": 2}))
+            })
+            .await
+            .unwrap();
+        assert_eq!(h, json!({"h": 1}));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // HUB-27: unrelated write_generation bump MUST NOT wipe TTL-only /api/missions/{slug}/matrix.
+        gen.store(99, Ordering::SeqCst);
+        let c2 = Arc::clone(&calls);
+        let m = cache
+            .get_or_compute("/api/missions/{slug}/matrix", "gov-in", || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, ()>(json!({"m": 2}))
+            })
+            .await
+            .unwrap();
+        assert_eq!(m, json!({"m": 1}));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

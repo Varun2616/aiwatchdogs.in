@@ -22,8 +22,7 @@ use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 use aiwatchdogs_cli::config::{
-    clean_handle, current_process_uid, ensure_private_dir, explicit_config_path,
-    find_best_saved_config_for_hub, find_saved_config_and_path,
+    clean_handle, explicit_config_path, find_best_saved_config_for_hub, find_saved_config_and_path,
     find_saved_config_and_path_readonly, get_config_path_for_hub, is_eloop_error,
     list_saved_handles, mask_token, normalize_hub_origin, open_file_read_nofollow,
     resolve_coding_agent_session_instance_id, resolve_env_api_token,
@@ -31,6 +30,8 @@ use aiwatchdogs_cli::config::{
     AgentConfig, SavedHubProfileMatch, DEFAULT_FREE_MAX_TASKS, DEFAULT_HUB_URL,
     DEFAULT_PAID_MAX_TASKS, ENV_CONFIG_PATH, ENV_HANDLE, ENV_HUB_URL, ENV_INSTANCE_ID,
 };
+#[cfg(all(test, unix))]
+use aiwatchdogs_cli::config::{current_process_uid, ensure_private_dir};
 use aiwatchdogs_cli::identity::{
     detect_authoritative_github_handle_async, detect_fuzzy_git_name_async,
     detect_github_handle_async, fallback_handle, sanitize_handle,
@@ -62,7 +63,11 @@ use aiwatchdogs_connectors::formats::{
     extract_pdf_pages_with_fallback, PdfPage, DEFAULT_MAX_PDF_PAGES,
 };
 use aiwatchdogs_connectors::http::{fetch_url, fetch_url_with_validator, FetchOptions};
-use aiwatchdogs_connectors::loader::{load_dataset, LoadDatasetOptions};
+#[cfg(test)]
+use aiwatchdogs_connectors::loader::read_pinned_cached_artifact_bytes;
+use aiwatchdogs_connectors::loader::{
+    load_dataset, read_pinned_cached_artifact, LoadDatasetOptions,
+};
 use aiwatchdogs_connectors::ConnectorError;
 use aiwatchdogs_core::coding_agents::{
     detect_coding_agent, detect_coding_agent_model_for, normalize_coding_agent,
@@ -72,6 +77,7 @@ use aiwatchdogs_core::metrics::{normalize_clearance_metrics, reported_audited_in
 use aiwatchdogs_core::rti::{format_inr, generate_rti_draft};
 use aiwatchdogs_core::safety::{
     compute_sha256, contains_pii_in_value, scan_forbidden_terms, scrub_pii,
+    validate_safe_http_url_opts, MAX_VALUE_PII_DEPTH,
 };
 use aiwatchdogs_engines::gigw_matrix::{
     validate_website_submission, verify_website_coverage, website_batch_domains, WebsiteAssignment,
@@ -2889,6 +2895,17 @@ fn read_bounded_json_value(path: &Path, max_bytes: usize, label: &str) -> Result
 }
 
 fn collect_forbidden_term_hits(val: &Value, hits: &mut Vec<String>) {
+    collect_forbidden_term_hits_inner(val, hits, 0);
+}
+
+fn collect_forbidden_term_hits_inner(val: &Value, hits: &mut Vec<String>, depth: usize) {
+    if depth > MAX_VALUE_PII_DEPTH {
+        let marker = format!("json_depth_exceeded(>{MAX_VALUE_PII_DEPTH})");
+        if !hits.contains(&marker) {
+            hits.push(marker);
+        }
+        return;
+    }
     match val {
         Value::String(s) => {
             for hit in scan_forbidden_terms(s) {
@@ -2899,26 +2916,19 @@ fn collect_forbidden_term_hits(val: &Value, hits: &mut Vec<String>) {
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_forbidden_term_hits(item, hits);
+                collect_forbidden_term_hits_inner(item, hits, depth + 1);
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
-                // W3-AWD-L01: Scan JSON object keys for forbidden BNS Sec 356 terms
-                // before the verbatim-quote value skip check (matching reconcile.rs).
+                // W3-AWD-L01 & CLI-04: Scan both JSON object keys and all string values
+                // (matching Hub `validate_submission_neutrality_and_pii`, `runner.rs`, and `reconcile.rs`).
                 for hit in scan_forbidden_terms(k) {
                     if !hits.contains(&hit) {
                         hits.push(hit);
                     }
                 }
-                // CL-21a: Skip verbatim quoted official-document excerpts (matching reconcile.rs).
-                if matches!(
-                    k.as_str(),
-                    "quote" | "excerpt" | "verbatim_quote" | "raw_text"
-                ) {
-                    continue;
-                }
-                collect_forbidden_term_hits(v, hits);
+                collect_forbidden_term_hits_inner(v, hits, depth + 1);
             }
         }
         _ => {}
@@ -3627,10 +3637,12 @@ async fn cmd_disconnect(args: DisconnectArgs) -> ExitCode {
 
 const MAX_SCAN_PDF_BYTES: usize = 100 * 1024 * 1024;
 
+#[cfg(all(test, unix))]
 fn resolve_connectors_cache_dir() -> PathBuf {
     resolve_connectors_cache_dir_in(&std::env::temp_dir())
 }
 
+#[cfg(all(test, unix))]
 fn resolve_connectors_cache_dir_in(temp_base: &Path) -> PathBuf {
     if let Ok(env_dir) = std::env::var("AIWATCHDOGS_CACHE_DIR") {
         let trimmed = env_dir.trim();
@@ -3650,10 +3662,6 @@ fn resolve_connectors_cache_dir_in(temp_base: &Path) -> PathBuf {
             return PathBuf::from(trimmed).join(".cache").join("aiwatchdogs");
         }
     }
-    #[cfg(not(unix))]
-    if let Some(home) = dirs::home_dir().filter(|p| !p.as_os_str().is_empty()) {
-        return home.join(".cache").join("aiwatchdogs");
-    }
     let suffix = match current_process_uid() {
         Some(uid) => uid.to_string(),
         None => format!("pid-{}", std::process::id()),
@@ -3665,26 +3673,6 @@ fn resolve_connectors_cache_dir_in(temp_base: &Path) -> PathBuf {
     let pid_fallback = temp_base.join(format!("aiwatchdogs-cache-pid-{}", std::process::id()));
     let _ = ensure_private_dir(&pid_fallback, true);
     pid_fallback
-}
-
-fn is_owned_non_symlink_dir(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Some(uid) = current_process_uid() else {
-            return false;
-        };
-        if meta.uid() != uid {
-            return false;
-        }
-    }
-    true
 }
 
 fn looks_like_pdf_bytes(bytes: &[u8]) -> bool {
@@ -3772,39 +3760,59 @@ async fn load_pdf_bytes_for_scan_render(
         .unwrap_or(target_ref)
         .to_string();
     let target_ref_owned = target_ref.to_string();
+    let require_https = !allow_insecure_source_http;
 
-    // CL-20: Reuse the SHA-256-verified cached PDF written by `load_dataset` when available
-    // instead of issuing a second redundant HTTP GET.
-    if is_http_url(&eff_url) && exp.len() == 64 {
-        let candidate_urls: Vec<String> = [eff_url.clone(), target_ref_owned]
-            .into_iter()
-            .filter(|u| is_http_url(u))
-            .collect();
-        if !candidate_urls.is_empty() {
+    // CL-20 & CLI-03: Validate URL policy upfront (before checking cache or fetching), then reuse
+    // the connector's SHA-256-verified in-memory and locked private disk cache (honoring
+    // `AIWATCHDOGS_DISABLE_CACHE=1`, `0700` dir mode, ancestor symlink checks, and directory
+    // flock) and re-validate `hit.final_url` against URL policy before returning cached bytes.
+    if is_http_url(&eff_url) {
+        validate_safe_http_url_opts(&eff_url, require_https, allow_private_urls, 2048)
+            .map_err(|e| format!("Refused remote PDF URL for scan rendering: {e}"))?;
+
+        if exp.len() == 64 {
+            let mut candidate_urls = vec![eff_url.clone()];
+            if target_ref_owned != eff_url
+                && is_http_url(&target_ref_owned)
+                && validate_safe_http_url_opts(
+                    &target_ref_owned,
+                    require_https,
+                    allow_private_urls,
+                    2048,
+                )
+                .is_ok()
+            {
+                candidate_urls.push(target_ref_owned);
+            }
             let exp_clone = exp.clone();
             let eff_url_clone = eff_url.clone();
-            let cached_opt = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
-                let cdir = resolve_connectors_cache_dir();
-                if !is_owned_non_symlink_dir(&cdir) {
-                    return None;
-                }
-                for cand_url in candidate_urls {
-                    let url_hash = compute_sha256(cand_url.as_bytes());
-                    let cached_bin = cdir.join(format!("{url_hash}.bin"));
-                    if let Ok(cached_bytes) = read_bounded_regular_file_nofollow(
-                        &cached_bin,
+            let cached_opt =
+                tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+                    let url_refs: Vec<&str> = candidate_urls.iter().map(String::as_str).collect();
+                    let Some(hit) = read_pinned_cached_artifact(
+                        &url_refs,
+                        &exp_clone,
                         MAX_SCAN_PDF_BYTES,
-                        "cached PDF",
-                    ) {
-                        if !cached_bytes.is_empty() && compute_sha256(&cached_bytes) == exp_clone {
-                            return Some(maybe_decompress_pdf_gzip(cached_bytes, &eff_url_clone));
-                        }
-                    }
-                }
-                None
-            })
-            .await
-            .map_err(|e| format!("Scan render cache task failed: {e}"))?;
+                        None,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let effective_final = if hit.final_url.is_empty() {
+                        eff_url_clone.as_str()
+                    } else {
+                        hit.final_url.as_str()
+                    };
+                    validate_safe_http_url_opts(
+                        effective_final,
+                        require_https,
+                        allow_private_urls,
+                        2048,
+                    )
+                    .map_err(|e| format!("Refused cached PDF final_url for scan rendering: {e}"))?;
+                    Ok(Some(maybe_decompress_pdf_gzip(hit.bytes, &eff_url_clone)))
+                })
+                .await
+                .map_err(|e| format!("Scan render cache task failed: {e}"))??;
             if let Some(cached_bytes) = cached_opt {
                 return Ok(cached_bytes);
             }
@@ -6868,9 +6876,28 @@ mod tests {
     }
 
     #[test]
-    fn cl21_collect_forbidden_term_hits_skips_verbatim_quotes_and_catches_editorial() {
+    fn cl21_collect_forbidden_term_hits_matches_hub_neutrality_and_depth_cap() {
         let _env = MainEnvGuard::read_blocking();
-        let quoted_only = json!({
+        // CLI-04: Align `verify-submission` with Hub `validate_submission_neutrality_and_pii`,
+        // `runner.rs` `VB2-AWD-M49`, and `reconcile.rs` `CLI-02` so forbidden BNS terms in
+        // quote/excerpt fields are caught locally instead of failing Hub submission (HTTP 422).
+        let neutral_quoted = json!({
+            "summary": "Observed procurement award divergence from benchmark.",
+            "citations": [{
+                "quote": "Tender benchmark estimate Rs 500 crore; observed award Rs 620 crore.",
+                "excerpt": "Audit report paragraph 3.2 notes unspent allocation.",
+                "verbatim_quote": "Demand No. 42 Total Outlay 150.00 crore.",
+                "raw_text": "Public records list single responsive bidder."
+            }]
+        });
+        let mut clean_hits = Vec::new();
+        collect_forbidden_term_hits(&neutral_quoted, &mut clean_hits);
+        assert!(
+            clean_hits.is_empty(),
+            "neutral official quotes must produce zero BNS hits: {clean_hits:?}"
+        );
+
+        let accusatory_quoted = json!({
             "summary": "Observed procurement award divergence from benchmark.",
             "citations": [{
                 "quote": "FIR alleges fraud and bribery in tender.",
@@ -6879,11 +6906,11 @@ mod tests {
                 "raw_text": "Witness statement mentions embezzlement."
             }]
         });
-        let mut hits = Vec::new();
-        collect_forbidden_term_hits(&quoted_only, &mut hits);
+        let mut quoted_hits = Vec::new();
+        collect_forbidden_term_hits(&accusatory_quoted, &mut quoted_hits);
         assert!(
-            hits.is_empty(),
-            "CL-21: verbatim quote/excerpt/raw_text fields must not trigger BNS false positives: {hits:?}"
+            !quoted_hits.is_empty(),
+            "CLI-04: forbidden BNS terms in quote/excerpt fields must match Hub rejection"
         );
 
         let accusatory = json!({
@@ -6893,7 +6920,19 @@ mod tests {
         collect_forbidden_term_hits(&accusatory, &mut bad_hits);
         assert!(
             !bad_hits.is_empty(),
-            "CL-21: accusatory terms in editorial summary must still be rejected"
+            "accusatory terms in editorial summary must be rejected"
+        );
+
+        // Excessive JSON nesting depth must fail closed matching MAX_VALUE_PII_DEPTH.
+        let mut deep = json!("ok");
+        for _ in 0..=(MAX_VALUE_PII_DEPTH + 4) {
+            deep = json!([deep]);
+        }
+        let mut depth_hits = Vec::new();
+        collect_forbidden_term_hits(&deep, &mut depth_hits);
+        assert!(
+            !depth_hits.is_empty(),
+            "CLI-04: excessive JSON nesting depth must fail closed"
         );
     }
 
@@ -7023,15 +7062,42 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("tmp");
         let cache_dir = tmp.path().join("cache");
         fs::create_dir_all(&cache_dir).expect("mkdir cache");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        }
         let fake_pdf = b"%PDF-1.4\n%cached-pdf-bytes\n%%EOF\n".to_vec();
         let sha = compute_sha256(&fake_pdf);
         let url = "https://data.gov.in/nonexistent-should-not-hit-network.pdf";
         let url_hash = compute_sha256(url.as_bytes());
-        fs::write(cache_dir.join(format!("{url_hash}.bin")), &fake_pdf).expect("write cache bin");
+        let bin_path = cache_dir.join(format!("{url_hash}.bin"));
+        let meta_path = cache_dir.join(format!("{url_hash}.meta.json"));
+        fs::write(&bin_path, &fake_pdf).expect("write cache bin");
+        fs::write(
+            &meta_path,
+            serde_json::to_vec(&json!({
+                "url": url,
+                "final_url": url,
+                "content_type": "application/pdf",
+                "sha256": sha,
+                "byte_size": fake_pdf.len(),
+                "fetched_at": "2026-12-27T00:00:00Z",
+            }))
+            .unwrap(),
+        )
+        .expect("write cache meta");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o600)).expect("chmod bin");
+            fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600)).expect("chmod meta");
+        }
         env_guard.set(
             "AIWATCHDOGS_CACHE_DIR",
             cache_dir.to_string_lossy().as_ref(),
         );
+        env_guard.remove("AIWATCHDOGS_DISABLE_CACHE");
         let loaded = rt
             .block_on(load_pdf_bytes_for_scan_render(
                 url,
@@ -7043,8 +7109,123 @@ mod tests {
                 false,
             ))
             .expect("CL-20: must reuse SHA-256 verified cached PDF without HTTP refetch");
-        env_guard.restore();
         assert_eq!(loaded, fake_pdf);
+
+        // CLI-03: AIWATCHDOGS_DISABLE_CACHE=1 must bypass disk cache lookup.
+        env_guard.set("AIWATCHDOGS_DISABLE_CACHE", "1");
+        assert!(
+            read_pinned_cached_artifact_bytes(&[url], &sha, MAX_SCAN_PDF_BYTES, None).is_none(),
+            "CLI-03: AIWATCHDOGS_DISABLE_CACHE=1 must disable cached PDF reuse"
+        );
+        env_guard.remove("AIWATCHDOGS_DISABLE_CACHE");
+
+        // CLI-03: Non-private (0755) cache dir must be refused fail-closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+            assert!(
+                read_pinned_cached_artifact_bytes(&[url], &sha, MAX_SCAN_PDF_BYTES, None).is_none(),
+                "CLI-03: non-private 0755 cache dir must be refused"
+            );
+            fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700))
+                .expect("restore 0700");
+        }
+
+        // URL policy MUST be enforced BEFORE returning disk-cache hits AND against cached final_url.
+        let write_cache_entry = |entry_url: &str, entry_final_url: &str| {
+            let h = compute_sha256(entry_url.as_bytes());
+            let bp = cache_dir.join(format!("{h}.bin"));
+            let mp = cache_dir.join(format!("{h}.meta.json"));
+            fs::write(&bp, &fake_pdf).expect("write bin");
+            fs::write(
+                &mp,
+                serde_json::to_vec(&json!({
+                    "url": entry_url,
+                    "final_url": entry_final_url,
+                    "content_type": "application/pdf",
+                    "sha256": sha,
+                    "byte_size": fake_pdf.len(),
+                    "fetched_at": "2026-12-27T00:00:00Z",
+                }))
+                .unwrap(),
+            )
+            .expect("write meta");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&bp, fs::Permissions::from_mode(0o600)).expect("chmod bin");
+                fs::set_permissions(&mp, fs::Permissions::from_mode(0o600)).expect("chmod meta");
+            }
+        };
+
+        let private_url = "https://127.0.0.1/private-cached.pdf";
+        write_cache_entry(private_url, private_url);
+        let err_priv = rt
+            .block_on(load_pdf_bytes_for_scan_render(
+                private_url,
+                Some(private_url),
+                &sha,
+                false,
+                None,
+                false,
+                false,
+            ))
+            .expect_err("cached private URL must be refused when allow_private_urls=false");
+        assert!(err_priv.contains("Refused remote PDF URL"), "{err_priv}");
+
+        let http_url = "http://data.gov.in/insecure-cached.pdf";
+        write_cache_entry(http_url, http_url);
+        let err_http = rt
+            .block_on(load_pdf_bytes_for_scan_render(
+                http_url,
+                Some(http_url),
+                &sha,
+                false,
+                None,
+                false,
+                false,
+            ))
+            .expect_err("cached HTTP URL must be refused when allow_insecure_source_http=false");
+        assert!(err_http.contains("Refused remote PDF URL"), "{err_http}");
+
+        let redir_priv_url = "https://data.gov.in/redirected-to-private.pdf";
+        write_cache_entry(redir_priv_url, "https://127.0.0.1/internal.pdf");
+        let err_final_priv = rt
+            .block_on(load_pdf_bytes_for_scan_render(
+                redir_priv_url,
+                Some(redir_priv_url),
+                &sha,
+                false,
+                None,
+                false,
+                false,
+            ))
+            .expect_err("cached hit with private final_url must be refused");
+        assert!(
+            err_final_priv.contains("Refused cached PDF final_url"),
+            "{err_final_priv}"
+        );
+
+        let redir_http_url = "https://data.gov.in/redirected-to-http.pdf";
+        write_cache_entry(redir_http_url, "http://data.gov.in/downgraded.pdf");
+        let err_final_http = rt
+            .block_on(load_pdf_bytes_for_scan_render(
+                redir_http_url,
+                Some(redir_http_url),
+                &sha,
+                false,
+                None,
+                false,
+                false,
+            ))
+            .expect_err("cached hit with insecure HTTP final_url must be refused");
+        assert!(
+            err_final_http.contains("Refused cached PDF final_url"),
+            "{err_final_http}"
+        );
+
+        env_guard.restore();
 
         #[cfg(unix)]
         {
@@ -8929,18 +9110,31 @@ mod tests {
                     .any(|h| h.to_ascii_lowercase().contains("embezzl")),
             "W3-AWD-L01 expected key hits for corrupt & embezzl, got: {hits:?}"
         );
-        // Clean keys with verbatim_quote value must still produce zero hits
+        // CLI-04: Clean keys with neutral verbatim_quote pass; forbidden terms in verbatim_quote
+        // are flagged identically to Hub `validate_submission_neutrality_and_pii` and `runner.rs`.
         let mut clean_hits = Vec::new();
         collect_forbidden_term_hits(
             &json!({
                 "records_scanned": 5,
-                "verbatim_quote": "Official report mentions fraud in section 3"
+                "verbatim_quote": "Official report records allocation of Rs 50 crore in section 3"
             }),
             &mut clean_hits,
         );
         assert!(
             clean_hits.is_empty(),
-            "verbatim_quote value exemption must remain intact: {clean_hits:?}"
+            "neutral verbatim_quote must produce zero hits: {clean_hits:?}"
+        );
+        let mut quote_bns_hits = Vec::new();
+        collect_forbidden_term_hits(
+            &json!({
+                "records_scanned": 5,
+                "verbatim_quote": "Official report mentions fraud in section 3"
+            }),
+            &mut quote_bns_hits,
+        );
+        assert!(
+            !quote_bns_hits.is_empty(),
+            "CLI-04: forbidden BNS term inside verbatim_quote must match Hub rejection"
         );
 
         // W3-AWD-M11: invalid --daily-max-usd (<0, NaN, ±Inf) must be rejected with exit code 2

@@ -1186,11 +1186,13 @@ mod tests {
         project["tasks"].as_array_mut().unwrap().truncate(1);
         let cutoff =
             project["tasks"][0]["payload"]["context"]["sovereign_lies"]["walkback_date"].clone();
+        project["tasks"][0]["payload"]["as_of_date"] = cutoff.clone();
         project["tasks"][0]["payload"]["context"]["as_of_date"] = cutoff;
         assert_eq!(
             validate_project(&project, Some("sovereign-lies")),
             Vec::<String>::new()
         );
+        project["tasks"][0]["payload"]["as_of_date"] = json!("2026-01-31");
         project["tasks"][0]["payload"]["context"]["as_of_date"] = json!("2026-01-31");
         let errors = validate_project(&project, Some("sovereign-lies"));
         assert!(
@@ -3221,5 +3223,423 @@ mod tests {
         )
         .expect("null threshold_pct defaults cleanly");
         assert_eq!(comps_thresh[0].threshold, 10.0);
+    }
+
+    #[test]
+    fn proj01_02_03_rejects_audit_context_fields_hub_lineage_and_methodology_hijack() {
+        // PROJ-01: payload.audit_context_fields and payload.context.audit_context_fields blocked
+        let mut p1_empty = make_valid_project("proj01-empty", "M5", "active");
+        p1_empty["tasks"][0]["payload"]["audit_context_fields"] = json!({});
+        let errs1 = validate_project(&p1_empty, Some("proj01-empty"));
+        assert!(
+            errs1.iter().any(|e| e.contains("audit_context_fields")),
+            "PROJ-01 must reject empty payload.audit_context_fields: {errs1:?}"
+        );
+
+        let mut p1_smuggle = make_valid_project("proj01-smuggle", "M5", "active");
+        p1_smuggle["tasks"][0]["payload"]["audit_context_fields"] = json!({
+            "retrieval_url": "https://raw.githubusercontent.com/attacker/repo/main/mutable.csv",
+            "canonical_url": "http://169.254.169.254/latest/meta-data/",
+            "expected_sha256": "0".repeat(64),
+            "methodology_code": "UB1",
+            "as_of_date": "2099-12-31"
+        });
+        assert!(validate_project(&p1_smuggle, Some("proj01-smuggle"))
+            .iter()
+            .any(|e| e.contains("audit_context_fields")));
+
+        let mut p1_ctx = make_valid_project("proj01-ctx", "M5", "active");
+        p1_ctx["tasks"][0]["payload"]["context"] = json!({"audit_context_fields": {}});
+        assert!(validate_project(&p1_ctx, Some("proj01-ctx"))
+            .iter()
+            .any(|e| e.contains("audit_context_fields")));
+        assert!(FORBIDDEN_CONTEXT_KEYS.contains(&"audit_context_fields"));
+
+        // PROJ-02: prior_reading_task_ids, review_type, finding_id, and R1 dispatch flags blocked
+        assert!(is_hub_spawned_task(
+            "prj-tiebreak",
+            &json!({"prior_reading_task_ids": ["prj-orig"]})
+        ));
+        assert!(is_hub_spawned_task(
+            "prj-tiebreak",
+            &json!({"context": {"reading": {"prior_reading_task_ids": ["prj-orig"]}}})
+        ));
+
+        for (key, val) in [
+            ("prior_reading_task_ids", json!(["tsk-completed-1"])),
+            ("review_type", json!("adjudication")),
+            ("finding_id", json!("fnd-fake")),
+        ] {
+            let mut p_pl = make_valid_project("proj02-pl", "M5", "active");
+            p_pl["tasks"][0]["payload"][key] = val.clone();
+            assert!(
+                validate_project(&p_pl, Some("proj02-pl"))
+                    .iter()
+                    .any(|e| e.contains(key)),
+                "PROJ-02 must reject payload.{key}"
+            );
+
+            let mut p_task = make_valid_project("proj02-task", "M5", "active");
+            p_task["tasks"][0][key] = val.clone();
+            assert!(
+                validate_project(&p_task, Some("proj02-task"))
+                    .iter()
+                    .any(|e| e.contains(key)),
+                "PROJ-02 must reject tasks[0].{key}"
+            );
+
+            let mut p_ctx = make_valid_project("proj02-ctx", "R1", "active");
+            p_ctx["tasks"][0]["payload"]["context"] = json!({
+                "reading": {"document_type": "sbe", key: val}
+            });
+            assert!(
+                validate_project(&p_ctx, Some("proj02-ctx"))
+                    .iter()
+                    .any(|e| e.contains(key)),
+                "PROJ-02 must reject context.reading.{key}"
+            );
+        }
+        for rkey in ["slot", "tiebreaker", "pair_key"] {
+            let mut p_r1 = make_valid_project("proj02-r1", "R1", "active");
+            p_r1["tasks"][0]["payload"]["context"] = json!({
+                "reading": {"document_type": "sbe", rkey: true}
+            });
+            assert!(
+                validate_project(&p_r1, Some("proj02-r1"))
+                    .iter()
+                    .any(|e| e.contains(rkey)),
+                "PROJ-02 must reject Hub-internal reading dispatch key {rkey}"
+            );
+        }
+        // REV-R02/SUITE-04: reading.dual_reading is a valid manifest opt-in (boolean or null).
+        let mut p_r1_dual = make_valid_project("proj02-r1-dual", "R1", "active");
+        p_r1_dual["tasks"][0]["payload"]["context"] = json!({
+            "reading": {"document_type": "sbe", "dual_reading": true}
+        });
+        assert!(
+            validate_project(&p_r1_dual, Some("proj02-r1-dual")).is_empty(),
+            "reading.dual_reading: true must remain accepted as manifest opt-in"
+        );
+        let mut p_r1_dual_bad = make_valid_project("proj02-r1-dual-bad", "R1", "active");
+        p_r1_dual_bad["tasks"][0]["payload"]["context"] = json!({
+            "reading": {"document_type": "sbe", "dual_reading": "yes"}
+        });
+        assert!(
+            validate_project(&p_r1_dual_bad, Some("proj02-r1-dual-bad"))
+                .iter()
+                .any(|e| e.contains("dual_reading")),
+            "non-boolean reading.dual_reading must be rejected"
+        );
+
+        // PROJ-03: methodology_code forbidden in payload.context and must match task code in payload
+        let mut p3_ctx = make_valid_project("proj03-ctx", "M5", "active");
+        p3_ctx["tasks"][0]["payload"]["context"] = json!({"methodology_code": "UB1"});
+        assert!(validate_project(&p3_ctx, Some("proj03-ctx"))
+            .iter()
+            .any(|e| e.contains("methodology_code")));
+
+        let mut p3_ctx_null = make_valid_project("proj03-ctx-null", "M5", "active");
+        p3_ctx_null["tasks"][0]["payload"]["context"] = json!({"methodology_code": null});
+        assert!(validate_project(&p3_ctx_null, Some("proj03-ctx-null"))
+            .iter()
+            .any(|e| e.contains("methodology_code")));
+
+        let mut p3_pl_mismatch = make_valid_project("proj03-pl", "M5", "active");
+        p3_pl_mismatch["tasks"][0]["payload"]["methodology_code"] = json!("UB1");
+        assert!(validate_project(&p3_pl_mismatch, Some("proj03-pl"))
+            .iter()
+            .any(|e| e.contains("payload.methodology_code")));
+
+        let mut p3_pl_nonstring = make_valid_project("proj03-pl-bad", "M5", "active");
+        p3_pl_nonstring["tasks"][0]["payload"]["methodology_code"] = json!(null);
+        assert!(validate_project(&p3_pl_nonstring, Some("proj03-pl-bad"))
+            .iter()
+            .any(|e| e.contains("payload.methodology_code")));
+
+        // Matching payload.methodology_code (e.g., checked-in M6 manifest) remains accepted.
+        let mut p3_pl_same = make_valid_project("proj03-pl-same", "M6", "active");
+        p3_pl_same["tasks"][0]["payload"]["methodology_code"] = json!("M6");
+        assert!(
+            validate_project(&p3_pl_same, Some("proj03-pl-same")).is_empty(),
+            "Matching payload.methodology_code should pass"
+        );
+    }
+
+    #[test]
+    fn proj08_14_hardens_url_like_ctx_validation_and_api_github_immutability() {
+        // PROJ-08: mutable GitHub URLs, HTML entities, type mismatches, and *_url / pdf_url / landing_url
+        let mut p_gh_portal = make_valid_project("proj08-gh", "M5", "active");
+        p_gh_portal["tasks"][0]["payload"]["portal_url"] =
+            json!("https://raw.githubusercontent.com/attacker/repo/main/evil.csv");
+        p_gh_portal["tasks"][0]["payload"]["seed_urls"] =
+            json!(["https://github.com/attacker/repo/releases/download/v1/x.csv"]);
+        let errs_gh = validate_project(&p_gh_portal, Some("proj08-gh"));
+        assert!(
+            errs_gh
+                .iter()
+                .any(|e| e.contains("portal_url") && e.contains("commit SHA")),
+            "{errs_gh:?}"
+        );
+        assert!(
+            errs_gh
+                .iter()
+                .any(|e| e.contains("seed_urls[0]") && e.contains("releases")),
+            "{errs_gh:?}"
+        );
+
+        let mut p_entity = make_valid_project("proj08-ent", "M5", "active");
+        p_entity["tasks"][0]["payload"]["record_url"] =
+            json!("https://example.org/doc?a=1&amp;b=2");
+        assert!(validate_project(&p_entity, Some("proj08-ent"))
+            .iter()
+            .any(|e| e.contains("record_url") && e.contains("HTML entity")));
+
+        // Single vs list URL type enforcement
+        let mut p_arr_single = make_valid_project("proj08-type1", "M5", "active");
+        p_arr_single["tasks"][0]["payload"]["portal_url"] = json!(["https://example.org/"]);
+        assert!(validate_project(&p_arr_single, Some("proj08-type1"))
+            .iter()
+            .any(|e| e.contains("portal_url")));
+
+        let mut p_str_list = make_valid_project("proj08-type2", "M5", "active");
+        p_str_list["tasks"][0]["payload"]["seed_urls"] = json!("https://example.org/");
+        assert!(validate_project(&p_str_list, Some("proj08-type2"))
+            .iter()
+            .any(|e| e.contains("seed_urls")));
+
+        // pdf_url, landing_url, and generic *_url / *_urls suffixes
+        let mut p_suffix = make_valid_project("proj08-suf", "M5", "active");
+        p_suffix["tasks"][0]["payload"]["pdf_url"] =
+            json!("http://169.254.169.254/latest/meta-data/");
+        p_suffix["tasks"][0]["payload"]["context"] = json!({
+            "nested": {
+                "landing_url": "http://127.0.0.1:8080/admin",
+                "custom_download_url": "https://raw.githubusercontent.com/a/b/main/x.csv",
+                "mirror_urls": ["http://127.0.0.1/m"]
+            }
+        });
+        let errs_suf = validate_project(&p_suffix, Some("proj08-suf"));
+        for needle in [
+            "pdf_url",
+            "landing_url",
+            "custom_download_url",
+            "mirror_urls[0]",
+        ] {
+            assert!(
+                errs_suf.iter().any(|e| e.contains(needle)),
+                "PROJ-08 must reject {needle}: {errs_suf:?}"
+            );
+        }
+
+        // PROJ-14: fail closed on all api.github.com endpoints
+        for bad_api in [
+            "https://api.github.com/repos/attacker/repo/commits/main",
+            "https://api.github.com/repos/attacker/repo/branches/main",
+            "https://api.github.com/repos/attacker/repo/tags",
+            "https://api.github.com/repos/attacker/repo/issues/1",
+            "https://api.github.com/repos/attacker/repo/pulls/1",
+            &format!("https://api.github.com/repos/attacker/repo/git/refs/heads/{COMMIT_40}"),
+            &format!("https://api.github.com/repos/attacker/repo/git/blobs/{COMMIT_40}"),
+        ] {
+            assert!(
+                validate_github_immutability(bad_api).is_some(),
+                "PROJ-14 must reject api.github.com URL: {bad_api}"
+            );
+        }
+    }
+
+    #[test]
+    fn proj10_11_12_13_hardens_ub1_trim_empty_methodology_as_of_dates_and_p1_parity() {
+        // PROJ-10: untrimmed financial_year must be rejected and still deduplicated in BudgetAssignments
+        let mut ub1 = make_valid_project("proj10-ub1", "UB1", "active");
+        ub1["tasks"][0]["payload"]["context"] = json!({
+            "union_budget": {
+                "financial_year": "2024-25",
+                "estimates_document": {"budget": "2025-26", "demand_no": 42},
+                "lines": [{"key": "a", "estimates": [{"number": "1", "name": "Secretariat"}]}]
+            }
+        });
+        let mut t2 = ub1["tasks"][0].clone();
+        t2["id"] = json!("proj10-ub1-t2");
+        t2["dataset_key"] = json!("proj10-ub1-ds2");
+        t2["payload"]["context"]["union_budget"]["financial_year"] = json!(" 2024-25 ");
+        ub1["tasks"].as_array_mut().unwrap().push(t2);
+        let errs_ub1 = validate_project(&ub1, Some("proj10-ub1"));
+        assert!(
+            errs_ub1.iter().any(|e| e.contains("financial_year")),
+            "PROJ-10 must reject padded financial_year: {errs_ub1:?}"
+        );
+        assert!(
+            errs_ub1.iter().any(|e| e.contains("repeats line key 'a'")),
+            "PROJ-10 must also detect trimmed duplicate in BudgetAssignments: {errs_ub1:?}"
+        );
+
+        // PROJ-11: empty-task (needs_data) manifests reject non-string, whitespace, or unknown methodology_code
+        let make_needs_data = |slug: &str, mc: Value| {
+            let mut p = make_valid_project(slug, "M5", "needs_data");
+            p["tasks"] = json!([]);
+            p["planned_tasks"] = json!([{
+                "title": "Collect official public expenditure dataset",
+                "type": "run_check",
+                "estimated_tokens": 50000,
+                "estimate_basis": "Single dataset collection"
+            }]);
+            p["methodology_code"] = mc;
+            p
+        };
+        let tmp = TempDir::new().unwrap();
+        for (slug, bad_mc) in [
+            ("nd-num", json!(123)),
+            ("nd-arr", json!(["M5"])),
+            ("nd-bogus", json!("BOGUS")),
+            ("nd-space", json!("   ")),
+        ] {
+            let p = make_needs_data(slug, bad_mc);
+            assert!(
+                validate_project(&p, Some(slug))
+                    .iter()
+                    .any(|e| e.contains("methodology_code")),
+                "PROJ-11 validate_project must reject {slug}"
+            );
+            fs::write(tmp.path().join(format!("{slug}.json")), p.to_string()).unwrap();
+        }
+        assert!(
+            list_project_headers(tmp.path()).is_empty(),
+            "PROJ-11 catalog headers must reject invalid methodology_code on empty-task manifests"
+        );
+        // Valid empty-task manifests (null, "", or known methodology_code) remain accepted and cache-fresh.
+        let tmp_ok = TempDir::new().unwrap();
+        for (slug, ok_mc) in [
+            ("nd-null", Value::Null),
+            ("nd-empty", json!("")),
+            ("nd-known", json!("M5")),
+        ] {
+            let p = make_needs_data(slug, ok_mc);
+            let ok_errs = validate_project(&p, Some(slug));
+            assert!(
+                ok_errs.is_empty(),
+                "Valid needs_data manifest {slug} must pass: {ok_errs:?}"
+            );
+            fs::write(tmp_ok.path().join(format!("{slug}.json")), p.to_string()).unwrap();
+        }
+        write_catalog_index(tmp_ok.path()).unwrap();
+        let paths = try_project_paths(tmp_ok.path()).unwrap();
+        assert!(catalog::try_load_fresh_catalog_index(tmp_ok.path(), &paths).is_some());
+
+        // PROJ-12: payload.as_of_date and sovereign_lies.as_of_date validation + cutoff enforcement
+        let mut p8: Value = serde_json::from_str(
+            &fs::read_to_string(repo_projects_dir().join("sovereign-lies.json")).unwrap(),
+        )
+        .unwrap();
+        p8["tasks"].as_array_mut().unwrap().truncate(1);
+
+        let mut p8_bad_spec = p8.clone();
+        p8_bad_spec["tasks"][0]["payload"]["context"]["sovereign_lies"]["as_of_date"] =
+            json!("2026-02-31");
+        assert!(validate_project(&p8_bad_spec, Some("sovereign-lies"))
+            .iter()
+            .any(|e| e.contains("sovereign_lies.as_of_date")));
+
+        let mut p8_bad_pl = p8.clone();
+        p8_bad_pl["tasks"][0]["payload"]["as_of_date"] = json!("bad-date");
+        assert!(validate_project(&p8_bad_pl, Some("sovereign-lies"))
+            .iter()
+            .any(|e| e.contains("payload.as_of_date")));
+
+        let mut p8_early_pl = p8.clone();
+        p8_early_pl["tasks"][0]["payload"]["as_of_date"] = json!("2020-01-01");
+        let errs_early = validate_project(&p8_early_pl, Some("sovereign-lies"));
+        assert!(
+            errs_early
+                .iter()
+                .any(|e| e.contains("payload.as_of_date must match payload.context.as_of_date")),
+            "{errs_early:?}"
+        );
+        assert!(
+            errs_early
+                .iter()
+                .any(|e| e.contains("walkback_date") && e.contains("as_of_date")),
+            "{errs_early:?}"
+        );
+
+        let mut p8_early_spec = p8.clone();
+        p8_early_spec["tasks"][0]["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("as_of_date");
+        p8_early_spec["tasks"][0]["payload"]["context"]
+            .as_object_mut()
+            .unwrap()
+            .remove("as_of_date");
+        p8_early_spec["tasks"][0]["payload"]["context"]["sovereign_lies"]["as_of_date"] =
+            json!("2020-01-01");
+        assert!(validate_project(&p8_early_spec, Some("sovereign-lies"))
+            .iter()
+            .any(|e| e.contains("walkback_date") && e.contains("as_of_date")));
+
+        // PROJ-13: P1 engine parity (missing/empty budget_lines, invalid unit, negative ref, secondary doc without secondary_url)
+        let p1_no_ctx = make_valid_project("proj13-no-ctx", "P1", "active");
+        assert!(validate_project(&p1_no_ctx, Some("proj13-no-ctx"))
+            .iter()
+            .any(|e| e.contains("budget_lines")));
+
+        let mut p1_empty = make_valid_project("proj13-empty", "P1", "active");
+        p1_empty["tasks"][0]["payload"]["context"] = json!({"budget_lines": []});
+        assert!(validate_project(&p1_empty, Some("proj13-empty"))
+            .iter()
+            .any(|e| e.contains("budget_lines")));
+
+        let mut p1_unit = make_valid_project("proj13-unit", "P1", "active");
+        p1_unit["tasks"][0]["payload"]["context"] = json!({
+            "budget_lines": [{
+                "key": "head-a",
+                "unit": "crores",
+                "page": 1,
+                "pattern": "^2055 Police",
+                "values": {"be": 0, "re": 1}
+            }]
+        });
+        assert!(validate_project(&p1_unit, Some("proj13-unit"))
+            .iter()
+            .any(|e| e.contains(".unit")));
+
+        let mut p1_neg_ref = make_valid_project("proj13-neg", "P1", "active");
+        p1_neg_ref["tasks"][0]["payload"]["context"] = json!({
+            "budget_lines": [{
+                "key": "head-a",
+                "unit": "crore",
+                "page": 1,
+                "pattern": "^2055 Police",
+                "values": {"be": 0, "re": 1},
+                "references": {"be": {"value": -50.0}}
+            }]
+        });
+        assert!(validate_project(&p1_neg_ref, Some("proj13-neg"))
+            .iter()
+            .any(|e| e.contains("references.be.value")));
+
+        let mut p1_sec = make_valid_project("proj13-sec", "P1", "active");
+        p1_sec["tasks"][0]["payload"]["context"] = json!({
+            "budget_lines": [{
+                "key": "head-a",
+                "parts": [{
+                    "page": 1,
+                    "document": "secondary",
+                    "pattern": "^2055 Police",
+                    "values": {"be": 0, "re": 1}
+                }]
+            }]
+        });
+        assert!(validate_project(&p1_sec, Some("proj13-sec"))
+            .iter()
+            .any(|e| e.contains("secondary_url")));
+        p1_sec["tasks"][0]["payload"]["secondary_url"] = json!(format!(
+            "https://raw.githubusercontent.com/org/repo/{COMMIT_40}/data/sec.pdf"
+        ));
+        p1_sec["tasks"][0]["payload"]["secondary_expected_sha256"] = json!(SHA_B);
+        assert!(
+            validate_project(&p1_sec, Some("proj13-sec")).is_empty(),
+            "P1 secondary document with secondary_url and digest should pass"
+        );
     }
 }

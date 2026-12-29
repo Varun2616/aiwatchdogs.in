@@ -283,7 +283,26 @@ fn needs_exact_crore(a_val: f64, b_val: f64, diff_inr: Option<f64>) -> bool {
 }
 
 fn fmt_exact_crore(val: f64) -> String {
-    format!("₹{} crore", fmt_num_f64(val, 2))
+    let num_s = fmt_num_f64(val, 2);
+    if num_s.is_empty() {
+        String::new()
+    } else {
+        format!("₹{num_s} crore")
+    }
+}
+
+fn fmt_p1_crore(val: f64, exact: bool) -> String {
+    if !val.is_finite() || val < 0.0 {
+        return String::new();
+    }
+    if val < 1.0 {
+        return fmt_inr_f64(val * 1e7);
+    }
+    if exact {
+        fmt_exact_crore(val)
+    } else {
+        fmt_crore_f64(val)
+    }
 }
 
 fn adds_up(a_val: f64, b_val: f64, diff_inr: f64, exact_precision: bool) -> bool {
@@ -378,6 +397,73 @@ fn has_static_context_reference(finding: &Value, figures: &[&str]) -> bool {
     })
 }
 
+struct StaticRefStatus {
+    any: bool,
+    only_b: bool,
+}
+
+fn static_ref_status(finding: &Value, a_name: &str, b_name: &str) -> StaticRefStatus {
+    let mut a_static = false;
+    let mut b_static = false;
+    let mut has_per_figure_info = false;
+    let mut metrics_coarse = false;
+    let mut unscoped_citation_static = false;
+
+    if let Some(m) = metrics(finding) {
+        if m.get("verification_basis")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim() == "static_context_reference")
+            || m.get("pdf_verified_all_figures").and_then(Value::as_bool) == Some(false)
+        {
+            metrics_coarse = true;
+        }
+        if let Some(arr) = m.get("static_reference_figures").and_then(Value::as_array) {
+            let figs: Vec<&str> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().strip_prefix("reference:").unwrap_or(s.trim()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !figs.is_empty() {
+                has_per_figure_info = true;
+                if figs.contains(&a_name) {
+                    a_static = true;
+                }
+                if figs.contains(&b_name) {
+                    b_static = true;
+                }
+            }
+        }
+    }
+
+    if let Some(cites) = finding.get("citations").and_then(Value::as_array) {
+        for c in cites {
+            if !citation_is_static_ref(c) {
+                continue;
+            }
+            match c.get("role").and_then(Value::as_str).map(str::trim) {
+                Some(r) if !r.is_empty() => {
+                    let fig = r.strip_prefix("reference:").unwrap_or(r);
+                    has_per_figure_info = true;
+                    if fig == a_name {
+                        a_static = true;
+                    }
+                    if fig == b_name {
+                        b_static = true;
+                    }
+                }
+                _ => {
+                    unscoped_citation_static = true;
+                }
+            }
+        }
+    }
+
+    let any = a_static || b_static || metrics_coarse || unscoped_citation_static;
+    let only_b = has_per_figure_info && !unscoped_citation_static && !a_static && b_static;
+    StaticRefStatus { any, only_b }
+}
+
 fn render_equal(
     finding: &Value,
     entity: &str,
@@ -422,7 +508,10 @@ fn render_equal(
         let be = amount_opt(m.get("be"));
         if text_val(m.get("unit")).eq_ignore_ascii_case("crore") {
             if let Some(be_v) = be.filter(|&v| v > 0.0) {
-                brief.push_str(&format!(" Both stand at {}.", fmt_crore_f64(be_v)));
+                let be_text = fmt_p1_crore(be_v, false);
+                if !be_text.is_empty() {
+                    brief.push_str(&format!(" Both stand at {be_text}."));
+                }
             }
         }
     }
@@ -514,6 +603,9 @@ pub fn render(finding: &Value) -> (String, String) {
     }
     let up = pct > 0.0;
     let pct_text = fmt_pct_f64(pct);
+    if pct_text.is_empty() || pct_text == "0%" {
+        return (String::new(), String::new());
+    }
     let above = if up { "above" } else { "below" };
 
     let unit = text_val(m.get("unit")).to_ascii_lowercase();
@@ -524,7 +616,7 @@ pub fn render(finding: &Value) -> (String, String) {
             gap_inr = Some(expected);
         }
     }
-    let figures = exact.is_some()
+    let mut figures = exact.is_some()
         && unit == "crore"
         && a_val.is_some_and(|v| v != 0.0)
         && b_val.is_some_and(|v| v != 0.0);
@@ -542,18 +634,15 @@ pub fn render(finding: &Value) -> (String, String) {
     let diff = gap_inr.map(fmt_inr_f64).unwrap_or_default();
     let (a_text, b_text) = if figures {
         match (a_val, b_val) {
-            (Some(a), Some(b)) => {
-                if exact_crore {
-                    (fmt_exact_crore(a), fmt_exact_crore(b))
-                } else {
-                    (fmt_crore_f64(a), fmt_crore_f64(b))
-                }
-            }
+            (Some(a), Some(b)) => (fmt_p1_crore(a, exact_crore), fmt_p1_crore(b, exact_crore)),
             _ => (String::new(), String::new()),
         }
     } else {
         (String::new(), String::new())
     };
+    if figures && (a_text.is_empty() || b_text.is_empty() || a_text == b_text) {
+        figures = false;
+    }
 
     let budget = join_parts(&[kind, "budget"]);
     let spending = join_parts(&[kind, "spending"]);
@@ -575,7 +664,7 @@ pub fn render(finding: &Value) -> (String, String) {
     } else {
         format!(", a difference of {diff}")
     };
-    let static_ref = has_static_context_reference(finding, &[a_name, b_name]);
+    let static_ref = static_ref_status(finding, a_name, b_name);
 
     if (a_name, b_name) == ("re", "be") && other == year {
         let moved = if up { "up" } else { "down" };
@@ -590,7 +679,7 @@ pub fn render(finding: &Value) -> (String, String) {
             &format!("{year_budget} revised {moved} {pct_text}"),
             "",
         );
-        let brief = if static_ref {
+        let brief = if static_ref.any {
             if figures {
                 format!(
                     "For {named_ent}, the {year_budget} compares {b_text} against {a_text}{tail} using an unverified static reference (PDF not parsed for all figures)."
@@ -634,19 +723,29 @@ pub fn render(finding: &Value) -> (String, String) {
         } else {
             format!(" {in_year}")
         };
-        let brief = if static_ref {
+        let brief = if static_ref.any {
             if figures {
                 let tail = if diff.is_empty() {
                     String::new()
                 } else {
                     format!(", {diff} {}", if up { "more" } else { "less" })
                 };
+                if static_ref.only_b {
+                    format!(
+                        "{paper_src} show actual {spending} of {a_text} for {named_ent}{in_y_sp}, vs an unverified static-reference {budget} of {b_text} (PDF not parsed for that figure){tail}."
+                    )
+                } else {
+                    format!(
+                        "For {named_ent}{in_y_sp}, actual {spending} of {a_text} is compared against a {budget} of {b_text} using an unverified static-reference figure (PDF not parsed for all figures){tail}."
+                    )
+                }
+            } else if static_ref.only_b {
                 format!(
-                    "{paper_src} show actual {spending} of {a_text} for {named_ent}{in_y_sp}, vs an unverified static-reference {budget} of {b_text} (PDF not parsed for that figure){tail}."
+                    "{paper_src} show actual {spending} for {named_ent}{in_y_sp} was {pct_text} {above} an unverified static-reference budget estimate (PDF not parsed for that figure){gap}."
                 )
             } else {
                 format!(
-                    "{paper_src} show actual {spending} for {named_ent}{in_y_sp} was {pct_text} {above} an unverified static-reference budget estimate (PDF not parsed for that figure){gap}."
+                    "For {named_ent}{in_y_sp}, actual {spending} is compared as {pct_text} {above} the budget estimate using an unverified static-reference figure (PDF not parsed for all figures){gap}."
                 )
             }
         } else if figures {
@@ -745,14 +844,24 @@ pub fn render(finding: &Value) -> (String, String) {
         &format!("{year_budget} {pct_text} {above} {base_head}"),
         &format!("{year_budget} {pct_text} {above} {base_tight}"),
     );
-    let brief = if static_ref {
+    let brief = if static_ref.any {
         if figures {
+            if static_ref.only_b {
+                format!(
+                    "{paper_src} list {a_text} for the {year_budget} of {named_ent}, vs an unverified static reference of {b_text} (PDF not parsed for that figure){gap}."
+                )
+            } else {
+                format!(
+                    "For {named_ent}, the {year_budget} of {a_text} is compared against {b_text} using an unverified static reference (PDF not parsed for all figures){gap}."
+                )
+            }
+        } else if static_ref.only_b {
             format!(
-                "{paper_src} list {a_text} for the {year_budget} of {named_ent}, vs an unverified static reference of {b_text} (PDF not parsed for that figure){gap}."
+                "{paper_src} show the {year_budget} for {named_ent} {pct_text} {above} an unverified static-reference figure (PDF not parsed for that figure){gap}."
             )
         } else {
             format!(
-                "{paper_src} show the {year_budget} for {named_ent} {pct_text} {above} an unverified static-reference figure (PDF not parsed for that figure){gap}."
+                "For {named_ent}, the {year_budget} is compared as {pct_text} {above} {base_brief} using an unverified static reference (PDF not parsed for all figures){gap}."
             )
         }
     } else if figures {
@@ -915,5 +1024,151 @@ mod tests {
             }
         });
         assert_eq!(render(&equal_forbidden), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn plain06_and_plain07_p1_sub_crore_zero_pct_and_static_ref_provenance() {
+        // PLAIN-06: sub-1 crore values format in lakh/rupees instead of collapsing to "₹0 crore"
+        let sub_crore = json!({
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "P1-RE-VS-BE>10%",
+            "monetary_exposure_inr": 60_000.0,
+            "anomaly_metrics": {
+                "compare": "re_vs_be",
+                "be": 0.01,
+                "re": 0.004,
+                "unit": "crore",
+                "pct_difference": -60.0
+            }
+        });
+        let (h_sub, b_sub) = render(&sub_crore);
+        assert!(h_sub.contains("60%"), "h_sub={h_sub:?}");
+        assert!(
+            !b_sub.contains("₹0 crore"),
+            "PLAIN-06 emitted ₹0 crore: {b_sub:?}"
+        );
+        assert!(b_sub.contains("₹1 lakh"), "b_sub={b_sub:?}");
+        assert!(b_sub.contains("₹40,000"), "b_sub={b_sub:?}");
+        assert!(b_sub.contains("₹60,000"), "b_sub={b_sub:?}");
+
+        // PLAIN-06: sub-0.05% deltas must not render as "0%"
+        let tiny_pct = json!({
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "P1-RE-VS-BE>10%",
+            "anomaly_metrics": {
+                "compare": "re_vs_be",
+                "be": 100.0,
+                "re": 100.004,
+                "unit": "crore",
+                "pct_difference": 0.004
+            }
+        });
+        assert_eq!(render(&tiny_pct), (String::new(), String::new()));
+
+        // PLAIN-06: P1-RE-EQUALS-BE with < 0.005 crore renders in rupees, not "₹0 crore"
+        let eq_small = json!({
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "P1-RE-EQUALS-BE",
+            "anomaly_metrics": {
+                "be": 0.004,
+                "re": 0.004,
+                "unit": "crore"
+            }
+        });
+        let (_, b_eq) = render(&eq_small);
+        assert!(
+            !b_eq.contains("₹0 crore"),
+            "PLAIN-06 equal emitted ₹0 crore: {b_eq:?}"
+        );
+        assert!(b_eq.contains("₹40,000"), "b_eq={b_eq:?}");
+
+        // PLAIN-07: when a_name ("actual") is static, never claim PDF showed actual and b_name was static
+        let a_static_actual = json!({
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2023-24",
+            "rule_triggered": "P1-ACTUAL-VS-BE_OF_ACTUAL_YEAR>10%",
+            "monetary_exposure_inr": 250_000_000.0,
+            "anomaly_metrics": {
+                "compare": "actual_vs_be_of_actual_year",
+                "actual": 125.0,
+                "be_of_actual_year": 100.0,
+                "unit": "crore",
+                "pct_difference": 25.0,
+                "verification_basis": "static_context_reference",
+                "pdf_verified_all_figures": false,
+                "static_reference_figures": ["actual"]
+            }
+        });
+        let (_, b_a_stat) = render(&a_static_actual);
+        assert!(
+            !b_a_stat.contains("Goa budget papers show actual spending of ₹125 crore"),
+            "PLAIN-07 inverted provenance: {b_a_stat:?}"
+        );
+        assert!(
+            b_a_stat.contains("PDF not parsed for all figures"),
+            "PLAIN-07 expected neutral wording: {b_a_stat:?}"
+        );
+
+        // PLAIN-07: when a_name ("be") is static in be_vs_actual, never claim PDF listed be
+        let a_static_be = json!({
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2024-25",
+            "rule_triggered": "P1-BE-VS-ACTUAL>10%",
+            "monetary_exposure_inr": 250_000_000.0,
+            "anomaly_metrics": {
+                "compare": "be_vs_actual",
+                "be": 125.0,
+                "actual": 100.0,
+                "unit": "crore",
+                "pct_difference": 25.0,
+                "verification_basis": "static_context_reference",
+                "pdf_verified_all_figures": false,
+                "static_reference_figures": ["be"]
+            }
+        });
+        let (_, b_be_stat) = render(&a_static_be);
+        assert!(
+            !b_be_stat.contains("Goa budget papers list ₹125 crore"),
+            "PLAIN-07 inverted be provenance: {b_be_stat:?}"
+        );
+        assert!(
+            b_be_stat.contains("PDF not parsed for all figures"),
+            "b_be_stat={b_be_stat:?}"
+        );
+
+        // PLAIN-07: coarse static_context_reference without per-figure array also uses neutral wording
+        let coarse_static = json!({
+            "entity_name": "Goa Police",
+            "jurisdiction": "State:Goa",
+            "fiscal_year": "FY2023-24",
+            "rule_triggered": "P1-ACTUAL-VS-BE_OF_ACTUAL_YEAR>10%",
+            "monetary_exposure_inr": 250_000_000.0,
+            "anomaly_metrics": {
+                "compare": "actual_vs_be_of_actual_year",
+                "actual": 125.0,
+                "be_of_actual_year": 100.0,
+                "unit": "crore",
+                "pct_difference": 25.0,
+                "verification_basis": "static_context_reference",
+                "pdf_verified_all_figures": false
+            }
+        });
+        let (_, b_coarse) = render(&coarse_static);
+        assert!(
+            !b_coarse.contains("Goa budget papers show actual spending"),
+            "PLAIN-07 coarse static guessed provenance: {b_coarse:?}"
+        );
+        assert!(
+            b_coarse.contains("PDF not parsed for all figures"),
+            "b_coarse={b_coarse:?}"
+        );
     }
 }

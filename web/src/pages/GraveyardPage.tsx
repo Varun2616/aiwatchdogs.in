@@ -267,6 +267,9 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
             aria-label="Filter the graveyard by project"
           >
             <option value="">All projects</option>
+            {project && !projects.some((p) => p.slug === project) && (
+              <option value={project}>{shortProject(project, project)}</option>
+            )}
             {projects.map((p) => (
               <option key={p.slug} value={p.slug}>
                 {shortProject(p.title, p.slug)}
@@ -289,13 +292,28 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
               </option>
             ))}
           </select>
+          {filtered && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => {
+                setCause('');
+                setProject('');
+                syncGraveyardUrl('', '');
+              }}
+            >
+              Clear filters
+            </button>
+          )}
         </div>
       </header>
 
       <p className="pulse-count" aria-live="polite">
         {loading
           ? 'Loading…'
-          : `${total.toLocaleString('en-IN')} retired lead${total === 1 ? '' : 's'}${filtered ? ' match' : ''}`}
+          : error
+            ? 'Results unavailable'
+            : `${total.toLocaleString('en-IN')} retired lead${total === 1 ? '' : 's'}${filtered ? ' match' : ''}`}
       </p>
 
       {error && (

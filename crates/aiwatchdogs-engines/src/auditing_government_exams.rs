@@ -243,9 +243,15 @@ static LIST_ITEM_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PAREN_CONTENT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\(\[]([^\(\)\[\]]{2,60})[\)\]]").expect("valid static regex"));
 
-static EXAM_SUBJECT_ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
+static EXAM_NOUN_ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:examination|exam|exams|recruitment|notification|advertisement|test|selection\s+process|vacanc(?:y|ies)|stands?\s+(?:withdrawn|cancelled|canceled|postponed|deferred|rescheduled)|(?:is|was|has\s+been|be|hereby)\s+(?:hereby\s+)?(?:withdrawn|cancelled|canceled|postponed|deferred|rescheduled))\b",
+        r"(?i)\b(?:examinations?|exams?|recruitment|notification|advertisement|tests?|selection\s+process|vacanc(?:y|ies))\b",
+    )
+    .expect("valid static regex")
+});
+static EXAM_DISRUPTION_VERB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:stands?\s+(?:withdrawn|cancelled|canceled|postponed|deferred|rescheduled)|(?:is|was|has\s+been|be|hereby)\s+(?:hereby\s+)?(?:withdrawn|cancelled|canceled|postponed|deferred|rescheduled))\b",
     )
     .expect("valid static regex")
 });
@@ -596,6 +602,29 @@ const GENERIC_EXAM_STOPWORDS: &[&str] = &[
     "flawlessly",
     "regular",
     "basis",
+    "entire",
+    "whole",
+    "full",
+    "held",
+    "due",
+    "unavoidable",
+    "circumstances",
+    "integrity",
+    "sanctity",
+    "compromised",
+    "leak",
+    "leaked",
+    "technical",
+    "glitch",
+    "glitches",
+    "unfair",
+    "means",
+    "total",
+    "appeared",
+    "registered",
+    "enrolled",
+    "shortlisted",
+    "qualified",
     "of",
     "in",
     "to",
@@ -689,8 +718,12 @@ fn split_into_clauses(raw_text: &str) -> Vec<String> {
                         .unwrap_or("")
                         .trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
                     let last_low = last_tok.to_ascii_lowercase();
+                    let is_list_num = last_tok.len() <= 2
+                        && !last_tok.is_empty()
+                        && last_tok.chars().all(|c| c.is_ascii_digit())
+                        && before.trim() == last_tok;
                     let is_abbrev = last_tok.len() <= 1
-                        || last_tok.chars().all(|c| c.is_ascii_digit())
+                        || is_list_num
                         || NO_SPLIT_ABBREVS.contains(&last_low.as_str())
                         || (last_tok.len() <= 3 && last_tok.contains('.'));
                     if !is_abbrev && before.trim().len() >= 10 {
@@ -966,7 +999,24 @@ impl ExamScopeAnchors {
         }
     }
 
-    fn unit_mentions_target(&self, norm_u: &str) -> bool {
+    fn is_known_or_generic_token(&self, low_tok: &str) -> bool {
+        if is_generic_exam_word(low_tok) {
+            return true;
+        }
+        if self.all_target_words.iter().any(|w| w == low_tok)
+            || self.authority_words.iter().any(|w| w == low_tok)
+        {
+            return true;
+        }
+        low_tok.contains('-')
+            && low_tok.split('-').all(|sub| {
+                is_generic_exam_word(sub)
+                    || self.all_target_words.iter().any(|w| w == sub)
+                    || self.authority_words.iter().any(|w| w == sub)
+            })
+    }
+
+    fn unit_mentions_target(&self, raw_u: &str, norm_u: &str) -> bool {
         let clause_stages = detect_exam_stages(norm_u);
         if stages_conflict(&self.target_stages, &clause_stages) {
             return false;
@@ -996,47 +1046,161 @@ impl ExamScopeAnchors {
         self.distinctive_outcome_tokens
             .iter()
             .any(|t| match_token_in_norm(t, norm_u).is_some())
-            && !self.unit_names_other_exam(norm_u)
+            && !self.unit_names_other_exam(raw_u, norm_u)
     }
 
-    fn unit_names_other_exam(&self, norm_u: &str) -> bool {
+    fn unit_names_other_exam(&self, raw_u: &str, norm_u: &str) -> bool {
+        const NP_BOUNDARY_WORDS: &[&str] = &[
+            "the",
+            "this",
+            "that",
+            "these",
+            "those",
+            "a",
+            "an",
+            "such",
+            "its",
+            "their",
+            "our",
+            "for",
+            "of",
+            "in",
+            "on",
+            "at",
+            "to",
+            "by",
+            "from",
+            "with",
+            "during",
+            "after",
+            "before",
+            "regarding",
+            "about",
+            "due",
+            "under",
+            "into",
+            "across",
+            "among",
+            "between",
+            "through",
+            "against",
+            "without",
+            "upon",
+            "via",
+            "was",
+            "were",
+            "is",
+            "are",
+            "be",
+            "been",
+            "has",
+            "have",
+            "had",
+            "appeared",
+            "registered",
+            "enrolled",
+            "shortlisted",
+            "qualified",
+            "conducted",
+            "held",
+            "scheduled",
+            "cancelled",
+            "canceled",
+            "postponed",
+            "rescheduled",
+            "withdrawn",
+            "delayed",
+            "separately",
+            "meanwhile",
+            "however",
+            "accordingly",
+            "therefore",
+            "consequently",
+            "further",
+            "furthermore",
+            "additionally",
+            "subsequently",
+        ];
+
         let clause_stages = detect_exam_stages(norm_u);
         if stages_conflict(&self.target_stages, &clause_stages) {
             return true;
         }
-        for m in EXAM_SUBJECT_ANCHOR_RE.find_iter(norm_u) {
-            let before = &norm_u[..m.start()];
-            let window: Vec<&str> = before
-                .rsplit([':', ';', ',', '(', ')', '.'])
-                .next()
-                .unwrap_or(before)
+
+        // Detect ALL-CAPS notices so capitalized generic prose is not misclassified as proper nouns.
+        let (alpha_words, all_upper_words) =
+            raw_u
                 .split_whitespace()
-                .rev()
-                .take(6)
-                .collect();
-            for raw_tok in window {
-                let tok = raw_tok.trim_matches(|c: char| !(c.is_alphanumeric() || c == '-'));
-                if is_generic_exam_word(tok) {
-                    continue;
+                .fold((0usize, 0usize), |(a, u), tok| {
+                    let cleaned = tok.trim_matches(|c: char| !c.is_alphabetic());
+                    if cleaned.chars().count() >= 2 && cleaned.chars().all(|c| c.is_alphabetic()) {
+                        let is_upper = cleaned.chars().all(|c| !c.is_lowercase());
+                        (a + 1, u + usize::from(is_upper))
+                    } else {
+                        (a, u)
+                    }
+                });
+        let is_all_caps_unit = alpha_words >= 4 && all_upper_words * 10 >= alpha_words * 7;
+
+        let is_other_exam_token = |raw_tok: &str| -> bool {
+            let cleaned = raw_tok.trim_matches(|c: char| !(c.is_alphanumeric() || c == '-'));
+            if cleaned.chars().count() < 2 || !cleaned.chars().any(|c| c.is_alphabetic()) {
+                return false;
+            }
+            let low = cleaned.to_ascii_lowercase();
+            if self.is_known_or_generic_token(&low) {
+                return false;
+            }
+            if is_all_caps_unit {
+                return true;
+            }
+            // In mixed-case prose, require capitalized proper noun or uppercase acronym (including hyphenated subparts).
+            cleaned
+                .split('-')
+                .any(|sub| sub.chars().next().is_some_and(|c| c.is_uppercase()))
+        };
+
+        let scan_modifier_window = |before: &str| -> bool {
+            let clause_tail = before.rsplit([':', ';', '.']).next().unwrap_or(before);
+            let mut inspected = 0usize;
+            for raw_tok in clause_tail.split_whitespace().rev() {
+                let cleaned = raw_tok.trim_matches(|c: char| !(c.is_alphanumeric() || c == '-'));
+                let low = cleaned.to_ascii_lowercase();
+                if NP_BOUNDARY_WORDS.contains(&low.as_str()) {
+                    break;
                 }
-                if self.all_target_words.iter().any(|w| w == tok)
-                    || self.authority_words.iter().any(|w| w == tok)
-                {
-                    continue;
+                if is_other_exam_token(raw_tok) {
+                    return true;
                 }
-                // Check hyphen subparts against target/authority words
-                if tok.contains('-')
-                    && tok.split('-').all(|sub| {
-                        is_generic_exam_word(sub)
-                            || self.all_target_words.iter().any(|w| w == sub)
-                            || self.authority_words.iter().any(|w| w == sub)
-                    })
-                {
-                    continue;
+                inspected += 1;
+                if inspected >= 6 {
+                    break;
                 }
+            }
+            false
+        };
+
+        // 1. Check proper-noun/acronym modifiers directly preceding an exam noun.
+        for m in EXAM_NOUN_ANCHOR_RE.find_iter(raw_u) {
+            if scan_modifier_window(&raw_u[..m.start()]) {
                 return true;
             }
         }
+
+        // 2. Check subject phrases preceding a disruption verb ONLY when no anaphoric exam noun
+        //    already appeared in the subject (e.g. "CSIR-NET 2024 is hereby cancelled", while keeping
+        //    "The examination held on 18 June 2024 is hereby cancelled").
+        for m in EXAM_DISRUPTION_VERB_RE.find_iter(raw_u) {
+            let before = &raw_u[..m.start()];
+            let clause_tail = before.rsplit([':', ';', '.']).next().unwrap_or(before);
+            if EXAM_NOUN_ANCHOR_RE.is_match(clause_tail) {
+                continue;
+            }
+            if scan_modifier_window(clause_tail) {
+                return true;
+            }
+        }
+
         false
     }
 }
@@ -1118,9 +1282,10 @@ fn scope_text_for_exam(
     }
 
     let norms: Vec<String> = all_units.iter().map(|u| norm_search(u)).collect();
-    let target_flags: Vec<bool> = norms
+    let target_flags: Vec<bool> = all_units
         .iter()
-        .map(|n| anchors.unit_mentions_target(n))
+        .zip(norms.iter())
+        .map(|(u, n)| anchors.unit_mentions_target(u, n))
         .collect();
 
     if !target_flags.iter().any(|&f| f) {
@@ -1141,7 +1306,7 @@ fn scope_text_for_exam(
             scoped.push(unit.as_str());
         } else {
             let starts_list = LIST_ITEM_PREFIX_RE.is_match(norms[i].trim_start());
-            if starts_list || anchors.unit_names_other_exam(&norms[i]) {
+            if starts_list || anchors.unit_names_other_exam(unit, &norms[i]) {
                 in_target_scope = false;
             } else if in_target_scope {
                 scoped.push(unit.as_str());
@@ -2268,8 +2433,16 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .and_then(|v| v.as_object())
         .unwrap_or(&empty_map);
 
-    let as_of_dt =
-        parse_iso_date(ctx.get("as_of_date")).or_else(|| parse_iso_date(spec.get("as_of_date")));
+    let as_of_raw = ctx
+        .get("as_of_date")
+        .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty()))
+        .or_else(|| {
+            spec.get("as_of_date")
+                .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty()))
+        });
+    let as_of_dt = as_of_raw
+        .and_then(Value::as_str)
+        .and_then(aiwatchdogs_core::reporting::parse_reporting_date);
     let as_of_iso = as_of_dt.map(|d| d.format("%Y-%m-%d").to_string());
 
     let mut meta = Map::new();
@@ -2302,6 +2475,20 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             _ => format!("P9 unevaluable ({label}): artifact SHA-256 verification failed."),
         };
         return Ok(make_unevaluable(meta, reason, msg, &safe_case_key));
+    }
+
+    if as_of_raw.is_some() && as_of_dt.is_none() {
+        let label = if safe_case_key.is_empty() {
+            "unknown"
+        } else {
+            &safe_case_key
+        };
+        return Ok(make_unevaluable(
+            meta,
+            "invalid_as_of_date",
+            format!("P9 unevaluable ({label}): invalid as_of_date reporting cutoff."),
+            &safe_case_key,
+        ));
     }
 
     let expected_sha =
@@ -2463,27 +2650,6 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             ),
             &case_key,
         ));
-    }
-    if matches!(
-        disruption_type.as_str(),
-        "postponed" | "rescheduled" | "delayed"
-    ) && event_dt >= sched_dt
-    {
-        if let Some(d) = delay_days_early.filter(|&d| d > 0) {
-            let derived_delay = (event_dt - sched_dt).num_days();
-            if (d - derived_delay).abs() > 30 {
-                meta.insert("claimed_delay_days".into(), json!(d));
-                meta.insert("derived_delay_days".into(), json!(derived_delay));
-                return Ok(make_unevaluable(
-                    meta,
-                    "delay_days_date_mismatch",
-                    format!(
-                        "P9 unevaluable ({safe_case_key}): explicit delay_days ({d}) materially diverges from (actual_or_event_date - scheduled_date) = {derived_delay} days."
-                    ),
-                    &safe_case_key,
-                ));
-            }
-        }
     }
 
     let (schedule_tokens, schedule_tokens_exceeded, schedule_tokens_invalid) =
@@ -3227,6 +3393,42 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         ));
     }
 
+    // Re-enforce D-10 temporal cutoff guard whenever documentary cross-check reclassifies a
+    // delayed/postponed/rescheduled task into a cancellation or partial-reexam category.
+    if explicit_notice_dt.is_none()
+        && matches!(
+            resolved_disruption_type,
+            "partial_reexam_or_glitch" | "cancelled_after_conduct" | "cancelled_before_conduct"
+        )
+        && event_dt > effective_as_of
+    {
+        meta.insert(
+            "actual_or_event_date".into(),
+            json!(event_dt.format("%Y-%m-%d").to_string()),
+        );
+        return Ok(make_unevaluable(
+            meta,
+            "notice_date_after_as_of_date",
+            format!(
+                "P9 unevaluable ({safe_case_key}): {resolved_disruption_type} actual_or_event_date ({}) is after audit as_of_date ({}) with no prior notice_date.",
+                event_dt.format("%Y-%m-%d"),
+                effective_as_of.format("%Y-%m-%d"),
+            ),
+            &safe_case_key,
+        ));
+    }
+    if resolved_disruption_type == "cancelled_after_conduct" && conduct_dt > effective_as_of {
+        return Ok(make_unevaluable(
+            meta,
+            "conduct_date_after_as_of_date",
+            format!(
+                "P9 unevaluable ({safe_case_key}): conduct_date ({conduct_date_iso}) is after audit as_of_date ({}).",
+                effective_as_of.format("%Y-%m-%d"),
+            ),
+            &safe_case_key,
+        ));
+    }
+
     let (flagged, rule_triggered, signal_category, triggered_rules, severity) =
         evaluate_exam_disruption_rule(
             &declared_disruption_type,
@@ -3254,9 +3456,12 @@ pub fn run_p9(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
 
     if !flagged {
         let cleared_summary = clean_exam_str(
-            &match &outcome_publication_date_iso {
-                Some(pub_iso) if pub_iso != &conduct_date_iso => format!(
+            &match (outcome_publication_dt, outcome_publication_date_iso.as_deref()) {
+                (Some(pub_dt), Some(pub_iso)) if pub_dt > conduct_dt => format!(
                     "P9 cleared ({safe_case_key}, flawless_conduct): {exam_name} ({cycle_or_stage}; {jurisdiction}) — scheduled for {scheduled_date_iso} ({schedule_document_ref}) and confirmed conducted on {conduct_date_iso} (post-conduct notice dated {pub_iso}, {outcome_document_ref}): {outcome_summary}"
+                ),
+                (Some(pub_dt), Some(pub_iso)) if pub_dt < conduct_dt => format!(
+                    "P9 cleared ({safe_case_key}, flawless_conduct): {exam_name} ({cycle_or_stage}; {jurisdiction}) — scheduled for {scheduled_date_iso} ({schedule_document_ref}) and confirmed conducted on {conduct_date_iso} (notice dated {pub_iso}, {outcome_document_ref}): {outcome_summary}"
                 ),
                 _ => format!(
                     "P9 cleared ({safe_case_key}, flawless_conduct): {exam_name} ({cycle_or_stage}; {jurisdiction}) — scheduled for {scheduled_date_iso} ({schedule_document_ref}) and confirmed conducted as scheduled on {conduct_date_iso} ({outcome_document_ref}): {outcome_summary}"
@@ -5012,9 +5217,14 @@ mod tests {
             "outcome_evidence_tokens".into(),
             json!(["UGC-NET", "29.05.2026"]),
         );
+        let recs_div = vec![page_rec(
+            "primary",
+            "UGC-NET originally scheduled for 01.09.2025 was postponed to 29.05.2026 due to administrative scheduling.",
+            None,
+        )];
         let mut ctx_div = Map::new();
         ctx_div.insert("auditing_government_exams".into(), Value::Object(spec_div));
-        let out_div = run_p9(&recs, &ctx_div).expect("p9 ei22 div");
+        let out_div = run_p9(&recs_div, &ctx_div).expect("p9 ei22 div");
         assert!(out_div.leads.is_empty());
         assert_eq!(out_div.unevaluable_count, 1);
         assert_eq!(
@@ -5699,5 +5909,265 @@ mod tests {
             45,
             "Scheduled on 18th June, 2024, the exam was postponed by 45 days."
         ));
+    }
+
+    #[test]
+    fn eng21_split_into_clauses_splits_after_4digit_year_and_isolates_shared_notice() {
+        let text = "UGC-NET June 2024 was conducted smoothly on 18 June 2024. CSIR-NET 2024 is hereby cancelled with immediate effect.";
+        let clauses = split_into_clauses(text);
+        assert_eq!(
+            clauses.len(),
+            2,
+            "must split after 4-digit year '2024.': {clauses:?}"
+        );
+
+        let mut spec = base_spec("flawless_conduct", "none_flawless", false);
+        spec.insert("secondary_role".into(), json!("outcome_document"));
+        spec.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "18 June 2024"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        let recs = vec![
+            page_rec(
+                "primary",
+                "NTA Public Notice: UGC-NET June 2024 scheduled on 18.06.2024.",
+                None,
+            ),
+            page_rec("secondary", text, None),
+        ];
+        let out = run_p9(&recs, &ctx).expect("p9 eng21");
+        assert_eq!(
+            out.cleared_count, 1,
+            "CSIR-NET cancellation after '2024.' must not leak into UGC-NET flawless_conduct: {:?}",
+            out.engine_meta
+        );
+    }
+
+    #[test]
+    fn eng22_single_exam_anaphoric_cancellation_and_headcount_sentences_stay_in_scope() {
+        let notice = "PUBLIC NOTICE — UGC-NET JUNE 2024 (Dated 19.06.2024).\n\
+The examination held on 18 June 2024 is hereby cancelled with immediate effect due to unavoidable circumstances and compromised integrity.\n\
+A total of 9,08,580 candidates appeared for the examination.";
+
+        // 1. Mislabeled flawless_conduct MUST fail closed as disruption_label_evidence_conflict (never fail open!).
+        let mut spec_flawless = base_spec("flawless_conduct", "none_flawless", false);
+        spec_flawless.insert("secondary_role".into(), json!("outcome_document"));
+        spec_flawless.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "19.06.2024"]),
+        );
+        let mut ctx_fl = Map::new();
+        ctx_fl.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_flawless),
+        );
+        let recs = vec![
+            page_rec(
+                "primary",
+                "NTA Public Notice: UGC-NET scheduled on 18.06.2024.",
+                None,
+            ),
+            page_rec("secondary", notice, None),
+        ];
+        let out_fl = run_p9(&recs, &ctx_fl).expect("p9 eng22 conflict");
+        assert_eq!(
+            out_fl.cleared_count, 0,
+            "anaphoric cancellation sentence must not be dropped"
+        );
+        assert_eq!(out_fl.unevaluable_count, 1);
+        assert_eq!(
+            out_fl.engine_meta.get("reason"),
+            Some(&json!("disruption_label_evidence_conflict"))
+        );
+
+        // 2. Valid cancellation task must retain anaphoric headcount sentence (9,08,580 -> verified, Critical).
+        let mut spec_cancel = base_spec(
+            "cancelled_after_conduct",
+            "paper_integrity_compromise",
+            true,
+        );
+        spec_cancel.insert("secondary_role".into(), json!("outcome_document"));
+        spec_cancel.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "19.06.2024"]),
+        );
+        spec_cancel.insert("affected_candidates_count".into(), json!(908_580));
+        let mut ctx_cn = Map::new();
+        ctx_cn.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec_cancel),
+        );
+        let out_cn = run_p9(&recs, &ctx_cn).expect("p9 eng22 headcount");
+        assert_eq!(out_cn.leads.len(), 1);
+        assert_eq!(
+            out_cn.leads[0]
+                .anomaly_metrics
+                .get("affected_candidates_count"),
+            Some(&json!(908_580))
+        );
+        assert_eq!(
+            out_cn.leads[0]
+                .anomaly_metrics
+                .get("affected_candidates_count_verified"),
+            Some(&json!(true))
+        );
+        assert_eq!(out_cn.leads[0].severity, Severity::Critical);
+    }
+
+    #[test]
+    fn eng23_reclassification_to_cancelled_before_conduct_enforces_d10_as_of_date() {
+        let mut spec = base_spec("delayed", "administrative_or_logistical", false);
+        spec.insert("scheduled_date".into(), json!("2024-08-01"));
+        spec.insert("actual_or_event_date".into(), json!("2024-07-15"));
+        spec.remove("notice_date");
+        spec.remove("outcome_publication_date");
+        spec.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "01.08.2024"]),
+        );
+        spec.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "stands cancelled"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("as_of_date".into(), json!("2024-06-15"));
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        let recs = vec![page_rec(
+            "primary",
+            "Public Notice: UGC-NET scheduled on 01.08.2024 stands cancelled with immediate effect prior to conduct.",
+            None,
+        )];
+        let out = run_p9(&recs, &ctx).expect("p9 eng23");
+        assert!(
+            out.leads.is_empty(),
+            "reclassified cancelled_before_conduct after as_of_date must not emit lead"
+        );
+        assert_eq!(out.unevaluable_count, 1);
+        assert_eq!(
+            out.engine_meta.get("reason"),
+            Some(&json!("notice_date_after_as_of_date"))
+        );
+    }
+
+    #[test]
+    fn eng44_direct_run_p9_parses_rfc3339_and_rejects_malformed_as_of_date() {
+        let mut spec = base_spec("flawless_conduct", "none_flawless", false);
+        spec.insert("scheduled_date".into(), json!("2025-05-20"));
+        spec.insert("actual_or_event_date".into(), json!("2025-05-20"));
+        spec.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "20.05.2025"]),
+        );
+        spec.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "20.05.2025"]),
+        );
+        let recs = vec![page_rec(
+            "primary",
+            "NTA Public Notice: UGC-NET scheduled on 20.05.2025 was conducted smoothly on 20.05.2025.",
+            None,
+        )];
+
+        // 1. RFC 3339 as_of_date must parse to 2024-06-15 and block 2025-05-20 exam.
+        let mut ctx_rfc = Map::new();
+        ctx_rfc.insert("as_of_date".into(), json!("2024-06-15T12:00:00Z"));
+        ctx_rfc.insert(
+            "auditing_government_exams".into(),
+            Value::Object(spec.clone()),
+        );
+        let out_rfc = run_p9(&recs, &ctx_rfc).expect("p9 eng44 rfc3339");
+        assert_eq!(out_rfc.cleared_count, 0);
+        assert_eq!(out_rfc.unevaluable_count, 1);
+
+        // 2. Malformed as_of_date must fail closed with invalid_as_of_date (never default to win_end).
+        let mut ctx_bad = Map::new();
+        ctx_bad.insert("as_of_date".into(), json!("not-a-date"));
+        ctx_bad.insert("auditing_government_exams".into(), Value::Object(spec));
+        let out_bad = run_p9(&recs, &ctx_bad).expect("p9 eng44 invalid");
+        assert_eq!(out_bad.cleared_count, 0);
+        assert_eq!(out_bad.unevaluable_count, 1);
+        assert_eq!(
+            out_bad.engine_meta.get("reason"),
+            Some(&json!("invalid_as_of_date"))
+        );
+    }
+
+    #[test]
+    fn eng45_document_verified_delay_above_30_days_difference_succeeds() {
+        let mut spec = base_spec("postponed", "administrative_or_logistical", false);
+        spec.insert("scheduled_date".into(), json!("2024-06-18"));
+        spec.insert("actual_or_event_date".into(), json!("2024-06-19"));
+        spec.insert("delay_days".into(), json!(90));
+        spec.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "18.06.2024"]),
+        );
+        spec.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "postponed by 90 days"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        let recs = vec![page_rec(
+            "primary",
+            "NTA Public Notice dated 19.06.2024: UGC-NET scheduled for 18.06.2024 is postponed by 90 days.",
+            None,
+        )];
+        let out = run_p9(&recs, &ctx).expect("p9 eng45");
+        assert_eq!(
+            out.leads.len(),
+            1,
+            "document-verified 90-day postponement must not be blocked pre-document: {:?}",
+            out.engine_meta
+        );
+        assert_eq!(
+            out.leads[0].anomaly_metrics.get("delay_days"),
+            Some(&json!(90))
+        );
+    }
+
+    #[test]
+    fn eng57_flawless_conduct_pre_conduct_notice_not_mislabeled_post_conduct() {
+        let mut spec = base_spec("flawless_conduct", "none_flawless", false);
+        spec.insert("scheduled_date".into(), json!("2025-09-30"));
+        spec.insert("actual_or_event_date".into(), json!("2025-09-30"));
+        spec.insert("notice_date".into(), json!("2025-09-12"));
+        spec.insert(
+            "outcome_document_ref".into(),
+            json!("NTA Notice dated 12.09.2025"),
+        );
+        spec.insert(
+            "schedule_evidence_tokens".into(),
+            json!(["UGC-NET", "30.09.2025"]),
+        );
+        spec.insert(
+            "outcome_evidence_tokens".into(),
+            json!(["UGC-NET", "12.09.2025"]),
+        );
+        let mut ctx = Map::new();
+        ctx.insert("as_of_date".into(), json!("2025-10-15"));
+        ctx.insert("auditing_government_exams".into(), Value::Object(spec));
+        let recs = vec![page_rec(
+            "primary",
+            "Notice dated 12.09.2025: UGC-NET schedule confirmed for 30.09.2025 across all centres.",
+            None,
+        )];
+        let out = run_p9(&recs, &ctx).expect("p9 eng57");
+        assert_eq!(out.cleared_count, 1);
+        let summary = out
+            .engine_meta
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            !summary.contains("post-conduct notice"),
+            "pre-conduct notice (2025-09-12 < 2025-09-30) must not be labeled 'post-conduct notice': {summary}"
+        );
+        assert!(
+            summary.contains("notice dated 2025-09-12"),
+            "expected 'notice dated 2025-09-12' in summary: {summary}"
+        );
     }
 }

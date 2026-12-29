@@ -11,8 +11,8 @@ use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 
 use crate::plain::common::{
-    cap_first, char_len, clean_str, clean_val, fmt_date_str, fmt_inr, fmt_num_f64, metrics, num,
-    parse_date, place, round_to, MONTHS,
+    cap_first, char_len, clean_str, clean_val, fmt_date_str, fmt_inr, fmt_num_f64, indian_group,
+    metrics, num, parse_date, place, round_to, MONTHS,
 };
 use crate::safety::scan_forbidden_terms;
 
@@ -413,15 +413,13 @@ fn regroup_big_ints(text: &str) -> String {
             out.push_str(raw);
         } else {
             let stripped = raw.replace(',', "");
-            if let Ok(n) = stripped.parse::<f64>() {
-                let grouped = fmt_num_f64(n, 0);
-                if grouped.is_empty() {
-                    out.push_str(raw);
-                } else {
-                    out.push_str(&grouped);
-                }
-            } else {
+            if stripped.starts_with('0')
+                || stripped.len() > 15
+                || !stripped.bytes().all(|b| b.is_ascii_digit())
+            {
                 out.push_str(raw);
+            } else {
+                out.push_str(&indian_group(&stripped));
             }
         }
         last = e;
@@ -473,7 +471,7 @@ fn tidy_opts(raw: &str, keep_parens: bool) -> String {
 
     static TILDE_RS_RE: OnceLock<Regex> = OnceLock::new();
     text = TILDE_RS_RE
-        .get_or_init(|| Regex::new(r"~\s?₹").expect("valid"))
+        .get_or_init(|| Regex::new(r"(?:~\s?₹|₹\s?~)").expect("valid"))
         .replace_all(&text, "about ₹")
         .into_owned();
 
@@ -1132,7 +1130,7 @@ fn family_cag(finding: &Value, m: &Map<String, Value>) -> Option<(String, String
             .unwrap_or("")
             .replace(',', "");
         if let Ok(v) = fig_raw.parse::<f64>() {
-            if v.is_finite() && v != 0.0 {
+            if v.is_finite() && v > 0.0 && round_to(v, 2) > 0.0 {
                 let unit_raw = caps.get(2).map(|x| x.as_str()).unwrap_or("");
                 let unit_norm = unit_raw
                     .split_whitespace()
@@ -1140,7 +1138,7 @@ fn family_cag(finding: &Value, m: &Map<String, Value>) -> Option<(String, String
                     .join(" ")
                     .to_ascii_lowercase();
                 let num_s = fmt_num_f64(v, 2);
-                if num_s.is_empty() {
+                if num_s.is_empty() || num_s == "0" {
                     fmt_inr(finding.get("monetary_exposure_inr"))
                 } else {
                     format!("₹{num_s} {unit_norm}")

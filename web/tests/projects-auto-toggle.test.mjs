@@ -432,14 +432,24 @@ test('HomePage handles >29 projects (P1–P29 manual + P30–P34 auto-listed) cl
 
   try {
     await flushAsync(mounted);
-    const projectsTitle = mounted.container.querySelector('#projects-card-title');
-    assert.ok(projectsTitle, 'Expected Projects timeline card on HomePage');
-    const projectsCard = projectsTitle.closest('section');
-    const items = Array.from(projectsCard.querySelectorAll('.timeline-item'));
-    assert.equal(items.length, 20, 'Projects timeline card should slice cleanly to 20 items even with 34 projects');
-    assert.match(items[0].textContent, /P34/);
-    assert.match(items[4].textContent, /P30/);
-    assert.match(items[5].textContent, /P29/);
+    assert.equal(
+      mounted.container.querySelector('#projects-card'),
+      null,
+      'Homepage should not render the removed Projects section',
+    );
+    assert.equal(
+      mounted.container.querySelector('#projects-card-title'),
+      null,
+      'Homepage should not render the removed Projects heading',
+    );
+    const sectionIndexes = Array.from(mounted.container.querySelectorAll('.reg-head-index b')).map(
+      (el) => el.textContent?.trim(),
+    );
+    assert.deepEqual(
+      sectionIndexes,
+      ['01', '02', '03', '04', '05'],
+      'Remaining homepage sections must be numbered sequentially 01–05',
+    );
   } finally {
     api.getContributors = origGetContributors;
     await mounted.cleanup();

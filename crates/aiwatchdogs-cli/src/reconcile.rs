@@ -21,6 +21,7 @@ use thiserror::Error;
 use aiwatchdogs_core::rti::generate_rti_draft;
 use aiwatchdogs_core::safety::{
     contains_pii_in_value, is_production_env, lint_lead_neutrality, scan_forbidden_terms,
+    MAX_VALUE_PII_DEPTH,
 };
 use aiwatchdogs_engines::registry::{is_supported_methodology, list_engines, ENGINE_VERSION};
 use aiwatchdogs_hub::db::{
@@ -473,8 +474,20 @@ fn is_editorially_settled(old_status: &str, old_editorial: &str) -> bool {
     false
 }
 
-fn scan_non_quote_bns(val: &Value, prefix: &str, out: &mut Vec<String>, max_reasons: usize) {
+fn scan_bns_value(
+    val: &Value,
+    prefix: &str,
+    out: &mut Vec<String>,
+    max_reasons: usize,
+    depth: usize,
+) {
     if out.len() >= max_reasons {
+        return;
+    }
+    if depth > MAX_VALUE_PII_DEPTH {
+        out.push(format!(
+            "JSON nesting depth exceeds maximum allowed ({MAX_VALUE_PII_DEPTH}) in {prefix}"
+        ));
         return;
     }
     match val {
@@ -488,25 +501,24 @@ fn scan_non_quote_bns(val: &Value, prefix: &str, out: &mut Vec<String>, max_reas
         }
         Value::Array(arr) => {
             for (i, item) in arr.iter().enumerate() {
-                scan_non_quote_bns(item, &format!("{prefix}[{i}]"), out, max_reasons);
+                if out.len() >= max_reasons {
+                    break;
+                }
+                scan_bns_value(item, &format!("{prefix}[{i}]"), out, max_reasons, depth + 1);
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
+                if out.len() >= max_reasons {
+                    break;
+                }
                 for term in scan_forbidden_terms(k) {
                     if out.len() >= max_reasons {
                         break;
                     }
                     out.push(format!("Forbidden term '{term}' in {prefix}.{k} key"));
                 }
-                // Skip verbatim quoted source excerpts from BNS prose scan
-                if matches!(
-                    k.as_str(),
-                    "quote" | "excerpt" | "verbatim_quote" | "raw_text"
-                ) {
-                    continue;
-                }
-                scan_non_quote_bns(v, &format!("{prefix}.{k}"), out, max_reasons);
+                scan_bns_value(v, &format!("{prefix}.{k}"), out, max_reasons, depth + 1);
             }
         }
         _ => {}
@@ -514,7 +526,7 @@ fn scan_non_quote_bns(val: &Value, prefix: &str, out: &mut Vec<String>, max_reas
 }
 
 /// Server-confirmed PII/legal quarantine gate matching `DeskService._server_confirms_pii_or_legal_violation`
-/// and Hub `finding_row_has_pii_or_forbidden_terms` (HD-10).
+/// and Hub `finding_row_has_pii_or_forbidden_terms` (HD-10, CLI-02).
 pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String>) {
     let mut reasons = Vec::new();
     let title = frow.get_str("title");
@@ -524,8 +536,13 @@ pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String
     let editorial_interp = frow.get_str("editorial_interpretation");
     let entity_name = frow.get_str("entity_name");
     let jurisdiction = frow.get_str("jurisdiction");
+    let fiscal_year = frow.get_str("fiscal_year");
+    let source_url = frow.get_str("source_url");
+    let dataset_path = frow.get_str("dataset_path");
     let suggested_authority = frow.get_str("suggested_authority");
     let rule_triggered = frow.get_str("rule_triggered");
+    let engine_version = frow.get_str("engine_version");
+    let ruleset_version = frow.get_str("ruleset_version");
     let benign_val = loads_json(
         frow.get_opt_str("benign_explanations_json").as_deref(),
         json!([]),
@@ -558,9 +575,14 @@ pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String
         "editorial_interpretation": editorial_interp,
         "entity_name": entity_name,
         "jurisdiction": jurisdiction,
+        "fiscal_year": fiscal_year,
+        "source_url": source_url,
+        "dataset_path": dataset_path,
         "suggested_authority": suggested_authority,
         "rule_triggered": rule_triggered,
-        "benign_explanations": benign_list,
+        "engine_version": engine_version,
+        "ruleset_version": ruleset_version,
+        "benign_explanations": benign_val,
         "anomaly_metrics": anomaly_metrics,
         "citations": citations,
         "source_locator": source_locator,
@@ -583,8 +605,13 @@ pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String
             ("editorial_interpretation", &editorial_interp),
             ("entity_name", &entity_name),
             ("jurisdiction", &jurisdiction),
+            ("fiscal_year", &fiscal_year),
+            ("source_url", &source_url),
+            ("dataset_path", &dataset_path),
             ("suggested_authority", &suggested_authority),
             ("rule_triggered", &rule_triggered),
+            ("engine_version", &engine_version),
+            ("ruleset_version", &ruleset_version),
         ] {
             for term in scan_forbidden_terms(text) {
                 if reasons.len() < 4 {
@@ -592,10 +619,12 @@ pub fn server_confirms_pii_or_legal_violation(frow: &DbRow) -> (bool, Vec<String
                 }
             }
         }
-        scan_non_quote_bns(&citations, "citations", &mut reasons, 4);
-        scan_non_quote_bns(&anomaly_metrics, "anomaly_metrics", &mut reasons, 4);
-        scan_non_quote_bns(&source_locator, "source_locator", &mut reasons, 4);
-        scan_non_quote_bns(&provenance, "provenance", &mut reasons, 4);
+        scan_bns_value(&benign_val, "benign_explanations", &mut reasons, 4, 0);
+        scan_bns_value(&citations, "citations", &mut reasons, 4, 0);
+        scan_bns_value(&anomaly_metrics, "anomaly_metrics", &mut reasons, 4, 0);
+        scan_bns_value(&source_locator, "source_locator", &mut reasons, 4, 0);
+        scan_bns_value(&provenance, "provenance", &mut reasons, 4, 0);
+        scan_bns_value(&agent_trace, "agent_trace", &mut reasons, 4, 0);
     }
 
     (!reasons.is_empty(), reasons)
@@ -1222,7 +1251,7 @@ async fn run_reconcile_body(
                 "SELECT f.id, f.mission_id, f.mission_slug, f.task_id, f.methodology_code, f.title, \
                  f.summary, f.plain_brief, f.plain_detail, f.editorial_interpretation, \
                  f.entity_name, f.jurisdiction, f.fiscal_year, f.monetary_exposure_inr, f.source_url, \
-                 f.suggested_authority, f.rule_triggered, f.engine_version, f.ruleset_version, \
+                 f.dataset_path, f.suggested_authority, f.rule_triggered, f.engine_version, f.ruleset_version, \
                  f.benign_explanations_json, f.anomaly_metrics_json, f.citations_json, \
                  f.source_locator_json, f.provenance_json, f.agent_trace_json, \
                  f.status, f.editorial_status, f.quarantined, f.quarantine_reason, \
@@ -4739,6 +4768,163 @@ mod tests {
         assert!(
             prod_src.contains(pg_safe),
             "VB2-AWD-H38: expected PG-safe ever_published CASE expression in reconcile.rs"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli02_server_confirms_pii_or_legal_violation_parity_and_depth_cap() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db_path = tmp.path().join("cli02_reconcile.db");
+        let (db, _env) = open_test_sqlite_db(&db_path, false).await;
+        // Verify `dataset_path` selected in `reconcile.rs` exists in the real `findings` schema.
+        let _ = db
+            .read()
+            .await
+            .query_all("SELECT dataset_path FROM findings LIMIT 0", &[])
+            .await
+            .expect("findings.dataset_path column must exist");
+
+        async fn query_row(db: &Database, col_sql: &str) -> DbRow {
+            let reader = db.read().await;
+            reader
+                .query_opt(col_sql, &[])
+                .await
+                .expect("query")
+                .expect("row")
+        }
+
+        // 1. Clean baseline row returns (false, [])
+        let clean = query_row(
+            &db,
+            "SELECT 'Routine procurement variance' AS title, \
+             'Public records show a variance in unit pricing.' AS summary, \
+             '' AS plain_brief, '' AS plain_detail, '' AS editorial_interpretation, \
+             'Public Works Division' AS entity_name, 'Union of India' AS jurisdiction, \
+             '2024-25' AS fiscal_year, 'https://data.gov.in/report.pdf' AS source_url, \
+             'datasets/report.pdf' AS dataset_path, 'Ministry of Works' AS suggested_authority, \
+             'M1_SINGLE_BID' AS rule_triggered, '0.1.0' AS engine_version, '1.0' AS ruleset_version, \
+             '[\"Emergency purchase\"]' AS benign_explanations_json, \
+             '{\"variance_pct\": 12.5}' AS anomaly_metrics_json, \
+             '[{\"excerpt\": \"Unit price 1250 INR\"}]' AS citations_json, \
+             '{\"table\": \"Annex A\"}' AS source_locator_json, \
+             '{\"publisher\": \"NIC\"}' AS provenance_json, \
+             '{\"step\": \"done\"}' AS agent_trace_json",
+        )
+        .await;
+        let (clean_bad, clean_reasons) = server_confirms_pii_or_legal_violation(&clean);
+        assert!(
+            !clean_bad,
+            "clean finding must not trigger quarantine: {clean_reasons:?}"
+        );
+
+        // 2. PII in dataset_path / source_url must be detected (previously omitted from SELECT/probe)
+        let pii_path = query_row(
+            &db,
+            "SELECT 'Routine variance' AS title, 'Variance observed.' AS summary, \
+             '' AS plain_brief, '' AS plain_detail, '' AS editorial_interpretation, \
+             'Works Dept' AS entity_name, 'Union of India' AS jurisdiction, \
+             '2024-25' AS fiscal_year, 'https://data.gov.in/report.pdf' AS source_url, \
+             '/data/citizen@example.org/report.pdf' AS dataset_path, \
+             'Ministry' AS suggested_authority, 'M1' AS rule_triggered, \
+             '0.1.0' AS engine_version, '1.0' AS ruleset_version, \
+             '[\"Benign explanation\"]' AS benign_explanations_json, \
+             '{}' AS anomaly_metrics_json, '[]' AS citations_json, \
+             '{}' AS source_locator_json, '{}' AS provenance_json, '{}' AS agent_trace_json",
+        )
+        .await;
+        assert!(
+            server_confirms_pii_or_legal_violation(&pii_path).0,
+            "CLI-02: PII in dataset_path must be confirmed"
+        );
+
+        // 3. BNS Sec 356 forbidden term in agent_trace must be detected
+        let trace_bns = query_row(
+            &db,
+            "SELECT 'Routine variance' AS title, 'Variance observed.' AS summary, \
+             '' AS plain_brief, '' AS plain_detail, '' AS editorial_interpretation, \
+             'Works Dept' AS entity_name, 'Union of India' AS jurisdiction, \
+             '2024-25' AS fiscal_year, 'https://data.gov.in/report.pdf' AS source_url, \
+             '' AS dataset_path, 'Ministry' AS suggested_authority, 'M1' AS rule_triggered, \
+             '0.1.0' AS engine_version, '1.0' AS ruleset_version, \
+             '[\"Benign explanation\"]' AS benign_explanations_json, \
+             '{}' AS anomaly_metrics_json, '[]' AS citations_json, \
+             '{}' AS source_locator_json, '{}' AS provenance_json, \
+             '{\"notes\": \"Officials committed fraud and took kickbacks\"}' AS agent_trace_json",
+        )
+        .await;
+        assert!(
+            server_confirms_pii_or_legal_violation(&trace_bns).0,
+            "CLI-02: BNS forbidden terms in agent_trace must be confirmed"
+        );
+
+        // 4. BNS Sec 356 forbidden term in citations[*].excerpt must match Hub/runner.rs (VB2-AWD-M49)
+        let cit_bns = query_row(
+            &db,
+            "SELECT 'Routine variance' AS title, 'Variance observed.' AS summary, \
+             '' AS plain_brief, '' AS plain_detail, '' AS editorial_interpretation, \
+             'Works Dept' AS entity_name, 'Union of India' AS jurisdiction, \
+             '2024-25' AS fiscal_year, 'https://data.gov.in/report.pdf' AS source_url, \
+             '' AS dataset_path, 'Ministry' AS suggested_authority, 'M1' AS rule_triggered, \
+             '0.1.0' AS engine_version, '1.0' AS ruleset_version, \
+             '[\"Benign explanation\"]' AS benign_explanations_json, \
+             '{}' AS anomaly_metrics_json, \
+             '[{\"excerpt\": \"Bribe recorded\"}]' AS citations_json, \
+             '{}' AS source_locator_json, '{}' AS provenance_json, '{}' AS agent_trace_json",
+        )
+        .await;
+        assert!(
+            server_confirms_pii_or_legal_violation(&cit_bns).0,
+            "CLI-02: BNS forbidden terms in citations[*].excerpt must match Hub/runner.rs"
+        );
+
+        // 5. Nested PII and BNS Sec 356 forbidden terms inside non-string `benign_explanations_json`
+        //    entries must be detected identically to Hub `finding_row_has_pii_or_forbidden_terms`.
+        let benign_nested_pii = query_row(
+            &db,
+            "SELECT 'Routine variance' AS title, 'Variance observed.' AS summary, \
+             '' AS plain_brief, '' AS plain_detail, '' AS editorial_interpretation, \
+             'Works Dept' AS entity_name, 'Union of India' AS jurisdiction, \
+             '2024-25' AS fiscal_year, 'https://data.gov.in/report.pdf' AS source_url, \
+             '' AS dataset_path, 'Ministry' AS suggested_authority, 'M1' AS rule_triggered, \
+             '0.1.0' AS engine_version, '1.0' AS ruleset_version, \
+             '[\"Benign explanation\", {\"contact\": \"citizen@example.org\"}]' AS benign_explanations_json, \
+             '{}' AS anomaly_metrics_json, '[]' AS citations_json, \
+             '{}' AS source_locator_json, '{}' AS provenance_json, '{}' AS agent_trace_json",
+        )
+        .await;
+        assert!(
+            server_confirms_pii_or_legal_violation(&benign_nested_pii).0,
+            "CLI-02: nested PII inside benign_explanations_json must be confirmed"
+        );
+
+        let benign_nested_bns = query_row(
+            &db,
+            "SELECT 'Routine variance' AS title, 'Variance observed.' AS summary, \
+             '' AS plain_brief, '' AS plain_detail, '' AS editorial_interpretation, \
+             'Works Dept' AS entity_name, 'Union of India' AS jurisdiction, \
+             '2024-25' AS fiscal_year, 'https://data.gov.in/report.pdf' AS source_url, \
+             '' AS dataset_path, 'Ministry' AS suggested_authority, 'M1' AS rule_triggered, \
+             '0.1.0' AS engine_version, '1.0' AS ruleset_version, \
+             '[\"Benign explanation\", {\"detail\": \"Bribe recorded\"}]' AS benign_explanations_json, \
+             '{}' AS anomaly_metrics_json, '[]' AS citations_json, \
+             '{}' AS source_locator_json, '{}' AS provenance_json, '{}' AS agent_trace_json",
+        )
+        .await;
+        assert!(
+            server_confirms_pii_or_legal_violation(&benign_nested_bns).0,
+            "CLI-02: nested BNS forbidden term inside benign_explanations_json must be confirmed"
+        );
+
+        // 6. Deeply nested JSON (> MAX_VALUE_PII_DEPTH) fails closed without stack overflow
+        let mut deep = json!("ok");
+        for _ in 0..=(MAX_VALUE_PII_DEPTH + 4) {
+            deep = json!([deep]);
+        }
+        let mut depth_reasons = Vec::new();
+        scan_bns_value(&deep, "citations", &mut depth_reasons, 4, 0);
+        assert!(
+            !depth_reasons.is_empty(),
+            "CLI-02: excessive JSON nesting depth must fail closed"
         );
     }
 }

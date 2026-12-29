@@ -666,11 +666,61 @@ pub async fn render_project_detail_md(
                     f.get("entity_name").and_then(Value::as_str).unwrap_or(""),
                     60
                 ),
-                md_cell(f.get("title").and_then(Value::as_str).unwrap_or(""), 90),
+                md_cell(preferred_finding_title(f, ""), 90),
             ));
         }
     }
     Ok(out)
+}
+
+/// HUB-16: Prefer December 2026 editorial review headlines over raw finding titles whenever
+/// `editorial_notice == true` (matching `serialize_finding_row` and HTML OG tags).
+fn preferred_finding_title<'a>(f: &'a Value, fallback: &'a str) -> &'a str {
+    let has_editorial_notice = f
+        .get("editorial_notice")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if has_editorial_notice {
+        if let Some(headline) = f
+            .get("headline")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return headline;
+        }
+    }
+    f.get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            f.get("headline")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(fallback)
+}
+
+/// HUB-16: Prefer December 2026 editorial review brief/note over raw summary when `editorial_notice == true`.
+fn preferred_finding_summary(f: &Value) -> &str {
+    let has_editorial_notice = f
+        .get("editorial_notice")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if has_editorial_notice {
+        if let Some(brief) = f
+            .get("brief")
+            .or_else(|| f.get("plain_brief"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return brief;
+        }
+    }
+    f.get("summary").and_then(Value::as_str).unwrap_or("")
 }
 
 pub async fn render_findings_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
@@ -725,7 +775,7 @@ pub async fn render_findings_md(desk: &DeskService, base_url: &str) -> Result<St
                 f.get("entity_name").and_then(Value::as_str).unwrap_or(""),
                 60
             ),
-            md_cell(f.get("title").and_then(Value::as_str).unwrap_or(""), 90),
+            md_cell(preferred_finding_title(f, ""), 90),
         ));
     }
     Ok(out)
@@ -751,7 +801,7 @@ pub async fn render_finding_detail_md(
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or(finding_id);
-    let title = detail.get("title").and_then(Value::as_str).unwrap_or(fid);
+    let title = preferred_finding_title(&detail, fid);
     let mut out = frontmatter(
         &format!("{title} — AI Watchdogs India"),
         &format!("{origin}/findings/{}", md_url_seg(fid, 64)),
@@ -771,10 +821,7 @@ pub async fn render_finding_detail_md(
     out.push_str("## Summary\n\n");
     out.push_str(&format!(
         "{}\n\n",
-        md_inline(
-            detail.get("summary").and_then(Value::as_str).unwrap_or(""),
-            2000
-        )
+        md_inline(preferred_finding_summary(&detail), 2000)
     ));
 
     // Normalized citations (handles both structured objects & X1 cross-check citations cleanly)
@@ -815,6 +862,48 @@ pub async fn render_finding_detail_md(
                     ));
                 } else if let Some(s) = c.as_str() {
                     out.push_str(&format!("- {}\n", md_inline(s, 240)));
+                }
+            }
+            out.push('\n');
+        }
+    }
+
+    // HUB-16: Surface published editorial corrections & December 2026 review notes.
+    if let Some(corrs) = detail.get("corrections").and_then(Value::as_array) {
+        if !corrs.is_empty() {
+            out.push_str("## Editorial Corrections & Notes\n\n");
+            for c in corrs {
+                let ctype = c
+                    .get("correction_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("editorial_note");
+                let reviewer = c
+                    .get("reviewed_by")
+                    .and_then(Value::as_str)
+                    .unwrap_or("editorial-review");
+                let at = c.get("created_at").and_then(Value::as_str).unwrap_or("");
+                let summary = c.get("summary").and_then(Value::as_str).unwrap_or("");
+                let details = c.get("details").and_then(Value::as_str).unwrap_or("");
+                let clean_summary = md_inline(summary, 300);
+                let clean_details = md_inline(details, 1200);
+                let clean_at = md_code(at, 40);
+                let header_meta = if clean_at.is_empty() {
+                    format!("`{}` (`{}`)", md_code(ctype, 32), md_code(reviewer, 48))
+                } else {
+                    format!(
+                        "`{}` (`{}` · `{clean_at}`)",
+                        md_code(ctype, 32),
+                        md_code(reviewer, 48)
+                    )
+                };
+                if !clean_summary.is_empty() && !clean_details.is_empty() {
+                    out.push_str(&format!(
+                        "- {header_meta}: **{clean_summary}** — {clean_details}\n"
+                    ));
+                } else if !clean_summary.is_empty() {
+                    out.push_str(&format!("- {header_meta}: **{clean_summary}**\n"));
+                } else if !clean_details.is_empty() {
+                    out.push_str(&format!("- {header_meta}: {clean_details}\n"));
                 }
             }
             out.push('\n');
@@ -1225,8 +1314,24 @@ pub async fn render_finding_detail_md_cached(
     render_finding_detail_md(desk, &origin, fid).await
 }
 
-/// W3-AWD-M02: Render `/a/{handle}.md` through `ReadCache` with canonicalized lowercase handle
-/// when `handle` is a valid cacheable token so direct `.md` and content-negotiated routes share one entry.
+/// HUB-04: Canonicalize a public contributor handle path segment, allowing at most one optional
+/// leading `@` (rejecting `@@...` dual-cache-bypass probes) and validating `HANDLE_RE` syntax.
+pub(crate) fn canonicalize_public_handle_param(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if stripped.starts_with('@') {
+        return None;
+    }
+    let canon = stripped.to_ascii_lowercase();
+    if aiwatchdogs_core::constants::is_valid_handle_syntax(&canon) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+/// W3-AWD-M02 / HUB-04: Render `/a/{handle}.md` through `ReadCache` with canonicalized lowercase
+/// handle (stripping at most one leading `@` and rejecting invalid handle syntax with 404 before DB access).
 pub async fn render_contributor_md_cached(
     desk: &DeskService,
     read_cache: &ReadCache,
@@ -1234,25 +1339,26 @@ pub async fn render_contributor_md_cached(
     handle: &str,
 ) -> Result<String, HubError> {
     let origin = normalize_base_url(base_url);
-    let clean = handle.trim();
-    let canon = clean.to_ascii_lowercase();
-    if is_cacheable_md_token(&canon, 64) {
-        let key = format!("{origin}|{canon}");
-        let origin_c = origin.clone();
-        let handle_c = canon.clone();
-        let val = read_cache
-            .get_or_compute("/md/contributor", &key, || async move {
-                let text = render_contributor_md(desk, &origin_c, &handle_c).await?;
-                Ok::<Value, HubError>(json!({ "md": text }))
-            })
-            .await?;
-        return Ok(val
-            .get("md")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string());
-    }
-    render_contributor_md(desk, &origin, clean).await
+    let Some(canon) = canonicalize_public_handle_param(handle) else {
+        return Err(HubError::not_found(format!(
+            "Contributor '{}' not found.",
+            handle.trim()
+        )));
+    };
+    let key = format!("{origin}|{canon}");
+    let origin_c = origin.clone();
+    let handle_c = canon.clone();
+    let val = read_cache
+        .get_or_compute("/md/contributor", &key, || async move {
+            let text = render_contributor_md(desk, &origin_c, &handle_c).await?;
+            Ok::<Value, HubError>(json!({ "md": text }))
+        })
+        .await?;
+    Ok(val
+        .get("md")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string())
 }
 
 /// Render a Markdown page for `path`, routing static and validated project/finding/contributor
@@ -1314,12 +1420,13 @@ pub async fn render_markdown_for_path_cached(
         .strip_prefix("/projects/")
         .and_then(|s| s.strip_suffix(".md"))
     {
-        let canon = desk.resolve_slug(rest);
+        let canon = desk.resolve_slug(&rest.to_ascii_lowercase());
         let p_key = format!("{origin}|{canon}");
         let origin_c = origin.clone();
+        let canon_c = canon.clone();
         let val = read_cache
             .get_or_compute("/md/project", &p_key, || async move {
-                let text = render_project_detail_md(desk, &origin_c, &canon).await?;
+                let text = render_project_detail_md(desk, &origin_c, &canon_c).await?;
                 Ok::<Value, HubError>(json!({ "md": text }))
             })
             .await?;
@@ -1328,7 +1435,7 @@ pub async fn render_markdown_for_path_cached(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        return Ok(Some((text, md_alt)));
+        return Ok(Some((text, format!("/projects/{canon}.md"))));
     }
     if let Some(fid) = md_alt
         .strip_prefix("/findings/")
@@ -1747,6 +1854,22 @@ async fn call_mcp_tool(
                 limit,
                 ..Default::default()
             };
+            // HUB-18: Enforce the same 2-char min and 120-char max search guard as `api_findings`
+            // so MCP callers cannot bypass `W3-AWD-H08` with 1-char full-table LIKE scans.
+            if let Some(ref s) = params.search {
+                if s.chars().count() > 120 {
+                    return Ok(Some(tool_err(
+                        "Search query 'search' must be at most 120 characters.".to_string(),
+                    )));
+                }
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && trimmed.chars().count() < 2 {
+                    return Ok(Some(tool_err(
+                        "Search query 'search' must be at least 2 characters when provided."
+                            .to_string(),
+                    )));
+                }
+            }
             let has_search = params
                 .search
                 .as_deref()
@@ -2154,35 +2277,34 @@ async fn handle_single_mcp_message(
     }
 }
 
-/// Handle a Streamable HTTP JSON-RPC 2.0 `POST /mcp` request (single or batch).
-pub async fn handle_mcp_post(
+/// Build the canonical JSON-RPC 2.0 `-32700` parse-error HTTP 400 response for `POST /mcp`.
+pub fn mcp_parse_error_response() -> Response {
+    let mut h = HeaderMap::new();
+    h.insert(
+        "mcp-protocol-version",
+        HeaderValue::from_static(MCP_DEFAULT_VERSION),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (
+        StatusCode::BAD_REQUEST,
+        h,
+        axum::Json(jsonrpc_err(
+            Value::Null,
+            -32700,
+            "Parse error: invalid UTF-8 JSON.",
+        )),
+    )
+        .into_response()
+}
+
+/// Handle a pre-parsed Streamable HTTP JSON-RPC 2.0 `POST /mcp` request (single or batch)
+/// without re-parsing the request body (HUB-18).
+pub async fn handle_mcp_post_value(
     desk: &DeskService,
     read_cache: &ReadCache,
     base_url: &str,
-    raw_body: &[u8],
+    parsed: Value,
 ) -> Response {
-    let parsed: Value = match serde_json::from_slice(raw_body) {
-        Ok(v) => v,
-        Err(_) => {
-            let mut h = HeaderMap::new();
-            h.insert(
-                "mcp-protocol-version",
-                HeaderValue::from_static(MCP_DEFAULT_VERSION),
-            );
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            return (
-                StatusCode::BAD_REQUEST,
-                h,
-                axum::Json(jsonrpc_err(
-                    Value::Null,
-                    -32700,
-                    "Parse error: invalid UTF-8 JSON.",
-                )),
-            )
-                .into_response();
-        }
-    };
-
     if let Some(arr) = parsed.as_array() {
         if arr.is_empty() || arr.len() > MCP_MAX_BATCH_SIZE {
             let mut h = HeaderMap::new();
@@ -2234,6 +2356,20 @@ pub async fn handle_mcp_post(
         None => (StatusCode::ACCEPTED, h).into_response(),
         Some(body) => (StatusCode::OK, h, axum::Json(body)).into_response(),
     }
+}
+
+/// Handle a Streamable HTTP JSON-RPC 2.0 `POST /mcp` request (single or batch).
+pub async fn handle_mcp_post(
+    desk: &DeskService,
+    read_cache: &ReadCache,
+    base_url: &str,
+    raw_body: &[u8],
+) -> Response {
+    let parsed: Value = match serde_json::from_slice(raw_body) {
+        Ok(v) => v,
+        Err(_) => return mcp_parse_error_response(),
+    };
+    handle_mcp_post_value(desk, read_cache, base_url, parsed).await
 }
 
 #[cfg(test)]

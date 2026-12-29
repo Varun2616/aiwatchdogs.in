@@ -2,7 +2,7 @@ name: Verify R2 Litestream Backup Restore
 
 # Weekly automated disaster-recovery drill: restores the latest SQLite WAL backup from
 # Cloudflare R2 using the digest-pinned Litestream image parsed from docker-compose.prod.yml
-# and verifies SQLite B-tree integrity, foreign keys, schema version >= 44, non-zero core
+# and verifies SQLite B-tree integrity, foreign keys, schema version >= 48, non-zero core
 # table counts, and backup freshness (<= 48h).
 #
 # Fails loudly on scheduled runs if required R2 secrets are missing so silent DR blind spots
@@ -15,10 +15,10 @@ on:
   workflow_dispatch:
     inputs:
       r2_path:
-        description: "Litestream R2 backup prefix path (e.g. prod/aiwatchdogs.db or staging/aiwatchdogs.db)"
+        description: "Optional R2 backup prefix override (leave empty to use vars.LITESTREAM_R2_PATH or prod/aiwatchdogs.db)"
         required: false
         type: string
-        default: "prod/aiwatchdogs.db"
+        default: ""
       allow_unconfigured_skip:
         description: "Pre-cutover dry check only: exit 0 if R2 secrets are not yet configured"
         required: false

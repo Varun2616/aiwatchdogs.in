@@ -10,7 +10,7 @@
 //! - Cross-shard exemption preservation (never letting default `"open"` erase secondary `"direct_exempt"`/`"proprietary"`).
 //! - Strict blank/null `field_map` semantics (no fallthrough), safe citation URLs, and anti-double-counting exposure.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use aiwatchdogs_connectors::ocds::{is_inactive_award_status, BidDetailCounts, SupplierAllocation};
@@ -244,6 +244,9 @@ fn default_field_fallbacks(logical_key: &str) -> &'static [&'static str] {
         "tender_estimate_inr" => &[
             "tender_estimate_inr",
             "tender_value_inr",
+            "Tender Value in ₹",
+            "Tender Value in Rs.",
+            "Tender Value in INR",
             "Tender Value",
             "estimated_value_inr",
             "tender/value/amount",
@@ -270,6 +273,8 @@ fn default_field_fallbacks(logical_key: &str) -> &'static [&'static str] {
         "award_date" => &[
             "award_date",
             "AOC Date",
+            "Contract Date :",
+            "Contract Date:",
             "Contract Date",
             "contract_date",
             "aoc_date",
@@ -352,6 +357,10 @@ struct ExtractedRow {
     normalized_suppliers: Vec<String>,
     supplier_values_inr: HashMap<String, f64>,
     consortium_split_assumed_equal: bool,
+    inherent_consortium_split_assumed: bool,
+    supplier_values_from_authoritative_shard: bool,
+    cross_shard_supplier_values_inr: BTreeMap<String, f64>,
+    cross_shard_lot_signatures: BTreeSet<(String, String, Option<i64>, String, String)>,
     awards: Vec<AwardEntry>,
     award_currency: String,
     estimate_currency: String,
@@ -381,6 +390,34 @@ fn round_dp(val: f64, dp: i32) -> f64 {
         0.0
     } else {
         r
+    }
+}
+
+fn pct_crosses_cutoff(raw: f64, rounded: f64, cutoffs: &[(f64, bool)]) -> bool {
+    cutoffs.iter().any(|&(cutoff, strict_gt)| {
+        if strict_gt {
+            (raw > cutoff) != (rounded > cutoff)
+        } else {
+            (raw >= cutoff) != (rounded >= cutoff)
+        }
+    })
+}
+
+fn round_pct_for_metric(raw: f64, cutoffs: &[(f64, bool)]) -> f64 {
+    let r2 = round_dp(raw, 2);
+    if pct_crosses_cutoff(raw, r2, cutoffs) {
+        round_dp(raw, 4)
+    } else {
+        r2
+    }
+}
+
+fn format_pct_for_display(raw: f64, cutoffs: &[(f64, bool)]) -> String {
+    let r1 = round_dp(raw, 1);
+    if pct_crosses_cutoff(raw, r1, cutoffs) {
+        format!("{raw:.4}")
+    } else {
+        format!("{r1:.1}")
     }
 }
 
@@ -1411,8 +1448,12 @@ fn extract_row(
         secondary_sha256: sec_sha,
         all_suppliers,
         normalized_suppliers,
+        supplier_values_from_authoritative_shard: !supplier_values_inr.is_empty(),
         supplier_values_inr,
         consortium_split_assumed_equal,
+        inherent_consortium_split_assumed: consortium_split_assumed_equal,
+        cross_shard_supplier_values_inr: BTreeMap::new(),
+        cross_shard_lot_signatures: BTreeSet::new(),
         awards: awards_list,
         award_currency,
         estimate_currency,
@@ -1553,6 +1594,17 @@ fn combine_text_preserve_exempt(a: &str, b: &str, max_len: usize) -> String {
     clean_str(&format!("{a}; {b}"), max_len)
 }
 
+fn is_exempt_method_label(method: &str) -> bool {
+    let trimmed = method.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.eq_ignore_ascii_case("pac")
+        || trimmed.eq_ignore_ascii_case("pac/oem")
+        || DIRECT_METHOD_RE.is_match(trimmed)
+        || PAC_OEM_RE.is_match(trimmed)
+}
+
 fn merge_procurement_method(primary_method: &str, secondary_method: &str) -> String {
     if primary_method.is_empty() {
         return secondary_method.to_string();
@@ -1560,10 +1612,8 @@ fn merge_procurement_method(primary_method: &str, secondary_method: &str) -> Str
     if secondary_method.is_empty() {
         return primary_method.to_string();
     }
-    let pri_exempt =
-        DIRECT_METHOD_RE.is_match(primary_method) || PAC_OEM_RE.is_match(primary_method);
-    let sec_exempt =
-        DIRECT_METHOD_RE.is_match(secondary_method) || PAC_OEM_RE.is_match(secondary_method);
+    let pri_exempt = is_exempt_method_label(primary_method);
+    let sec_exempt = is_exempt_method_label(secondary_method);
     let pri_low = primary_method.trim().to_lowercase();
     if sec_exempt
         && !pri_exempt
@@ -1608,11 +1658,42 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
         }
     }
 
+    let winner_name = if !primary.winner_name.is_empty() {
+        primary.winner_name.clone()
+    } else if !secondary.winner_name.is_empty() {
+        secondary.winner_name.clone()
+    } else {
+        merged_suppliers.first().cloned().unwrap_or_default()
+    };
+    let norm_winner = if !primary.normalized_winner.is_empty() {
+        primary.normalized_winner.clone()
+    } else if !secondary.normalized_winner.is_empty() {
+        secondary.normalized_winner.clone()
+    } else {
+        normalize_entity_name(&winner_name)
+    };
+
+    let mut norm_suppliers: Vec<String> = Vec::new();
+    let mut seen_ns: HashSet<String> = HashSet::new();
+    for cand in std::iter::once(norm_winner.as_str())
+        .chain(primary.normalized_suppliers.iter().map(String::as_str))
+        .chain(secondary.normalized_suppliers.iter().map(String::as_str))
+    {
+        if !cand.is_empty() && seen_ns.insert(cand.to_string()) {
+            norm_suppliers.push(cand.to_string());
+        }
+    }
+
     let mut merged_awards = primary.awards.clone();
     let mut merged_supplier_vals = primary.supplier_values_inr.clone();
     let mut merged_lot_sigs = primary.lot_signatures.clone();
+    let inherent_split_assumed =
+        primary.inherent_consortium_split_assumed || secondary.inherent_consortium_split_assumed;
     let mut merged_split_assumed =
         primary.consortium_split_assumed_equal || secondary.consortium_split_assumed_equal;
+    let mut merged_supplier_from_auth = primary.supplier_values_from_authoritative_shard;
+    let mut merged_cross_vals = primary.cross_shard_supplier_values_inr.clone();
+    let mut merged_cross_sigs = primary.cross_shard_lot_signatures.clone();
 
     let primary_has_secondary_shard_val = primary
         .award_value_shard
@@ -1629,16 +1710,57 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
         && secondary.award_value_inr.is_some())
         || (primary_has_secondary_shard_val && secondary_has_primary_shard_val);
 
+    let reconcile_cross_shard = |target_total: f64,
+                                 cross_vals: &BTreeMap<String, f64>,
+                                 allow_equal_split: bool,
+                                 out_vals: &mut HashMap<String, f64>,
+                                 out_split_assumed: &mut bool| {
+        if !target_total.is_finite() || cross_vals.values().any(|v| !v.is_finite()) {
+            if let Some(sn) = norm_suppliers.first() {
+                out_vals.insert(sn.clone(), f64::INFINITY);
+            }
+        } else if target_total > 0.0 {
+            let cross_sum: f64 = cross_vals.values().copied().sum();
+            let cross_reconciles = !cross_vals.is_empty()
+                && cross_sum.is_finite()
+                && cross_vals.values().all(|v| v.is_finite() && *v >= 0.0)
+                && (cross_sum - target_total).abs() <= 0.01;
+            if cross_reconciles {
+                *out_vals = cross_vals.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                *out_split_assumed = inherent_split_assumed;
+            } else if allow_equal_split && !norm_suppliers.is_empty() {
+                out_vals.clear();
+                *out_split_assumed = inherent_split_assumed || norm_suppliers.len() > 1;
+                let denom = norm_suppliers.len() as f64;
+                for sn in &norm_suppliers {
+                    *out_vals.entry(sn.clone()).or_insert(0.0) += target_total / denom;
+                }
+            }
+        }
+    };
+
     let award_val: Option<f64> = if same_award_shard {
         let is_exact_dup = !secondary.lot_signatures.is_empty()
             && secondary.lot_signatures.is_subset(&merged_lot_sigs);
         if !is_exact_dup {
             merged_lot_sigs.extend(secondary.lot_signatures.iter().cloned());
             merged_awards.extend(secondary.awards.clone());
-            for (sn, val) in &secondary.supplier_values_inr {
-                *merged_supplier_vals.entry(sn.clone()).or_insert(0.0) += *val;
+            if primary.supplier_values_from_authoritative_shard
+                || secondary.supplier_values_from_authoritative_shard
+            {
+                if !primary.supplier_values_from_authoritative_shard {
+                    merged_supplier_vals.clear();
+                }
+                for (sn, val) in &secondary.supplier_values_inr {
+                    *merged_supplier_vals.entry(sn.clone()).or_insert(0.0) += *val;
+                }
+                merged_supplier_from_auth = true;
+            } else {
+                for (sn, val) in &secondary.supplier_values_inr {
+                    *merged_supplier_vals.entry(sn.clone()).or_insert(0.0) += *val;
+                }
             }
-            match (primary.award_value_inr, secondary.award_value_inr) {
+            let sum_val = match (primary.award_value_inr, secondary.award_value_inr) {
                 (Some(pa), Some(sa)) => {
                     let sum = pa + sa;
                     if sum.is_finite() {
@@ -1650,7 +1772,19 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
                 (Some(pa), None) => Some(pa),
                 (None, Some(sa)) => Some(sa),
                 (None, None) => None,
+            };
+            if !merged_supplier_from_auth && !merged_cross_vals.is_empty() {
+                if let Some(total) = sum_val {
+                    reconcile_cross_shard(
+                        total,
+                        &merged_cross_vals,
+                        true,
+                        &mut merged_supplier_vals,
+                        &mut merged_split_assumed,
+                    );
+                }
             }
+            sum_val
         } else {
             match (primary.award_value_inr, secondary.award_value_inr) {
                 (Some(pa), _) if !pa.is_finite() => Some(f64::INFINITY),
@@ -1664,20 +1798,32 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
                 merged_awards = secondary.awards.clone();
             }
             merged_supplier_vals = secondary.supplier_values_inr.clone();
+            merged_supplier_from_auth = secondary.supplier_values_from_authoritative_shard
+                || !merged_supplier_vals.is_empty();
+            merged_cross_vals.clear();
+            merged_cross_sigs.clear();
             if merged_supplier_vals.is_empty() {
+                if primary_has_secondary_shard_val {
+                    merged_cross_vals = primary
+                        .supplier_values_inr
+                        .iter()
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect();
+                    merged_cross_sigs = primary.lot_signatures.clone();
+                } else if !primary.cross_shard_supplier_values_inr.is_empty() {
+                    merged_cross_vals = primary.cross_shard_supplier_values_inr.clone();
+                    merged_cross_sigs = primary.cross_shard_lot_signatures.clone();
+                }
                 if let Some(sa) = secondary.award_value_inr {
-                    if sa > 0.0
-                        && secondary.normalized_winner.is_empty()
-                        && !primary.normalized_winner.is_empty()
-                    {
-                        if primary.normalized_suppliers.len() > 1 {
-                            merged_split_assumed = true;
-                        }
-                        let denom = primary.normalized_suppliers.len().max(1) as f64;
-                        for sn in &primary.normalized_suppliers {
-                            *merged_supplier_vals.entry(sn.clone()).or_insert(0.0) += sa / denom;
-                        }
-                    }
+                    let allow_equal = secondary.normalized_winner.is_empty()
+                        && !primary.normalized_winner.is_empty();
+                    reconcile_cross_shard(
+                        sa,
+                        &merged_cross_vals,
+                        allow_equal,
+                        &mut merged_supplier_vals,
+                        &mut merged_split_assumed,
+                    );
                 }
             }
             secondary.award_value_inr
@@ -1685,17 +1831,23 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
             if merged_awards.is_empty() && !secondary.awards.is_empty() {
                 merged_awards = secondary.awards.clone();
             }
-            if merged_supplier_vals.is_empty() && !secondary.supplier_values_inr.is_empty() {
-                merged_supplier_vals = secondary.supplier_values_inr.clone();
-            } else if let Some(pa) = primary.award_value_inr {
-                if primary.normalized_winner.is_empty() && !secondary.normalized_winner.is_empty() {
-                    if secondary.normalized_suppliers.len() > 1 {
-                        merged_split_assumed = true;
+            if !primary.supplier_values_from_authoritative_shard {
+                let sec_is_exact_dup = !secondary.lot_signatures.is_empty()
+                    && secondary.lot_signatures.is_subset(&merged_cross_sigs);
+                if !sec_is_exact_dup {
+                    merged_cross_sigs.extend(secondary.lot_signatures.iter().cloned());
+                    for (sn, &val) in &secondary.supplier_values_inr {
+                        *merged_cross_vals.entry(sn.clone()).or_insert(0.0) += val;
                     }
-                    let denom = secondary.normalized_suppliers.len().max(1) as f64;
-                    for sn in &secondary.normalized_suppliers {
-                        *merged_supplier_vals.entry(sn.clone()).or_insert(0.0) += pa / denom;
-                    }
+                }
+                if let Some(pa) = primary.award_value_inr {
+                    reconcile_cross_shard(
+                        pa,
+                        &merged_cross_vals,
+                        true,
+                        &mut merged_supplier_vals,
+                        &mut merged_split_assumed,
+                    );
                 }
             }
             primary.award_value_inr.or(secondary.award_value_inr)
@@ -1736,32 +1888,6 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
     } else {
         (None, "unrecorded".to_string())
     };
-
-    let winner_name = if !primary.winner_name.is_empty() {
-        primary.winner_name.clone()
-    } else if !secondary.winner_name.is_empty() {
-        secondary.winner_name.clone()
-    } else {
-        merged_suppliers.first().cloned().unwrap_or_default()
-    };
-    let norm_winner = if !primary.normalized_winner.is_empty() {
-        primary.normalized_winner.clone()
-    } else if !secondary.normalized_winner.is_empty() {
-        secondary.normalized_winner.clone()
-    } else {
-        normalize_entity_name(&winner_name)
-    };
-
-    let mut norm_suppliers: Vec<String> = Vec::new();
-    let mut seen_ns: HashSet<String> = HashSet::new();
-    for cand in std::iter::once(norm_winner.as_str())
-        .chain(primary.normalized_suppliers.iter().map(String::as_str))
-        .chain(secondary.normalized_suppliers.iter().map(String::as_str))
-    {
-        if !cand.is_empty() && seen_ns.insert(cand.to_string()) {
-            norm_suppliers.push(cand.to_string());
-        }
-    }
 
     let mut doc_roles = primary.doc_roles.clone();
     doc_roles.extend(secondary.doc_roles.clone());
@@ -1852,6 +1978,10 @@ fn merge_extracted_rows(base: &ExtractedRow, other: &ExtractedRow) -> ExtractedR
         normalized_suppliers: norm_suppliers,
         supplier_values_inr: merged_supplier_vals,
         consortium_split_assumed_equal: merged_split_assumed,
+        inherent_consortium_split_assumed: inherent_split_assumed,
+        supplier_values_from_authoritative_shard: merged_supplier_from_auth,
+        cross_shard_supplier_values_inr: merged_cross_vals,
+        cross_shard_lot_signatures: merged_cross_sigs,
         awards: merged_awards,
         award_currency: if !primary.award_currency.is_empty() {
             primary.award_currency.clone()
@@ -2486,14 +2616,14 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         .iter()
         .filter(|r| r.effective_bids == Some(1))
         .count();
-    let authority_single_bid_rate_pct = if !evaluable_bid_rows.is_empty() {
-        Some(round_dp(
-            (single_bid_authority_rows_count as f64 / evaluable_bid_rows.len() as f64) * 100.0,
-            2,
-        ))
+    let authority_sb_rate_cutoffs: &[(f64, bool)] = &[(AUTHORITY_HIGH_SB_RATE_PCT, true)];
+    let authority_single_bid_rate_pct_raw = if !evaluable_bid_rows.is_empty() {
+        Some((single_bid_authority_rows_count as f64 / evaluable_bid_rows.len() as f64) * 100.0)
     } else {
         None
     };
+    let authority_single_bid_rate_pct = authority_single_bid_rate_pct_raw
+        .map(|raw| round_pct_for_metric(raw, authority_sb_rate_cutoffs));
 
     let awarded_authority_rows: Vec<&ExtractedRow> = authority_rows
         .iter()
@@ -2657,21 +2787,32 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         });
     }
 
-    let winner_share_by_count_pct = if authority_awarded_tenders > 0 && winner_total_wins > 0 {
-        Some(round_dp(
-            (winner_total_wins as f64 / authority_awarded_tenders as f64) * 100.0,
-            2,
-        ))
+    let winner_count_share_cutoffs: &[(f64, bool)] = &[
+        (REPEAT_WINNER_SHARE_COUNT_PCT, false),
+        (EXEMPT_OVERRIDE_SHARE_PCT, false),
+    ];
+    let winner_value_share_cutoffs: &[(f64, bool)] = &[
+        (REPEAT_WINNER_SHARE_VALUE_PCT, false),
+        (EXEMPT_OVERRIDE_SHARE_PCT, false),
+        (40.0, false),
+        (50.0, false),
+    ];
+    let winner_share_by_count_pct_raw = if authority_awarded_tenders > 0 && winner_total_wins > 0 {
+        Some((winner_total_wins as f64 / authority_awarded_tenders as f64) * 100.0)
     } else {
         None
     };
-    let winner_share_by_value_pct =
+    let winner_share_by_count_pct = winner_share_by_count_pct_raw
+        .map(|raw| round_pct_for_metric(raw, winner_count_share_cutoffs));
+    let winner_share_by_value_pct_raw =
         if authority_total_value_inr > 0.0 && winner_cohort_total_inr > 0.0 {
             let ratio = (winner_cohort_total_inr / authority_total_value_inr) * 100.0;
-            ratio.is_finite().then(|| round_dp(ratio, 2))
+            ratio.is_finite().then_some(ratio)
         } else {
             None
         };
+    let winner_share_by_value_pct = winner_share_by_value_pct_raw
+        .map(|raw| round_pct_for_metric(raw, winner_value_share_cutoffs));
 
     let target_cat_norm = clean_str(&target.category, 120).to_lowercase();
     let cat_stream: Vec<&ExtractedRow> = awarded_authority_rows
@@ -2736,19 +2877,19 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             && winner_cohort_total_inr >= EXEMPT_OVERRIDE_MIN_VALUE_INR)
             || (winner_total_wins >= REPEAT_WINNER_MIN_WINS
                 && authority_awarded_tenders >= AUTHORITY_MIN_EVALUABLE_TENDERS
-                && winner_share_by_count_pct.unwrap_or(0.0) >= EXEMPT_OVERRIDE_SHARE_PCT)
+                && winner_share_by_count_pct_raw.unwrap_or(0.0) >= EXEMPT_OVERRIDE_SHARE_PCT)
             || (winner_total_wins >= REPEAT_WINNER_MIN_WINS
                 && authority_valued_awards >= AUTHORITY_MIN_EVALUABLE_TENDERS
-                && winner_share_by_value_pct.unwrap_or(0.0) >= EXEMPT_OVERRIDE_SHARE_PCT));
+                && winner_share_by_value_pct_raw.unwrap_or(0.0) >= EXEMPT_OVERRIDE_SHARE_PCT));
 
     let repeat_winner_triggered = !target_winner_key.is_empty()
         && winner_total_wins >= REPEAT_WINNER_MIN_WINS
         && (winner_total_wins >= REPEAT_WINNER_PERSISTENT_WINS
             || consecutive_win_streak >= REPEAT_WINNER_STREAK_MIN
             || (authority_awarded_tenders >= AUTHORITY_MIN_EVALUABLE_TENDERS
-                && winner_share_by_count_pct.unwrap_or(0.0) >= REPEAT_WINNER_SHARE_COUNT_PCT)
+                && winner_share_by_count_pct_raw.unwrap_or(0.0) >= REPEAT_WINNER_SHARE_COUNT_PCT)
             || (authority_valued_awards >= AUTHORITY_MIN_EVALUABLE_TENDERS
-                && winner_share_by_value_pct.unwrap_or(0.0) >= REPEAT_WINNER_SHARE_VALUE_PCT));
+                && winner_share_by_value_pct_raw.unwrap_or(0.0) >= REPEAT_WINNER_SHARE_VALUE_PCT));
 
     let target_value = target.value_inr.unwrap_or(0.0);
     let audited_inr = clamp_nonneg_finite(round_dp(target_value, 2));
@@ -2872,7 +3013,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             triggered_rules.push("P7-SHORT-BID-WINDOW");
         }
         if evaluable_bid_rows.len() >= AUTHORITY_MIN_EVALUABLE_TENDERS
-            && authority_single_bid_rate_pct.unwrap_or(0.0) > AUTHORITY_HIGH_SB_RATE_PCT
+            && authority_single_bid_rate_pct_raw.unwrap_or(0.0) > AUTHORITY_HIGH_SB_RATE_PCT
         {
             triggered_rules.push("P7-HIGH-AUTHORITY-SB-RATE");
         }
@@ -2944,7 +3085,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             triggered_rules.push("P7-SHORT-BID-WINDOW");
         }
         if evaluable_bid_rows.len() >= AUTHORITY_MIN_EVALUABLE_TENDERS
-            && authority_single_bid_rate_pct.unwrap_or(0.0) > AUTHORITY_HIGH_SB_RATE_PCT
+            && authority_single_bid_rate_pct_raw.unwrap_or(0.0) > AUTHORITY_HIGH_SB_RATE_PCT
         {
             triggered_rules.push("P7-HIGH-AUTHORITY-SB-RATE");
         }
@@ -2966,7 +3107,7 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             Severity::High
         } else if target_value >= 2_500_000.0
             || (evaluable_bid_rows.len() >= AUTHORITY_MIN_EVALUABLE_TENDERS
-                && authority_single_bid_rate_pct.unwrap_or(0.0) > AUTHORITY_HIGH_SB_RATE_PCT)
+                && authority_single_bid_rate_pct_raw.unwrap_or(0.0) > AUTHORITY_HIGH_SB_RATE_PCT)
         {
             Severity::Medium
         } else {
@@ -2987,12 +3128,12 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             triggered_rules.push("P7-CONSECUTIVE-WIN-STREAK");
         }
         if authority_awarded_tenders >= AUTHORITY_MIN_EVALUABLE_TENDERS
-            && winner_share_by_count_pct.unwrap_or(0.0) >= REPEAT_WINNER_SHARE_COUNT_PCT
+            && winner_share_by_count_pct_raw.unwrap_or(0.0) >= REPEAT_WINNER_SHARE_COUNT_PCT
         {
             triggered_rules.push("P7-HIGH-AWARD-COUNT-SHARE");
         }
         if authority_valued_awards >= AUTHORITY_MIN_EVALUABLE_TENDERS
-            && winner_share_by_value_pct.unwrap_or(0.0) >= REPEAT_WINNER_SHARE_VALUE_PCT
+            && winner_share_by_value_pct_raw.unwrap_or(0.0) >= REPEAT_WINNER_SHARE_VALUE_PCT
         {
             triggered_rules.push("P7-HIGH-AWARD-VALUE-SHARE");
         }
@@ -3001,13 +3142,13 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         }
 
         if winner_total_wins >= 10
-            || (winner_share_by_value_pct.unwrap_or(0.0) >= 50.0
+            || (winner_share_by_value_pct_raw.unwrap_or(0.0) >= 50.0
                 && winner_cohort_total_inr >= 50_000_000.0)
             || winner_cohort_total_inr >= 250_000_000.0
         {
             Severity::Critical
         } else if winner_total_wins >= 5
-            || winner_share_by_value_pct.unwrap_or(0.0) >= 40.0
+            || winner_share_by_value_pct_raw.unwrap_or(0.0) >= 40.0
             || winner_cohort_total_inr >= 50_000_000.0
         {
             Severity::High
@@ -3289,13 +3430,17 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
     };
 
     let mut share_bits: Vec<String> = Vec::new();
-    if let Some(sc) = winner_share_by_count_pct {
+    if let Some(sc) = winner_share_by_count_pct_raw {
         share_bits.push(format!(
-            "{sc:.1}% of {authority_awarded_tenders} authority awards"
+            "{}% of {authority_awarded_tenders} authority awards",
+            format_pct_for_display(sc, winner_count_share_cutoffs)
         ));
     }
-    if let Some(sv) = winner_share_by_value_pct {
-        share_bits.push(format!("{sv:.1}% by value"));
+    if let Some(sv) = winner_share_by_value_pct_raw {
+        share_bits.push(format!(
+            "{}% by value",
+            format_pct_for_display(sv, winner_value_share_cutoffs)
+        ));
     }
     let share_clause = if share_bits.is_empty() {
         String::new()
@@ -3462,8 +3607,8 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
                 "rule={rule_triggered}; jurisdiction={safe_jurisdiction}"
             )),
         );
-        let rate_str = authority_single_bid_rate_pct
-            .map(|r| format!("{r:.1}%"))
+        let rate_str = authority_single_bid_rate_pct_raw
+            .map(|r| format!("{}%", format_pct_for_display(r, authority_sb_rate_cutoffs)))
             .unwrap_or_else(|| "unrecorded".to_string());
         citations.push(Citation {
             role: Some("statutory_benchmark".to_string()),
@@ -5687,5 +5832,500 @@ mod tests {
         }));
         let er4 = extract_row(&precomputed, 1, &fm, "India", "FY2024-25", false);
         assert_eq!(er4.bid_window_days, Some(13));
+    }
+
+    #[test]
+    fn eng04_gepnic_aoc_verbatim_headers_extract_award_date_and_tender_estimate() {
+        let fm = HashMap::new();
+        let gepnic_row = rec(json!({
+            "document": "secondary",
+            "Tender ID": "2024_AS_99999_1",
+            "Organisation Chain": "Public Works Department, Assam",
+            "Name of the Bidder": "Assam Infra Co",
+            "Contract Date :": "15-May-2024",
+            "Tender Value in ₹": "45,00,000",
+            "Contract Value": "42,00,000"
+        }));
+        let er = extract_row(&gepnic_row, 2, &fm, "Assam", "FY2021-22", false);
+        assert_eq!(
+            er.award_date,
+            NaiveDate::from_ymd_opt(2024, 5, 15),
+            "Contract Date : must parse into award_date"
+        );
+        assert_eq!(
+            er.tender_estimate_inr,
+            Some(4_500_000.0),
+            "Tender Value in ₹ must parse into tender_estimate_inr"
+        );
+        assert_eq!(
+            er.fiscal_year, "FY2024-25",
+            "award_date from Contract Date : must drive FY2024-25 instead of fallback FY2021-22"
+        );
+    }
+
+    #[test]
+    fn eng14_cross_shard_merge_reconciles_multi_lot_secondary_supplier_values() {
+        let fm = HashMap::new();
+        let pri = extract_row(
+            &rec(json!({
+                "tender_id": "T-MULTILOT-1",
+                "buyer_name": "PWD",
+                "bid_count": 2,
+                "award_value_inr": 5_000_000.0
+            })),
+            1,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+        let sec_lot1 = extract_row(
+            &rec(json!({
+                "document": "secondary",
+                "tender_id": "T-MULTILOT-1",
+                "lot_id": "L1",
+                "buyer_name": "PWD",
+                "vendor_name": "Alpha",
+                "award_value_inr": 2_000_000.0
+            })),
+            2,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+        let sec_lot2 = extract_row(
+            &rec(json!({
+                "document": "secondary",
+                "tender_id": "T-MULTILOT-1",
+                "lot_id": "L2",
+                "buyer_name": "PWD",
+                "vendor_name": "Beta",
+                "award_value_inr": 3_000_000.0
+            })),
+            3,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+
+        // Primary-first order: must reconcile both lots (20L + 30L == 50L) and retain Beta!
+        let m_pri_first = merge_extracted_rows(&merge_extracted_rows(&pri, &sec_lot1), &sec_lot2);
+        assert_eq!(m_pri_first.award_value_inr, Some(5_000_000.0));
+        assert_eq!(
+            m_pri_first.supplier_values_inr.get("alpha"),
+            Some(&2_000_000.0)
+        );
+        assert_eq!(
+            m_pri_first.supplier_values_inr.get("beta"),
+            Some(&3_000_000.0)
+        );
+        assert!(!m_pri_first.consortium_split_assumed_equal);
+
+        // Secondary-first order must produce identical allocations.
+        let m_sec_first = merge_extracted_rows(&merge_extracted_rows(&sec_lot1, &sec_lot2), &pri);
+        assert_eq!(
+            m_sec_first.supplier_values_inr.get("alpha"),
+            Some(&2_000_000.0)
+        );
+        assert_eq!(
+            m_sec_first.supplier_values_inr.get("beta"),
+            Some(&3_000_000.0)
+        );
+        assert!(!m_sec_first.consortium_split_assumed_equal);
+
+        // Unreconciled secondary lots (20L + 15L = 35L != 50L): must distribute primary 50L equally with flag.
+        let sec_lot2_mismatch = extract_row(
+            &rec(json!({
+                "document": "secondary",
+                "tender_id": "T-MULTILOT-1",
+                "lot_id": "L2",
+                "buyer_name": "PWD",
+                "vendor_name": "Beta",
+                "award_value_inr": 1_500_000.0
+            })),
+            4,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+        let m_unrec =
+            merge_extracted_rows(&merge_extracted_rows(&pri, &sec_lot1), &sec_lot2_mismatch);
+        assert_eq!(m_unrec.supplier_values_inr.get("alpha"), Some(&2_500_000.0));
+        assert_eq!(m_unrec.supplier_values_inr.get("beta"), Some(&2_500_000.0));
+        assert!(m_unrec.consortium_split_assumed_equal);
+    }
+
+    #[test]
+    fn eng37_unrounded_percentage_thresholds_and_boundary_formatting() {
+        // 1. Winner count share = 3/13 = 23.08% (< 25% count cutoff) and value share =
+        //    29,996,000 / 100,000,000 = 29.996% (< 30% value cutoff).
+        //    Old pre-rounded code rounded 29.996% -> 30.0% and falsely triggered P7-REPEAT-WINNER!
+        let mut recs_under_30 = Vec::new();
+        for i in 0..3 {
+            recs_under_30.push(rec(json!({
+                "tender_id": format!("T-W-{i}"),
+                "buyer_name": "PWD Boundary",
+                "vendor_name": "Alpha Co",
+                "procurement_method": "open",
+                "bid_count": 3,
+                "award_date": format!("2024-01-{:02}", i * 2 + 1),
+                "award_value_inr": if i == 0 { 9_996_000.0 } else { 10_000_000.0 }
+            })));
+        }
+        for i in 0..10 {
+            recs_under_30.push(rec(json!({
+                "tender_id": format!("T-O-{i}"),
+                "buyer_name": "PWD Boundary",
+                "vendor_name": format!("Other Co {i}"),
+                "procurement_method": "open",
+                "bid_count": 3,
+                "award_date": format!("2024-01-{:02}", i + 2),
+                "award_value_inr": if i == 0 { 7_004_000.0 } else { 7_000_000.0 }
+            })));
+        }
+        // Alpha total = 29,996,000; Other total = 70,004,000; Grand total = 100,000,000 -> 29.996%
+        let ctx_u30 = base_ctx(json!({
+            "case_key": "eng37-under-30",
+            "audit_mode": "repeat_winner",
+            "record_selector": {"match_field": "tender_id", "match_value": "T-W-0"}
+        }));
+        let out_u30 = run_p7(&recs_under_30, &ctx_u30).expect("eng37 under 30");
+        assert!(
+            out_u30.leads.is_empty(),
+            "29.996% value share must NOT round up to 30.0% and trigger P7-REPEAT-WINNER"
+        );
+        assert_eq!(out_u30.cleared_count, 1);
+
+        // 2. Authority single-bid rate = 35.004% (e.g. 35004/100000 -> use 71/202 = 35.148% or 7001/20000? Let's use 1001/2860? No, small cohort:
+        //    Actually 35.004% needs denominator ~2500; 700/2000 = 35.0%, 701/2000 = 35.05%, 3501/10000 = 35.01%, 8751/25000 = 35.004%.
+        //    Keep unit test fast: test helper directly for 35.004% and 29.996% and 49.996%, AND test 49.996% severity via run_p7 on a small 10-row cohort!).
+        assert_eq!(round_pct_for_metric(29.996, &[(30.0, false)]), 29.996);
+        assert_eq!(format_pct_for_display(29.996, &[(30.0, false)]), "29.9960");
+        assert_eq!(round_pct_for_metric(35.004, &[(35.0, true)]), 35.004);
+        assert_eq!(format_pct_for_display(35.004, &[(35.0, true)]), "35.0040");
+        assert_eq!(round_pct_for_metric(49.996, &[(50.0, false)]), 49.996);
+        assert_eq!(format_pct_for_display(49.996, &[(50.0, false)]), "49.9960");
+
+        // 3. 49.996% value share with >= 5 Cr cohort total must stay High, NOT escalate to Critical (>= 50.0%).
+        let mut recs_49996 = Vec::new();
+        for i in 0..3 {
+            recs_49996.push(rec(json!({
+                "tender_id": format!("T-HI-{i}"),
+                "buyer_name": "PWD Severity",
+                "vendor_name": "Big Co",
+                "procurement_method": "open",
+                "bid_count": 3,
+                "award_date": format!("2024-02-0{}", i * 2 + 1),
+                "award_value_inr": 20_000_000.0
+            })));
+        }
+        // Big Co total = 60,000,000. Set Others total = 60,009,601 -> total = 120,009,601 -> 49.99600%
+        for i in 0..7 {
+            let v = if i == 0 { 12_009_601.0 } else { 8_000_000.0 };
+            recs_49996.push(rec(json!({
+                "tender_id": format!("T-OHI-{i}"),
+                "buyer_name": "PWD Severity",
+                "vendor_name": format!("Rival {i}"),
+                "procurement_method": "open",
+                "bid_count": 3,
+                "award_date": format!("2024-02-0{}", i + 2),
+                "award_value_inr": v
+            })));
+        }
+        let ctx_hi = base_ctx(json!({
+            "case_key": "eng37-49996",
+            "audit_mode": "repeat_winner",
+            "record_selector": {"match_field": "tender_id", "match_value": "T-HI-0"}
+        }));
+        let out_hi = run_p7(&recs_49996, &ctx_hi).expect("eng37 49.996");
+        assert_eq!(out_hi.leads.len(), 1);
+        assert_eq!(
+            out_hi.leads[0].severity,
+            Severity::High,
+            "49.996% share must remain High and not escalate to Critical via 2dp rounding"
+        );
+        assert!(
+            out_hi.leads[0].anomaly_metrics["winner_share_by_value_pct"]
+                .as_f64()
+                .unwrap()
+                < 50.0
+        );
+    }
+
+    #[test]
+    fn eng38_merge_procurement_method_preserves_bare_pac_secondary_exemption() {
+        assert_eq!(merge_procurement_method("open", "PAC"), "PAC");
+        assert_eq!(merge_procurement_method("open", "pac/oem"), "pac/oem");
+
+        let recs = vec![
+            rec(json!({
+                "tender_id": "T-PAC-MERGE-1",
+                "buyer_name": "AIIMS",
+                "vendor_name": "OEM Medical Ltd",
+                "procurement_method": "open",
+                "bid_count": 1,
+                "award_value_inr": 15_000_000.0
+            })),
+            rec(json!({
+                "document": "secondary",
+                "tender_id": "T-PAC-MERGE-1",
+                "buyer_name": "AIIMS",
+                "vendor_name": "OEM Medical Ltd",
+                "procurement_method": "PAC",
+                "award_value_inr": 15_000_000.0
+            })),
+        ];
+        let ctx = base_ctx(json!({
+            "case_key": "eng38-pac",
+            "audit_mode": "single_bidder",
+            "record_selector": {"match_field": "tender_id", "match_value": "T-PAC-MERGE-1"}
+        }));
+        let out = run_p7(&recs, &ctx).expect("eng38 pac merge");
+        assert!(
+            out.leads.is_empty(),
+            "bare secondary PAC must clear single-bidder tender"
+        );
+        assert_eq!(out.cleared_count, 1);
+        assert_eq!(out.engine_meta["verdict"], json!("cleared_exempt"));
+    }
+
+    #[test]
+    fn rev_r06_secondary_supersedes_primary_val_is_order_independent() {
+        let fm = HashMap::new();
+        let pri_no_val = extract_row(
+            &rec(json!({
+                "tender_id": "T-REV-R06",
+                "buyer_name": "PWD",
+                "bid_count": 2
+            })),
+            1,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+        let pri_with_val = extract_row(
+            &rec(json!({
+                "tender_id": "T-REV-R06",
+                "buyer_name": "PWD",
+                "bid_count": 2,
+                "award_value_inr": 5_000_000.0
+            })),
+            2,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+        let sec_lot1 = extract_row(
+            &rec(json!({
+                "document": "secondary",
+                "tender_id": "T-REV-R06",
+                "lot_id": "L1",
+                "buyer_name": "PWD",
+                "vendor_name": "Alpha",
+                "award_value_inr": 2_000_000.0
+            })),
+            3,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+        let sec_lot2 = extract_row(
+            &rec(json!({
+                "document": "secondary",
+                "tender_id": "T-REV-R06",
+                "lot_id": "L2",
+                "buyer_name": "PWD",
+                "vendor_name": "Beta",
+                "award_value_inr": 3_000_000.0
+            })),
+            4,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+        let sec_lot2_mismatch = extract_row(
+            &rec(json!({
+                "document": "secondary",
+                "tender_id": "T-REV-R06",
+                "lot_id": "L2",
+                "buyer_name": "PWD",
+                "vendor_name": "Beta",
+                "award_value_inr": 1_500_000.0
+            })),
+            5,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+
+        let perms: [[usize; 4]; 24] = [
+            [0, 1, 2, 3],
+            [0, 1, 3, 2],
+            [0, 2, 1, 3],
+            [0, 2, 3, 1],
+            [0, 3, 1, 2],
+            [0, 3, 2, 1],
+            [1, 0, 2, 3],
+            [1, 0, 3, 2],
+            [1, 2, 0, 3],
+            [1, 2, 3, 0],
+            [1, 3, 0, 2],
+            [1, 3, 2, 0],
+            [2, 0, 1, 3],
+            [2, 0, 3, 1],
+            [2, 1, 0, 3],
+            [2, 1, 3, 0],
+            [2, 3, 0, 1],
+            [2, 3, 1, 0],
+            [3, 0, 1, 2],
+            [3, 0, 2, 1],
+            [3, 1, 0, 2],
+            [3, 1, 2, 0],
+            [3, 2, 0, 1],
+            [3, 2, 1, 0],
+        ];
+
+        // 1. Reconciling case (20L + 30L == 50L): all 24 permutations must agree identically.
+        let reconciling = [&pri_no_val, &pri_with_val, &sec_lot1, &sec_lot2];
+        for p in &perms {
+            let merged = p[1..].iter().fold(reconciling[p[0]].clone(), |acc, &idx| {
+                merge_extracted_rows(&acc, reconciling[idx])
+            });
+            assert_eq!(merged.award_value_inr, Some(5_000_000.0), "perm {p:?}");
+            assert_eq!(
+                merged.supplier_values_inr.get("alpha"),
+                Some(&2_000_000.0),
+                "perm {p:?} alpha"
+            );
+            assert_eq!(
+                merged.supplier_values_inr.get("beta"),
+                Some(&3_000_000.0),
+                "perm {p:?} beta"
+            );
+            assert!(
+                !merged.consortium_split_assumed_equal,
+                "perm {p:?} must not mark reconciled lots as equal split"
+            );
+        }
+
+        // 2. Unreconciled case (20L + 15L != 50L): all 24 permutations must fall back to equal 25L/25L split.
+        let unreconciled = [&pri_no_val, &pri_with_val, &sec_lot1, &sec_lot2_mismatch];
+        for p in &perms {
+            let merged = p[1..].iter().fold(unreconciled[p[0]].clone(), |acc, &idx| {
+                merge_extracted_rows(&acc, unreconciled[idx])
+            });
+            assert_eq!(
+                merged.award_value_inr,
+                Some(5_000_000.0),
+                "unrec perm {p:?}"
+            );
+            assert_eq!(
+                merged.supplier_values_inr.get("alpha"),
+                Some(&2_500_000.0),
+                "unrec perm {p:?} alpha"
+            );
+            assert_eq!(
+                merged.supplier_values_inr.get("beta"),
+                Some(&2_500_000.0),
+                "unrec perm {p:?} beta"
+            );
+            assert!(
+                merged.consortium_split_assumed_equal,
+                "unrec perm {p:?} must mark equal split"
+            );
+        }
+
+        // 3. Duplicate SecLot1 arriving after PriNoVal -> SecLot1 -> PriWithVal must stay deduped via seeded cross_sigs.
+        let with_dup = merge_extracted_rows(
+            &merge_extracted_rows(
+                &merge_extracted_rows(&merge_extracted_rows(&pri_no_val, &sec_lot1), &pri_with_val),
+                &sec_lot1,
+            ),
+            &sec_lot2,
+        );
+        assert_eq!(
+            with_dup.supplier_values_inr.get("alpha"),
+            Some(&2_000_000.0)
+        );
+        assert_eq!(with_dup.supplier_values_inr.get("beta"), Some(&3_000_000.0));
+        assert!(!with_dup.consortium_split_assumed_equal);
+    }
+
+    #[test]
+    fn eng14_reconcile_cross_shard_uses_deterministic_btreemap_summation_order() {
+        let fm: HashMap<String, Option<String>> = HashMap::new();
+        let pri = extract_row(
+            &rec(json!({
+                "document": "primary",
+                "tender_id": "T-ENG14-DET",
+                "buyer_name": "PWD",
+                "award_value_inr": 5_000_001.0
+            })),
+            1,
+            &fm,
+            "India",
+            "FY2024-25",
+            false,
+        );
+        let lots = [
+            ("L1", "Gamma Works", 2_000_000.34),
+            ("L2", "Alpha Works", 1_000_000.33),
+            ("L3", "Beta Works", 2_000_000.33),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (lot, vendor, amt))| {
+            extract_row(
+                &rec(json!({
+                    "document": "secondary",
+                    "tender_id": "T-ENG14-DET",
+                    "lot_id": lot,
+                    "buyer_name": "PWD",
+                    "vendor_name": vendor,
+                    "award_value_inr": amt
+                })),
+                (i + 2) as i64,
+                &fm,
+                "India",
+                "FY2024-25",
+                false,
+            )
+        })
+        .collect::<Vec<_>>();
+
+        let fwd = lots
+            .iter()
+            .fold(pri.clone(), |acc, lot| merge_extracted_rows(&acc, lot));
+        let rev = lots
+            .iter()
+            .rev()
+            .fold(pri, |acc, lot| merge_extracted_rows(&acc, lot));
+        let expected_keys = vec![
+            "alpha works".to_string(),
+            "beta works".to_string(),
+            "gamma works".to_string(),
+        ];
+        assert_eq!(
+            fwd.cross_shard_supplier_values_inr
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            expected_keys
+        );
+        assert_eq!(
+            fwd.cross_shard_supplier_values_inr,
+            rev.cross_shard_supplier_values_inr
+        );
+        assert_eq!(fwd.supplier_values_inr, rev.supplier_values_inr);
+        assert!(!fwd.consortium_split_assumed_equal);
+        assert!(!rev.consortium_split_assumed_equal);
     }
 }

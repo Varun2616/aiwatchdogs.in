@@ -1,4 +1,4 @@
-import { findingReview } from '../lib/findingReview';
+import { findingReview, isRtiHeld } from '../lib/findingReview';
 import '../styles/finding-badges.css';
 import { AgentBadge, isKnownAgent } from './AgentLogos';
 import { CheckCircle2, CircleDashed, FileText, ShieldAlert, ShieldCheck } from 'lucide-react';
@@ -255,7 +255,9 @@ export function FindingCard({ finding, onSelect, compact = false }: FindingCardP
                 : FINDING_TAGS.corrected.label}
             </span>
           )}
-          {!isQuarantined && (finding.has_rti_draft || finding.rti_draft) && (
+          {!isQuarantined &&
+            !isRtiHeld(finding, finding.rti_draft) &&
+            (finding.has_rti_draft || Boolean(finding.rti_draft && !finding.rti_draft.is_preview)) && (
             <span className={ACTION_TAGS.rti_draft.badgeClass} title={ACTION_TAGS.rti_draft.description}>
               {ACTION_TAGS.rti_draft.label}
             </span>

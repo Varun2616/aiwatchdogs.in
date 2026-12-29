@@ -783,6 +783,74 @@ async fn aw011_polite_wait_duration_max_does_not_panic() {
     );
 }
 
+#[tokio::test]
+async fn cli03_read_pinned_cached_artifact_bytes_honors_disable_cache_env() {
+    let mut env = EnvGuard::write().await;
+    let tmp = TempDir::new().expect("tmp");
+    let cdir = tmp.path().join("cache_0700");
+    std::fs::create_dir_all(&cdir).expect("mkdir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cdir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+    }
+
+    let url = "https://indiabudget.gov.in/cli03-disable-cache.pdf";
+    let payload = b"%PDF-1.4\ncli03 disable cache check\n%%EOF\n";
+    let sha = aiwatchdogs_core::safety::compute_sha256(payload);
+    let url_hash = aiwatchdogs_core::safety::compute_sha256(url.as_bytes());
+    std::fs::write(cdir.join(format!("{url_hash}.bin")), payload).expect("write bin");
+    let meta = serde_json::json!({
+        "url": url,
+        "final_url": url,
+        "content_type": "application/pdf",
+        "sha256": sha,
+        "byte_size": payload.len(),
+        "fetched_at": "2026-12-27T00:00:00Z",
+    });
+    std::fs::write(
+        cdir.join(format!("{url_hash}.meta.json")),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .expect("write meta");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            cdir.join(format!("{url_hash}.bin")),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .expect("chmod bin");
+        std::fs::set_permissions(
+            cdir.join(format!("{url_hash}.meta.json")),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .expect("chmod meta");
+    }
+
+    env.remove("AIWATCHDOGS_DISABLE_CACHE");
+    let hit = aiwatchdogs_connectors::read_pinned_cached_artifact_bytes(
+        &[url],
+        &sha,
+        1024 * 1024,
+        Some(&cdir),
+    );
+    assert_eq!(hit.as_deref(), Some(payload.as_slice()));
+
+    env.set("AIWATCHDOGS_DISABLE_CACHE", "1");
+    let disabled = aiwatchdogs_connectors::read_pinned_cached_artifact_bytes(
+        &[url],
+        &sha,
+        1024 * 1024,
+        Some(&cdir),
+    );
+    assert!(
+        disabled.is_none(),
+        "CLI-03: AIWATCHDOGS_DISABLE_CACHE=1 must disable cached PDF lookup"
+    );
+}
+
 #[test]
 fn meta_every_test_in_file_holds_env_lock() {
     common::assert_every_test_holds_env_lock(

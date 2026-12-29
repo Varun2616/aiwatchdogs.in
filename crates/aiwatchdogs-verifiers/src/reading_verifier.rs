@@ -38,7 +38,7 @@ static COMPOUND_SCALE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid COMPOUND_SCALE_RE")
 });
 static DEVANAGARI_COMPOUND_SCALE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:(लाखों|लाख)\s+(करोड़ों|करोडों|करोड़|करोड)|(हज़ारों|हजारों|हज़ार|हजार)\s+(करोड़ों|करोडों|करोड़|करोड))")
+    Regex::new(r"(?:(लाखों|लाख)\s+(करोड़ों|करोडों|करोड़|करोड)|(हज़ारों|हजारों|हज़ार|हजार)\s+(करोड़ों|करोडों|करोड़|करोड)|(सौ)\s+(करोड़ों|करोडों|करोड़|करोड)|(सौ)\s+(लाखों|लाख))")
         .expect("valid DEVANAGARI_COMPOUND_SCALE_RE")
 });
 static ACCOUNTING_NEG_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -255,6 +255,7 @@ const ENTITY_GROUNDING_STOPWORDS: &[&str] = &[
     "over",
     "about",
     "state",
+    "union",
     "india",
     "govt",
     "government",
@@ -262,6 +263,25 @@ const ENTITY_GROUNDING_STOPWORDS: &[&str] = &[
     "department",
     "dept",
     "office",
+    "directorate",
+    "secretariat",
+    "board",
+    "authority",
+    "commission",
+    "corporation",
+    "corp",
+    "company",
+    "council",
+    "public",
+    "national",
+    "central",
+    "municipal",
+    "district",
+    "scheme",
+    "mission",
+    "project",
+    "programme",
+    "program",
     "total",
     "year",
     "years",
@@ -368,7 +388,7 @@ fn is_standalone_profile_page_title(
     }
     let title_matches_entity = norm_title == entity_norm
         || (!norm_title.is_empty()
-            && entity_norm.contains(norm_title.as_str())
+            && norm_quote_matches_text(norm_title, entity_norm)
             && norm_title.chars().count() >= 3)
         || (!entity_words.is_empty() && title_words.iter().all(|tw| entity_words.contains(tw)));
     if !title_matches_entity {
@@ -538,6 +558,20 @@ pub(crate) fn norm_text(text: &str) -> String {
 fn is_meaningful_header(header: &str) -> bool {
     let norm = norm_text(header);
     norm.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+}
+
+/// Reject punctuation-only text fields (`"."`, `"/"`, `"-"`, `"_"`, `"%"`, `"₹"`, `"???"`)
+/// whose characters survive `PUNCT_NORM_RE` (`VER-02`). `unit` is exempted for `"₹"` / `"%"`.
+fn has_meaningful_text_for_field(field_name: &str, trimmed: &str) -> bool {
+    if trimmed.is_empty() || norm_text(trimmed).is_empty() {
+        return false;
+    }
+    if field_name == "unit" {
+        return trimmed
+            .chars()
+            .any(|c| c.is_alphanumeric() || matches!(c, '₹' | '%'));
+    }
+    trimmed.chars().any(char::is_alphanumeric)
 }
 
 pub(crate) fn round4(val: f64) -> f64 {
@@ -1240,7 +1274,9 @@ fn find_norm_quote_match_span_from(
         let next_ch = after.chars().next();
 
         let left_ok = if first.is_ascii_digit() {
-            let prev_word = prev_ch.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let prev_word = prev_ch.is_some_and(|c| {
+                c.is_alphanumeric() || c == '_' || is_devanagari_combining_mark(c)
+            });
             let prev_minus = prev_ch == Some('-');
             let prev_decimal_dot = before.ends_with('.')
                 && before[..before.len() - 1]
@@ -1249,9 +1285,12 @@ fn find_norm_quote_match_span_from(
                     .is_none_or(|c| !c.is_alphabetic());
             !prev_word && !prev_minus && !prev_decimal_dot
         } else if first == '-' {
-            !prev_ch.is_some_and(|c| c.is_alphanumeric() || c == '_')
-        } else if first.is_alphanumeric() || first == '_' {
-            let prev_word = prev_ch.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            !prev_ch
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || is_devanagari_combining_mark(c))
+        } else if first.is_alphanumeric() || first == '_' || is_devanagari_combining_mark(first) {
+            let prev_word = prev_ch.is_some_and(|c| {
+                c.is_alphanumeric() || c == '_' || is_devanagari_combining_mark(c)
+            });
             let prev_digit_dot = before.ends_with('.')
                 && before[..before.len() - 1]
                     .chars()
@@ -1264,20 +1303,23 @@ fn find_norm_quote_match_span_from(
             true
         };
 
-        let right_ok = if last.is_alphanumeric() || last == '_' {
-            let next_word = next_ch.is_some_and(|c| c.is_alphanumeric() || c == '_');
-            let next_dot_digit = after.starts_with('.')
-                && after[1..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit());
-            let next_pct = last.is_ascii_digit() && next_ch == Some('%');
-            !next_word && !next_dot_digit && !next_pct
-        } else if last == '.' {
-            !next_ch.is_some_and(|c| c.is_ascii_digit())
-        } else {
-            true
-        };
+        let right_ok =
+            if last.is_alphanumeric() || last == '_' || is_devanagari_combining_mark(last) {
+                let next_word = next_ch.is_some_and(|c| {
+                    c.is_alphanumeric() || c == '_' || is_devanagari_combining_mark(c)
+                });
+                let next_dot_digit = after.starts_with('.')
+                    && after[1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit());
+                let next_pct = last.is_ascii_digit() && next_ch == Some('%');
+                !next_word && !next_dot_digit && !next_pct
+            } else if last == '.' {
+                !next_ch.is_some_and(|c| c.is_ascii_digit())
+            } else {
+                true
+            };
 
         if left_ok && right_ok {
             return Some((start, end));
@@ -1599,10 +1641,25 @@ fn extract_compound_scale_multipliers_and_mask(text: &str) -> (BTreeSet<u64>, St
     }
     for caps in DEVANAGARI_COMPOUND_SCALE_RE.captures_iter(text) {
         let Some(full) = caps.get(0) else { continue };
+        let prev_word = text[..full.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphabetic() || is_devanagari_combining_mark(c));
+        let next_word = text[full.end()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || is_devanagari_combining_mark(c));
+        if prev_word || next_word {
+            continue;
+        }
         if caps.get(1).is_some() {
-            found.insert(1_000_000_000_000.0_f64.to_bits());
+            found.insert(1_000_000_000_000.0_f64.to_bits()); // लाख करोड़ = 1e12
         } else if caps.get(3).is_some() {
-            found.insert(10_000_000_000.0_f64.to_bits());
+            found.insert(10_000_000_000.0_f64.to_bits()); // हज़ार करोड़ = 1e10
+        } else if caps.get(5).is_some() {
+            found.insert(1_000_000_000.0_f64.to_bits()); // सौ करोड़ = 1e9
+        } else if caps.get(7).is_some() {
+            found.insert(10_000_000.0_f64.to_bits()); // सौ लाख = 1e7
         }
         mask_ranges.push((full.start(), full.end()));
     }
@@ -1635,7 +1692,7 @@ fn has_accounting_dr_cr_context(raw: &str) -> bool {
     ACCOUNTING_DEBIT_CREDIT_RE.is_match(&masked)
 }
 
-fn is_devanagari_combining_mark(c: char) -> bool {
+pub(crate) fn is_devanagari_combining_mark(c: char) -> bool {
     matches!(c, '\u{0900}'..='\u{0903}' | '\u{093A}'..='\u{094F}' | '\u{0951}'..='\u{0957}' | '\u{0962}'..='\u{0963}')
 }
 
@@ -1764,6 +1821,13 @@ pub(crate) fn extract_scale_multipliers_in_text(text: &str) -> BTreeSet<u64> {
     found
 }
 
+pub(crate) fn has_trailing_thousand_suffix(raw_after: &str) -> bool {
+    let after = raw_after.trim_start_matches([' ', '\t']);
+    let had_ws_sep = after.len() < raw_after.len();
+    (had_ws_sep && TRAILING_THOUSAND_SUFFIX_WS_RE.is_match(after))
+        || (!had_ws_sep && TRAILING_THOUSAND_SUFFIX_TIGHT_RE.is_match(after))
+}
+
 /// Return true if `text` contains at least one currency-prefixed figure (e.g. `Rs. 50,000`, `₹500`)
 /// that is NOT followed by a scale word (`crore`/`lakh`/`thousand`/`million`/`billion`), compound
 /// Indian scale (`hundred crore`/`hundred lakh`), or thousand-scale notation (`'000`/`000s`), and
@@ -1782,18 +1846,15 @@ fn has_unscaled_currency_figure(text: &str) -> bool {
         }
         let raw_after = &text[m.end()..];
         let after = raw_after.trim_start_matches([' ', '\t']);
-        let had_ws_sep = after.len() < raw_after.len();
         // Skip thousand-scale suffixes following the figure (`Rs. 50 '000`, `Rs. 50 ’000`,
         // `Rs. 50 000s`, `Rs. 50 ('000)`, `Rs. 50'000s`) without falsely skipping `Rs. 50'000`
         // (`W3-AWD-H11`).
-        if (had_ws_sep && TRAILING_THOUSAND_SUFFIX_WS_RE.is_match(after))
-            || (!had_ws_sep && TRAILING_THOUSAND_SUFFIX_TIGHT_RE.is_match(after))
-        {
+        if has_trailing_thousand_suffix(raw_after) {
             continue;
         }
         let word: String = after
             .chars()
-            .take_while(|c| c.is_alphabetic() || *c == '.')
+            .take_while(|c| c.is_alphabetic() || is_devanagari_combining_mark(*c) || *c == '.')
             .collect();
         let clean_word = word.trim_end_matches('.');
         if !clean_word.is_empty() {
@@ -1809,7 +1870,9 @@ fn has_unscaled_currency_figure(text: &str) -> bool {
                 if after_w1_trimmed.len() < after_w1.len() {
                     let word2: String = after_w1_trimmed
                         .chars()
-                        .take_while(|c| c.is_alphabetic() || *c == '.')
+                        .take_while(|c| {
+                            c.is_alphabetic() || is_devanagari_combining_mark(*c) || *c == '.'
+                        })
                         .collect();
                     let clean_w2 = word2.trim_end_matches('.');
                     let lower_w2 = clean_w2.to_ascii_lowercase();
@@ -1840,42 +1903,71 @@ fn is_hundred_token(tok: &str) -> bool {
     matches!(tok, "hundred" | "hundreds" | "सौ")
 }
 
+const NON_INR_CURRENCY_TOKENS: &[&str] = &[
+    "usd", "dollar", "dollars", "eur", "euro", "euros", "gbp", "pound", "pounds", "sterling",
+    "jpy", "yen", "aud", "cad", "chf", "sgd", "hkd", "aed", "sar", "cny", "rmb", "yuan", "nzd",
+    "zar", "bdt", "pkr", "npr", "lkr", "myr", "thb", "krw", "rub",
+];
+
 /// Strictly parse an Indian currency unit string into its INR multiplier (`None` if unrecognized).
 ///
 /// Handles compound Indian fiscal units (`"lakh crore"` -> `1e12`, `"thousand crore"` -> `1e10`,
-/// `"hundred crore"` -> `1e9`, `"hundred lakh"` -> `1e7`), rejects unrecognized multi-scale
-/// combinations, and matches exact singular/plural tokens only (preventing place-name prefix
-/// false positives like `"lakhimpur"` or `"crorepati"`).
+/// `"hundred crore"` -> `1e9`, `"hundred lakh"` -> `1e7`), rejects foreign currencies, rejects
+/// cross-slash or conflicting multi-scale combinations, and matches exact singular/plural tokens
+/// only (preventing place-name prefix false positives like `"lakhimpur"` or `"crorepati"`).
 pub fn try_unit_to_inr_multiplier(unit: &str) -> Option<f64> {
     let raw = unit.trim();
     if raw.is_empty() {
         return None;
     }
-    let norm = norm_text(raw);
-    let tokens: Vec<&str> = norm
-        .split(|c: char| c.is_whitespace() || c == '/')
-        .map(|t| t.trim_matches(&['.', ',', ';', ':', '(', ')', '[', ']', '{', '}'][..]))
-        .filter(|t| !t.is_empty())
-        .collect();
-
-    // Scan tokens left-to-right, combining recognized compound Indian scale pairs and rejecting
-    // conflicting or unrecognized multi-scale phrases (`VB-H34`).
-    let mut matched_scales: Vec<f64> = Vec::new();
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let tok = tokens[idx];
-        if idx + 1 < tokens.len() {
-            if let Some(cmult) = compound_scale(tok, tokens[idx + 1]) {
-                matched_scales.push(cmult);
-                idx += 2;
-                continue;
-            }
-        }
-        if let Some(m) = scale_token_to_multiplier(tok) {
-            matched_scales.push(m);
-        }
-        idx += 1;
+    // Reject explicit non-INR currency symbols (`VER-09`).
+    if raw
+        .chars()
+        .any(|c| matches!(c, '$' | '€' | '£' | '¥' | '₩' | '₽' | '฿'))
+    {
+        return None;
     }
+    let norm = norm_text(raw);
+    let mut all_tokens: Vec<&str> = Vec::new();
+    let mut matched_scales: Vec<f64> = Vec::new();
+
+    // Scan slash-separated segments independently so `compound_scale` never fuses scales across `/`
+    // (e.g. `"Rs. in lakh/crore"` yields `[1e5, 1e7]` -> `None`), while splitting hyphens/dashes
+    // within a segment so `"Rs. in lakh-crore"` resolves cleanly to `1e12` (`VER-09`).
+    for segment in norm.split('/') {
+        let seg_tokens: Vec<&str> = segment
+            .split(|c: char| c.is_whitespace() || matches!(c, '-' | '\u{2013}' | '\u{2014}'))
+            .map(|t| t.trim_matches(&['.', ',', ';', ':', '(', ')', '[', ']', '{', '}'][..]))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if seg_tokens
+            .iter()
+            .any(|tok| NON_INR_CURRENCY_TOKENS.contains(tok))
+        {
+            return None;
+        }
+        let mut idx = 0usize;
+        while idx < seg_tokens.len() {
+            let tok = seg_tokens[idx];
+            if idx + 1 < seg_tokens.len() {
+                if let Some(cmult) = compound_scale(tok, seg_tokens[idx + 1]) {
+                    matched_scales.push(cmult);
+                    idx += 2;
+                    continue;
+                }
+            }
+            if let Some(m) = scale_token_to_multiplier(tok) {
+                matched_scales.push(m);
+            }
+            idx += 1;
+        }
+        all_tokens.extend(seg_tokens);
+    }
+
+    // Check Indian statistical thousand markers on raw text (preserving apostrophes, commas, and
+    // parentheses so `"Rs. '000"`, `"(in '000)"`, `"(000s)"`, `"Rs. 000"` map to 1_000.0 while
+    // plain numbers like `"50,000"` or `"Rs. 50,000"` never false-positive).
+    let has_thousand_marker = UNIT_THOUSAND_MARKER_RE.is_match(raw);
 
     if !matched_scales.is_empty() {
         let first = matched_scales[0];
@@ -1883,18 +1975,18 @@ pub fn try_unit_to_inr_multiplier(unit: &str) -> Option<f64> {
             .iter()
             .all(|&m| m.to_bits() == first.to_bits())
         {
+            if has_thousand_marker && first.to_bits() != 1_000.0_f64.to_bits() {
+                return None;
+            }
             return Some(first);
         }
         return None;
     }
 
-    // Check Indian statistical thousand markers on raw text (preserving apostrophes, commas, and
-    // parentheses so `"Rs. '000"`, `"(in '000)"`, `"(000s)"`, `"Rs. 000"` map to 1_000.0 while
-    // plain numbers like `"50,000"` or `"Rs. 50,000"` never false-positive).
-    if UNIT_THOUSAND_MARKER_RE.is_match(raw) {
+    if has_thousand_marker {
         return Some(1_000.0);
     }
-    for tok in &tokens {
+    for tok in &all_tokens {
         if UNIT_BASE_CURRENCY_MARKERS.contains(tok) {
             return Some(1.0);
         }
@@ -2653,8 +2745,10 @@ pub fn allows_empty_reading(payload: &Map<String, Value>) -> bool {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    !(doc.eq_ignore_ascii_case("union_budget_sbe")
-        || (doc.eq_ignore_ascii_case(ECI_SEGMENT_REPORT) && ctx.contains_key("eci_state"))
+    !(doc.is_empty()
+        || doc.eq_ignore_ascii_case("union_budget_sbe")
+        || (doc.eq_ignore_ascii_case(ECI_SEGMENT_REPORT)
+            && ctx.get("eci_state").is_some_and(|v| !v.is_null()))
         || nonzero_total(ctx.get("expected_grand_total").and_then(Value::as_object))
         || has_golden_rows(ctx.get("golden_expected")))
 }
@@ -3085,7 +3179,7 @@ fn verify_budget_extraction_sanitized(
         );
     }
 
-    // 5. Vertical Grand Total + Official Anchor + Horizontal checks
+    // 5. Vertical Grand Total + Official Anchor + Horizontal checks (`VER-01`)
     let mut printed_gt: BTreeMap<String, f64> = BTreeMap::new();
     let mut invalid_gt_entry = false;
     if let Some(gt_obj) = sub_obj
@@ -3099,9 +3193,21 @@ fn verify_budget_extraction_sanitized(
                 errors.push("printed_grand_total contains an empty column name.".into());
                 continue;
             }
+            if col != trimmed_col {
+                invalid_gt_entry = true;
+                errors.push(format!(
+                    "printed_grand_total column name {col:?} must not have leading or trailing whitespace."
+                ));
+                continue;
+            }
             match to_float(raw_val) {
                 Some(num) => {
-                    printed_gt.insert(trimmed_col.to_string(), num);
+                    if printed_gt.insert(trimmed_col.to_string(), num).is_some() {
+                        invalid_gt_entry = true;
+                        errors.push(format!(
+                            "printed_grand_total contains duplicate column name '{trimmed_col}'."
+                        ));
+                    }
                 }
                 None => {
                     invalid_gt_entry = true;
@@ -3182,8 +3288,8 @@ fn verify_budget_extraction_sanitized(
             continue;
         };
 
-        let row_page = if row.contains_key("page") {
-            match parse_pos_page(row.get("page")) {
+        let row_page = if let Some(page_val) = row.get("page").filter(|v| !v.is_null()) {
+            match parse_pos_page(Some(page_val)) {
                 Some(p) => {
                     if let Some(mp) = effective_max_page {
                         if p > mp {
@@ -3263,7 +3369,7 @@ fn verify_budget_extraction_sanitized(
             .map(str::trim)
             .unwrap_or("");
         let norm_label = norm_text(raw_label);
-        if raw_label.is_empty() || norm_label.is_empty() {
+        if !has_meaningful_text_for_field("label", raw_label) {
             grounded_failed += 1;
             errors.push(format!("rows[{idx}] must include a non-empty 'label'."));
         } else if SUMMARY_LABEL_EXACT.contains(&norm_label.as_str())
@@ -3273,6 +3379,18 @@ fn verify_budget_extraction_sanitized(
             errors.push(format!(
                 "rows[{idx}] label {raw_label:?} looks like a summary/total line rather than a leaf budget entry."
             ));
+        }
+        if let Some(raw_ent) = row
+            .get("entity_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            if !raw_ent.is_empty() && !has_meaningful_text_for_field("entity_name", raw_ent) {
+                grounded_failed += 1;
+                errors.push(format!(
+                    "rows[{idx}] field 'entity_name' must include alphanumeric text."
+                ));
+            }
         }
 
         let (hc, hf, herrs) = check_horizontal_triples(
@@ -3374,7 +3492,10 @@ fn verify_budget_extraction_sanitized(
                 }
             }
         }
-        if quote.is_empty() || norm_q.chars().count() < 6 {
+        if quote.is_empty()
+            || norm_q.chars().count() < 6
+            || !quote.chars().any(char::is_alphanumeric)
+        {
             quote_failed += 1;
             errors.push(format!(
                 "rows[{idx}] must include a non-empty 'verbatim_quote' (>= 6 chars)."
@@ -3614,7 +3735,7 @@ fn verify_budget_extraction_sanitized(
                                 }
                             }
 
-                            if !norm_label.is_empty()
+                            if has_meaningful_text_for_field("label", raw_label)
                                 && !norm_quote_matches_text(&norm_label, &norm_q)
                             {
                                 let label_words: Vec<&str> = norm_label
@@ -3630,11 +3751,21 @@ fn verify_budget_extraction_sanitized(
                                         ));
                                     }
                                 } else {
-                                    let hits = label_words
+                                    let distinctive: Vec<&str> = label_words
                                         .iter()
-                                        .filter(|&&w| target_text.contains(w))
+                                        .copied()
+                                        .filter(|w| !ENTITY_GROUNDING_STOPWORDS.contains(w))
+                                        .collect();
+                                    let eval_words: &[&str] = if !distinctive.is_empty() {
+                                        &distinctive
+                                    } else {
+                                        &label_words
+                                    };
+                                    let hits = eval_words
+                                        .iter()
+                                        .filter(|&&w| norm_quote_matches_text(w, target_text))
                                         .count();
-                                    if (hits as f64) / (label_words.len() as f64) < 0.5 {
+                                    if (hits as f64) / (eval_words.len() as f64) < 0.5 {
                                         grounded_failed += 1;
                                         let preview: String = raw_label.chars().take(60).collect();
                                         errors.push(format!(
@@ -3795,7 +3926,8 @@ pub fn verify_document_extraction(
     let mut opts = parse_options(context);
     let assigned_state = (opts.document_type == ECI_SEGMENT_REPORT)
         .then(|| ctx_get(context, "eci_state"))
-        .flatten();
+        .flatten()
+        .filter(|v| !v.is_null());
     if assigned_state.is_some() {
         opts.require_text_verification = true;
     }
@@ -3859,6 +3991,7 @@ pub fn verify_document_extraction(
             return res;
         }
         let mut extra_errors = Vec::new();
+        let mut extra_grounding_failed = false;
         let num_fields_set: HashSet<&str> =
             opts.numeric_fields.iter().map(String::as_str).collect();
         let sub_page_default = clean_sub
@@ -3898,18 +4031,45 @@ pub fn verify_document_extraction(
                 let has_page_text = sbe_text_backed.contains(&r_page);
 
                 for req in &opts.required_fields {
-                    let missing = match row.get(req) {
-                        None | Some(Value::Null) => true,
-                        Some(Value::Array(a)) => a.is_empty(),
-                        Some(Value::Object(o)) => o.is_empty(),
-                        Some(Value::String(s)) => s.trim().is_empty(),
-                        _ => false,
+                    let text_only_rf =
+                        matches!(req.as_str(), "label" | "entity_name" | "verbatim_quote");
+                    let field_invalid = match row.get(req) {
+                        None | Some(Value::Null) => {
+                            extra_errors
+                                .push(format!("rows[{idx}] missing required field '{req}'."));
+                            true
+                        }
+                        Some(Value::String(s)) => {
+                            let trimmed = s.trim();
+                            if !has_meaningful_text_for_field(req, trimmed) {
+                                extra_errors
+                                    .push(format!("rows[{idx}] missing required field '{req}'."));
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Some(Value::Number(n)) => {
+                            if text_only_rf || !n.as_f64().is_some_and(f64::is_finite) {
+                                extra_errors.push(format!(
+                                    "rows[{idx}] required field '{req}' must be a non-empty string."
+                                ));
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Some(Value::Bool(_)) | Some(Value::Array(_)) | Some(Value::Object(_)) => {
+                            extra_errors.push(format!(
+                                "rows[{idx}] required field '{req}' must be a non-empty string or finite number."
+                            ));
+                            true
+                        }
                     };
-                    if missing {
-                        extra_errors.push(format!("rows[{idx}] missing required field '{req}'."));
+                    if field_invalid {
                         continue;
                     }
-                    // Ground non-numeric string required_fields on text-backed SBE rows (`VB-M68`).
+                    // Ground non-numeric string required_fields on text-backed SBE rows (`VB-M68`, `VER-02`, `VER-03`).
                     if has_page_text
                         && req != "label"
                         && req != "verbatim_quote"
@@ -3922,7 +4082,15 @@ pub fn verify_document_extraction(
                                 req == "unit" && try_unit_to_inr_multiplier(rv).is_some();
                             if !rv.is_empty() && !is_numeric_str && !is_known_unit {
                                 let nf = norm_text(rv);
-                                if !nf.is_empty() && !norm_quote_matches_text(&nf, &norm_q) {
+                                if !has_meaningful_text_for_field(req, rv) {
+                                    extra_grounding_failed = true;
+                                    let preview: String = rv.chars().take(60).collect();
+                                    extra_errors.push(format!(
+                                        "rows[{idx}].{req} ('{preview}') contains no groundable text on page {r_page}."
+                                    ));
+                                    continue;
+                                }
+                                if !norm_quote_matches_text(&nf, &norm_q) {
                                     let words: Vec<&str> = nf
                                         .split_whitespace()
                                         .filter(|w| w.chars().count() >= 3)
@@ -3930,13 +4098,30 @@ pub fn verify_document_extraction(
                                     let grounded = if words.is_empty() {
                                         norm_quote_matches_text(&nf, page_norm)
                                     } else {
-                                        let p_hits = words
+                                        let distinctive: Vec<&str> = words
                                             .iter()
-                                            .filter(|&&w| page_norm.contains(w))
+                                            .copied()
+                                            .filter(|w| !ENTITY_GROUNDING_STOPWORDS.contains(w))
+                                            .collect();
+                                        let has_distinctive = !distinctive.is_empty();
+                                        let eval_words: &[&str] = if has_distinctive {
+                                            &distinctive
+                                        } else {
+                                            &words
+                                        };
+                                        let p_hits = eval_words
+                                            .iter()
+                                            .filter(|&&w| norm_quote_matches_text(w, page_norm))
                                             .count();
-                                        (p_hits as f64) / (words.len() as f64) >= 0.5
+                                        let min_ratio = if req == "entity_name" && has_distinctive {
+                                            0.8
+                                        } else {
+                                            0.5
+                                        };
+                                        (p_hits as f64) / (eval_words.len() as f64) >= min_ratio
                                     };
                                     if !grounded {
+                                        extra_grounding_failed = true;
                                         let preview: String = rv.chars().take(60).collect();
                                         extra_errors.push(format!(
                                             "rows[{idx}].{req} ('{preview}') is not grounded in page {r_page} text."
@@ -3960,6 +4145,10 @@ pub fn verify_document_extraction(
             res.accepted = false;
             res.checks
                 .insert("schema_fields".into(), Value::String("fail".into()));
+            if extra_grounding_failed {
+                res.checks
+                    .insert("row_figures_grounded".into(), Value::String("fail".into()));
+            }
             res.meta
                 .insert("verification_mode".into(), Value::String("rejected".into()));
             res.errors = extra_errors;
@@ -4260,8 +4449,9 @@ pub fn verify_document_extraction(
         }
     }
 
-    // Optional printed_grand_total check + horizontal triple verification (`VB-L46`)
+    // Optional printed_grand_total check + horizontal triple verification (`VB-L46`, `VER-01`)
     let mut printed_gt: BTreeMap<String, f64> = BTreeMap::new();
+    let mut invalid_gt_entry = false;
     let mut horizontal_checked = 0usize;
     let mut horizontal_failed = false;
     if let Some(raw_gt) = sub_obj
@@ -4271,17 +4461,37 @@ pub fn verify_document_extraction(
         for (k, v) in raw_gt {
             let col = k.trim();
             if col.is_empty() {
+                invalid_gt_entry = true;
+                errors.push("printed_grand_total contains an empty column name.".into());
+                continue;
+            }
+            if k != col {
+                invalid_gt_entry = true;
+                errors.push(format!(
+                    "printed_grand_total column name {k:?} must not have leading or trailing whitespace."
+                ));
                 continue;
             }
             match to_float(v) {
                 Some(num) => {
-                    printed_gt.insert(col.to_string(), num);
+                    if printed_gt.insert(col.to_string(), num).is_some() {
+                        invalid_gt_entry = true;
+                        errors.push(format!(
+                            "printed_grand_total contains duplicate column name '{col}'."
+                        ));
+                    }
                 }
-                None => errors.push(format!(
-                    "printed_grand_total['{col}'] is not a valid finite number ({v})."
-                )),
+                None => {
+                    invalid_gt_entry = true;
+                    errors.push(format!(
+                        "printed_grand_total['{col}'] is not a valid finite number ({v})."
+                    ));
+                }
             }
         }
+    }
+    if invalid_gt_entry {
+        checks.insert("vertical_grand_total".into(), Value::String("fail".into()));
     }
     if !printed_gt.is_empty() {
         let (hc, hf, herrs) = check_horizontal_triples_f64(
@@ -4567,8 +4777,8 @@ pub fn verify_document_extraction(
             errors.push(format!("rows[{idx}] must be an object."));
             continue;
         };
-        let r_page = if row.contains_key("page") {
-            match parse_pos_page(row.get("page")) {
+        let r_page = if let Some(page_val) = row.get("page").filter(|v| !v.is_null()) {
+            match parse_pos_page(Some(page_val)) {
                 Some(p) => {
                     if let Some(mp) = effective_max_page {
                         if p > mp {
@@ -4581,8 +4791,7 @@ pub fn verify_document_extraction(
                 }
                 None => {
                     errors.push(format!(
-                        "rows[{idx}].page must be a positive integer (>= 1), got {}.",
-                        row.get("page").unwrap_or(&Value::Null)
+                        "rows[{idx}].page must be a positive integer (>= 1), got {page_val}."
                     ));
                     default_page
                 }
@@ -4591,24 +4800,48 @@ pub fn verify_document_extraction(
             default_page
         };
 
+        let raw_label_present = row
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let mut label = row
             .get("label")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("")
             .to_string();
-        if label.is_empty() {
-            for rf in &opts.required_fields {
-                if let Some(cand) = row.get(rf).and_then(Value::as_str).map(str::trim) {
-                    if !cand.is_empty() {
-                        label = cand.to_string();
-                        break;
+        if !has_meaningful_text_for_field("label", &label) {
+            label.clear();
+            if !raw_label_present {
+                for rf in &opts.required_fields {
+                    if rf == "unit" {
+                        continue;
+                    }
+                    if let Some(cand) = row.get(rf).and_then(Value::as_str).map(str::trim) {
+                        if has_meaningful_text_for_field("label", cand) {
+                            label = cand.to_string();
+                            break;
+                        }
                     }
                 }
             }
         }
-        if label.is_empty() {
+        if !has_meaningful_text_for_field("label", &label) {
             errors.push(format!("rows[{idx}] must include a non-empty 'label'."));
+        }
+        if !opts.required_fields.iter().any(|rf| rf == "entity_name") {
+            if let Some(raw_ent) = row
+                .get("entity_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                if !raw_ent.is_empty() && !has_meaningful_text_for_field("entity_name", raw_ent) {
+                    errors.push(format!(
+                        "rows[{idx}] field 'entity_name' must include alphanumeric text."
+                    ));
+                }
+            }
         }
 
         let is_explicit_null_omitted_numeric = |field: &str| -> bool {
@@ -4623,15 +4856,29 @@ pub fn verify_document_extraction(
             if is_explicit_null_omitted_numeric(rf) {
                 continue;
             }
-            let missing = match row.get(rf) {
-                None | Some(Value::Null) => true,
-                Some(Value::Array(a)) => a.is_empty(),
-                Some(Value::Object(o)) => o.is_empty(),
-                Some(Value::String(s)) => s.trim().is_empty(),
-                _ => false,
-            };
-            if missing {
-                errors.push(format!("rows[{idx}] missing required field '{rf}'."));
+            let text_only_rf = matches!(rf.as_str(), "label" | "entity_name" | "verbatim_quote");
+            match row.get(rf) {
+                None | Some(Value::Null) => {
+                    errors.push(format!("rows[{idx}] missing required field '{rf}'."));
+                }
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if !has_meaningful_text_for_field(rf, trimmed) {
+                        errors.push(format!("rows[{idx}] missing required field '{rf}'."));
+                    }
+                }
+                Some(Value::Number(n)) => {
+                    if text_only_rf || !n.as_f64().is_some_and(f64::is_finite) {
+                        errors.push(format!(
+                            "rows[{idx}] required field '{rf}' must be a non-empty string."
+                        ));
+                    }
+                }
+                Some(Value::Bool(_)) | Some(Value::Array(_)) | Some(Value::Object(_)) => {
+                    errors.push(format!(
+                        "rows[{idx}] required field '{rf}' must be a non-empty string or finite number."
+                    ));
+                }
             }
         }
 
@@ -4657,7 +4904,10 @@ pub fn verify_document_extraction(
             .map(str::trim)
             .unwrap_or("");
         let norm_q = norm_text(quote);
-        if quote.is_empty() || norm_q.chars().count() < 6 {
+        if quote.is_empty()
+            || norm_q.chars().count() < 6
+            || !quote.chars().any(char::is_alphanumeric)
+        {
             quote_failed += 1;
             errors.push(format!(
                 "rows[{idx}] must include a non-empty 'verbatim_quote' (>= 6 chars) from the source document."
@@ -5076,7 +5326,7 @@ pub fn verify_document_extraction(
                             }
                         }
 
-                        // Ground label and string required_fields against quote/page text (`VB-H43`, `VB-M67`)
+                        // Ground label and string required_fields against quote/page text (`VB-H43`, `VB-M67`, `VER-02`, `VER-03`)
                         let mut str_fields_to_check: Vec<(&str, &str)> =
                             vec![("label", label.as_str())];
                         for rf in &opts.required_fields {
@@ -5108,7 +5358,15 @@ pub fn verify_document_extraction(
                                 continue;
                             }
                             let nf = norm_text(fval);
-                            if nf.is_empty() || norm_quote_matches_text(&nf, &norm_q) {
+                            if !has_meaningful_text_for_field(fname, fval) {
+                                grounded_failed += 1;
+                                let preview: String = fval.chars().take(60).collect();
+                                errors.push(format!(
+                                    "rows[{idx}].{fname} ('{preview}') contains no groundable text on page {r_page}."
+                                ));
+                                continue;
+                            }
+                            if norm_quote_matches_text(&nf, &norm_q) {
                                 continue;
                             }
                             // Recognized currency units are already grounded by the unit-scale checker above.
@@ -5141,11 +5399,33 @@ pub fn verify_document_extraction(
                                 }
                                 continue;
                             }
-                            let q_hits = words.iter().filter(|&&w| norm_q.contains(w)).count();
-                            let p_hits = words.iter().filter(|&&w| page_norm.contains(w)).count();
-                            let in_quote_ratio = (q_hits as f64) / (words.len() as f64);
-                            let in_page_ratio = (p_hits as f64) / (words.len() as f64);
-                            if in_page_ratio < 0.5 {
+                            let distinctive: Vec<&str> = words
+                                .iter()
+                                .copied()
+                                .filter(|w| !ENTITY_GROUNDING_STOPWORDS.contains(w))
+                                .collect();
+                            let has_distinctive = !distinctive.is_empty();
+                            let eval_words: &[&str] = if has_distinctive {
+                                &distinctive
+                            } else {
+                                &words
+                            };
+                            let q_hits = eval_words
+                                .iter()
+                                .filter(|&&w| norm_quote_matches_text(w, &norm_q))
+                                .count();
+                            let p_hits = eval_words
+                                .iter()
+                                .filter(|&&w| norm_quote_matches_text(w, page_norm))
+                                .count();
+                            let in_quote_ratio = (q_hits as f64) / (eval_words.len() as f64);
+                            let in_page_ratio = (p_hits as f64) / (eval_words.len() as f64);
+                            let min_page_ratio = if fname == "entity_name" && has_distinctive {
+                                0.8
+                            } else {
+                                0.5
+                            };
+                            if in_page_ratio < min_page_ratio {
                                 grounded_failed += 1;
                                 let preview: String = fval.chars().take(60).collect();
                                 errors.push(format!(
@@ -5155,15 +5435,15 @@ pub fn verify_document_extraction(
                                 // Allow compound entity_name values (e.g. "CMRL Phase II Corridor 4
                                 // Porur to Powerhouse") when the full name is grounded on the page
                                 // (>= 80%) AND at least one distinctive non-stopword token (or >= 2
-                                // tokens) matches inside verbatim_quote. Completely unquoted
+                                // distinctive tokens) matches inside verbatim_quote. Completely unquoted
                                 // entity_name values (q_hits == 0, e.g. ec03) still fail closed.
                                 let compound_entity_ok = fname == "entity_name"
                                     && in_page_ratio >= 0.8
-                                    && (q_hits >= 2
-                                        || words.iter().any(|&w| {
+                                    && ((has_distinctive && q_hits >= 2)
+                                        || eval_words.iter().any(|&w| {
                                             w.chars().count() >= 4
                                                 && !ENTITY_GROUNDING_STOPWORDS.contains(&w)
-                                                && norm_q.contains(w)
+                                                && norm_quote_matches_text(w, &norm_q)
                                         })
                                         || is_standalone_profile_page_title(
                                             cand_lines, &nf, &words, &norm_q,
@@ -5199,6 +5479,8 @@ pub fn verify_document_extraction(
     if checks.get("schema_fields").and_then(Value::as_str) != Some("fail") {
         let schema_bad = errors.iter().any(|e| {
             e.contains("missing required field")
+                || e.contains("required field '")
+                || e.contains("field 'entity_name' must include alphanumeric text")
                 || e.contains("missing required numeric column")
                 || e.contains("must include a non-empty 'label'")
         });
@@ -5221,7 +5503,10 @@ pub fn verify_document_extraction(
         *v = round4(*v);
     }
 
-    if !printed_gt.is_empty() || opts.expected_grand_total.is_some_and(|m| !m.is_empty()) {
+    if !printed_gt.is_empty()
+        || opts.expected_grand_total.is_some_and(|m| !m.is_empty())
+        || invalid_gt_entry
+    {
         let mut target_gt = printed_gt.clone();
         if let Some(exp_gt) = opts.expected_grand_total {
             for (col, raw_v) in exp_gt {
@@ -5256,6 +5541,8 @@ pub fn verify_document_extraction(
                 "Grand Total check failed: {}",
                 gt_mismatches.join("; ")
             ));
+        } else if invalid_gt_entry {
+            checks.insert("vertical_grand_total".into(), Value::String("fail".into()));
         } else {
             checks.insert("vertical_grand_total".into(), Value::String("pass".into()));
         }
@@ -8015,5 +8302,662 @@ mod tests {
                 "invalid unit must remain None: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn ver01_printed_grand_total_rejects_whitespace_key_shadowing_and_empty_keys() {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1,
+            "Demand No. 51 Ministry of Home Affairs\n\
+             Statement of Budget Estimates (In ₹ Crores)\n\
+             Major Head | Budget Estimate\n\
+             Major Head 2055 Police 100.00\n\
+             Grand Total 100.00\n"
+                .to_string(),
+        );
+        let sbe_ctx = json!({
+            "document_type": "union_budget_sbe",
+            "expected_sha256": SHA_A,
+            "expected_grand_total": {"be": 100.0}
+        });
+        let sbe_shadow = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "column_headers": ["Budget Estimate"],
+            "printed_grand_total": {"be": 999_999.0, "be ": 100.0},
+            "rows": [{
+                "page": 1,
+                "label": "Major Head 2055 Police",
+                "be": 100.0,
+                "verbatim_quote": "Major Head 2055 Police 100.00"
+            }]
+        });
+        let res_sbe = verify_budget_extraction(&sbe_shadow, &pages, &sbe_ctx);
+        assert!(
+            !res_sbe.accepted,
+            "VER-01: SBE printed_grand_total whitespace key shadowing must be rejected"
+        );
+        assert_eq!(
+            res_sbe.checks.get("vertical_grand_total"),
+            Some(&json!("fail"))
+        );
+
+        let gen_ctx = json!({
+            "document_type": "audit_table",
+            "expected_sha256": SHA_A,
+            "expected_grand_total": {"be": 100.0}
+        });
+        let gen_shadow = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "printed_grand_total": {"be": 999_999.0, "be ": 100.0},
+            "rows": [{
+                "page": 1,
+                "label": "Major Head 2055 Police",
+                "be": 100.0,
+                "verbatim_quote": "Major Head 2055 Police 100.00"
+            }]
+        });
+        let res_gen = verify_document_extraction(&gen_shadow, &pages, &gen_ctx);
+        assert!(
+            !res_gen.accepted,
+            "VER-01: generalized printed_grand_total whitespace key shadowing must be rejected"
+        );
+        assert_eq!(
+            res_gen.checks.get("vertical_grand_total"),
+            Some(&json!("fail"))
+        );
+
+        let gen_blank_key = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "printed_grand_total": {"be": 100.0, "   ": "not-a-number"},
+            "rows": [{
+                "page": 1,
+                "label": "Major Head 2055 Police",
+                "be": 100.0,
+                "verbatim_quote": "Major Head 2055 Police 100.00"
+            }]
+        });
+        let res_blank = verify_document_extraction(&gen_blank_key, &pages, &gen_ctx);
+        assert!(
+            !res_blank.accepted,
+            "VER-01: whitespace-only printed_grand_total key must be rejected"
+        );
+        assert_eq!(
+            res_blank.checks.get("vertical_grand_total"),
+            Some(&json!("fail"))
+        );
+
+        let sbe_clean = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "column_headers": ["Budget Estimate"],
+            "printed_grand_total": {"be": 100.0},
+            "rows": [{
+                "page": 1,
+                "label": "Major Head 2055 Police",
+                "be": 100.0,
+                "verbatim_quote": "Major Head 2055 Police 100.00"
+            }]
+        });
+        let res_ok = verify_budget_extraction(&sbe_clean, &pages, &sbe_ctx);
+        assert!(
+            res_ok.accepted,
+            "clean printed_grand_total must pass: {:?}",
+            res_ok.errors
+        );
+    }
+
+    #[test]
+    fn ver02_required_fields_reject_punctuation_only_and_non_string_values() {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1,
+            "State Audit Report 2025\n\
+             Kerala Infrastructure Board Rs. 50.00 crore allocated\n"
+                .to_string(),
+        );
+        let ctx = json!({
+            "document_type": "audit_table",
+            "expected_sha256": SHA_A,
+            "required_fields": ["label", "entity_name", "amount_printed"],
+            "numeric_fields": ["amount_printed"]
+        });
+        for (desc, bad_label, bad_entity) in [
+            (
+                "punctuation-only label & entity",
+                json!("???"),
+                json!("???"),
+            ),
+            (
+                "PUNCT_NORM_RE-preserved dot label & slash entity",
+                json!("."),
+                json!("/"),
+            ),
+            (
+                "PUNCT_NORM_RE-preserved hyphen label & underscore entity",
+                json!("-"),
+                json!("_"),
+            ),
+            (
+                "PUNCT_NORM_RE-preserved symbol-only label & entity",
+                json!("₹"),
+                json!("%"),
+            ),
+            (
+                "asterisk-only entity",
+                json!("Kerala Infrastructure Board"),
+                json!("***"),
+            ),
+            (
+                "array entity_name",
+                json!("Kerala Infrastructure Board"),
+                json!(["Fabricated Agency"]),
+            ),
+            (
+                "bool entity_name",
+                json!("Kerala Infrastructure Board"),
+                json!(true),
+            ),
+            (
+                "object entity_name",
+                json!("Kerala Infrastructure Board"),
+                json!({"name": "Fabricated"}),
+            ),
+            (
+                "numeric entity_name",
+                json!("Kerala Infrastructure Board"),
+                json!(50),
+            ),
+        ] {
+            let sub = json!({
+                "document_sha256": SHA_A,
+                "page": 1,
+                "rows": [{
+                    "page": 1,
+                    "label": bad_label,
+                    "entity_name": bad_entity,
+                    "amount_printed": 50.0,
+                    "unit": "crore",
+                    "verbatim_quote": "Kerala Infrastructure Board Rs. 50.00 crore allocated"
+                }]
+            });
+            let res = verify_document_extraction(&sub, &pages, &ctx);
+            assert!(!res.accepted, "VER-02 generalized must reject {desc}");
+            assert_eq!(res.checks.get("schema_fields"), Some(&json!("fail")));
+        }
+
+        // Legitimate symbol-only `unit` values (`"₹"`, `"%"`) must remain accepted (`VER-02`).
+        let mut sym_pages = BTreeMap::new();
+        sym_pages.insert(
+            1,
+            "State Audit Report 2025\n\
+             Kerala Infrastructure Board ₹ 50 allocated (12% utilization)\n"
+                .to_string(),
+        );
+        let rupee_sym_ctx = json!({
+            "document_type": "audit_table",
+            "expected_sha256": SHA_A,
+            "required_fields": ["label", "entity_name", "amount_printed", "unit"],
+            "numeric_fields": ["amount_printed"]
+        });
+        let rupee_sym_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Kerala Infrastructure Board",
+                "entity_name": "Kerala Infrastructure Board",
+                "amount_printed": 50.0,
+                "unit": "₹",
+                "verbatim_quote": "Kerala Infrastructure Board ₹ 50 allocated (12% utilization)"
+            }]
+        });
+        let res_rupee_sym = verify_document_extraction(&rupee_sym_sub, &sym_pages, &rupee_sym_ctx);
+        assert!(
+            res_rupee_sym.accepted,
+            "VER-02 legitimate symbol unit '₹' must pass: {:?}",
+            res_rupee_sym.errors
+        );
+
+        let pct_sym_ctx = json!({
+            "document_type": "audit_table",
+            "expected_sha256": SHA_A,
+            "required_fields": ["label", "entity_name", "utilization_pct", "unit"],
+            "numeric_fields": ["utilization_pct"]
+        });
+        let pct_sym_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Kerala Infrastructure Board",
+                "entity_name": "Kerala Infrastructure Board",
+                "utilization_pct": 12.0,
+                "unit": "%",
+                "verbatim_quote": "Kerala Infrastructure Board ₹ 50 allocated (12% utilization)"
+            }]
+        });
+        let res_pct_sym = verify_document_extraction(&pct_sym_sub, &sym_pages, &pct_sym_ctx);
+        assert!(
+            res_pct_sym.accepted,
+            "VER-02 legitimate symbol unit '%' must pass: {:?}",
+            res_pct_sym.errors
+        );
+
+        // SBE dispatch path must also reject punctuation-only and non-string required_fields.
+        let mut sbe_pages = BTreeMap::new();
+        sbe_pages.insert(
+            1,
+            "Demand No. 10 Kerala Public Works\n\
+             Statement of Budget Estimates (In ₹ Crores)\n\
+             Major Head | Budget Estimate\n\
+             Major Head 2055 Kerala Police 50.00\n\
+             Grand Total 50.00\n"
+                .to_string(),
+        );
+        let sbe_ctx = json!({
+            "document_type": "union_budget_sbe",
+            "expected_sha256": SHA_A,
+            "required_fields": ["entity_name"]
+        });
+        for (desc, bad_entity) in [
+            ("punctuation-only", json!("???")),
+            ("slash-only", json!("/")),
+            ("dot-only", json!(".")),
+            ("array", json!(["Fabricated Agency"])),
+            ("bool", json!(true)),
+        ] {
+            let sbe_sub = json!({
+                "document_sha256": SHA_A,
+                "page": 1,
+                "column_headers": ["Budget Estimate"],
+                "printed_grand_total": {"be": 50.0},
+                "rows": [{
+                    "page": 1,
+                    "label": "Major Head 2055 Kerala Police",
+                    "entity_name": bad_entity,
+                    "be": 50.0,
+                    "verbatim_quote": "Major Head 2055 Kerala Police 50.00"
+                }]
+            });
+            let res = verify_document_extraction(&sbe_sub, &sbe_pages, &sbe_ctx);
+            assert!(!res.accepted, "VER-02 SBE dispatch must reject {desc}");
+        }
+    }
+
+    #[test]
+    fn ver03_text_grounding_blocks_stopword_dilution_and_substring_spoofing() {
+        let mut pages_kerala = BTreeMap::new();
+        pages_kerala.insert(
+            1,
+            "Annual Audit Statement 2025\n\
+             State Government of Kerala allocated 50.00 crore\n\
+             Department of the Government of Kerala allocated 75.00 crore\n"
+                .to_string(),
+        );
+        let ctx = json!({
+            "document_type": "audit_table",
+            "expected_sha256": SHA_A,
+            "required_fields": ["label", "entity_name", "amount_printed"],
+            "numeric_fields": ["amount_printed"]
+        });
+
+        let spoof_bihar = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Kerala allocation",
+                "entity_name": "State Government of Bihar",
+                "amount_printed": 50.0,
+                "unit": "crore",
+                "verbatim_quote": "State Government of Kerala allocated 50.00 crore"
+            }]
+        });
+        assert!(
+            !verify_document_extraction(&spoof_bihar, &pages_kerala, &ctx).accepted,
+            "VER-03 must reject stopword-diluted 'State Government of Bihar' on Kerala page"
+        );
+
+        let spoof_dept_bihar = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Kerala allocation",
+                "entity_name": "Department of the Government of Bihar",
+                "amount_printed": 75.0,
+                "unit": "crore",
+                "verbatim_quote": "Department of the Government of Kerala allocated 75.00 crore"
+            }]
+        });
+        assert!(
+            !verify_document_extraction(&spoof_dept_bihar, &pages_kerala, &ctx).accepted,
+            "VER-03 must reject 'Department of the Government of Bihar' on Kerala page"
+        );
+
+        let mut pages_goal = BTreeMap::new();
+        pages_goal.insert(
+            1,
+            "Annual Progress Report 2025\n\
+             Target goal achieved in Kerala: 50.00 crore\n"
+                .to_string(),
+        );
+        let spoof_goa = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "Target goal achieved",
+                "entity_name": "Goa",
+                "amount_printed": 50.0,
+                "unit": "crore",
+                "verbatim_quote": "Target goal achieved in Kerala: 50.00 crore"
+            }]
+        });
+        assert!(
+            !verify_document_extraction(&spoof_goa, &pages_goal, &ctx).accepted,
+            "VER-03 must reject substring-spoofed 'Goa' matching inside 'goal'"
+        );
+
+        // Legitimate Kerala entity still passes cleanly.
+        let valid_kerala = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "State Government of Kerala",
+                "entity_name": "State Government of Kerala",
+                "amount_printed": 50.0,
+                "unit": "crore",
+                "verbatim_quote": "State Government of Kerala allocated 50.00 crore"
+            }]
+        });
+        let res_ok = verify_document_extraction(&valid_kerala, &pages_kerala, &ctx);
+        assert!(
+            res_ok.accepted,
+            "VER-03 legitimate Kerala entity must pass: {:?}",
+            res_ok.errors
+        );
+
+        // SBE label grounding must also enforce word boundaries ("Goa" must not match "goal").
+        let mut sbe_pages = BTreeMap::new();
+        sbe_pages.insert(
+            1,
+            "Demand No. 12 Performance Statement\n\
+             Budget Estimate\n\
+             Target goal achieved 100.00\n\
+             Grand Total 100.00\n"
+                .to_string(),
+        );
+        let sbe_goa = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "column_headers": ["Budget Estimate"],
+            "printed_grand_total": {"be": 100.0},
+            "rows": [{
+                "page": 1,
+                "label": "Goa",
+                "be": 100.0,
+                "verbatim_quote": "Target goal achieved 100.00"
+            }]
+        });
+        assert!(
+            !verify_budget_extraction(
+                &sbe_goa,
+                &sbe_pages,
+                &json!({"document_type": "union_budget_sbe", "expected_sha256": SHA_A})
+            )
+            .accepted,
+            "VER-03 SBE label grounding must reject 'Goa' matching 'goal'"
+        );
+    }
+
+    #[test]
+    fn ver08_rows_explicit_null_page_falls_through_to_default_page() {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1,
+            "District Statistics Table 2025\n\
+             Budget Estimate\n\
+             District Alpha 12\n\
+             Grand Total 12\n"
+                .to_string(),
+        );
+        let gen_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": null,
+                "label": "District Alpha",
+                "count": 12,
+                "verbatim_quote": "District Alpha 12"
+            }]
+        });
+        let res_gen = verify_document_extraction(
+            &gen_sub,
+            &pages,
+            &json!({"document_type": "audit_table", "expected_sha256": SHA_A}),
+        );
+        assert!(
+            res_gen.accepted,
+            "VER-08 generalized verifier must allow rows[*].page: null fallthrough: {:?}",
+            res_gen.errors
+        );
+
+        let sbe_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "column_headers": ["Budget Estimate"],
+            "printed_grand_total": {"be": 12.0},
+            "rows": [{
+                "page": null,
+                "label": "District Alpha",
+                "be": 12.0,
+                "verbatim_quote": "District Alpha 12"
+            }]
+        });
+        let res_sbe = verify_budget_extraction(
+            &sbe_sub,
+            &pages,
+            &json!({"document_type": "union_budget_sbe", "expected_sha256": SHA_A}),
+        );
+        assert!(
+            res_sbe.accepted,
+            "VER-08 SBE verifier must allow rows[*].page: null fallthrough: {:?}",
+            res_sbe.errors
+        );
+
+        let mut bad_zero = gen_sub;
+        bad_zero["rows"][0]["page"] = json!(0);
+        assert!(
+            !verify_document_extraction(
+                &bad_zero,
+                &pages,
+                &json!({"document_type": "audit_table", "expected_sha256": SHA_A})
+            )
+            .accepted,
+            "VER-08 invalid rows[*].page: 0 must remain rejected"
+        );
+    }
+
+    #[test]
+    fn ver09_unit_multiplier_and_devanagari_sau_compound_scales() {
+        for bad_unit in [
+            "Rs. in lakh/crore",
+            "Rs. in thousand/crore",
+            "USD million",
+            "$ 10 million",
+            "EUR lakh",
+            "GBP thousand",
+            "Rs. in crore ('000)",
+        ] {
+            assert_eq!(
+                try_unit_to_inr_multiplier(bad_unit),
+                None,
+                "VER-09 must reject ambiguous/foreign unit {bad_unit:?}"
+            );
+        }
+        assert_eq!(try_unit_to_inr_multiplier("Rs. in lakh-crore"), Some(1e12));
+        assert_eq!(
+            try_unit_to_inr_multiplier("Rs. in hundred-crore"),
+            Some(1e9)
+        );
+        assert_eq!(try_unit_to_inr_multiplier("सौ करोड़"), Some(1e9));
+        assert_eq!(try_unit_to_inr_multiplier("सौ लाख"), Some(1e7));
+        assert_eq!(
+            try_unit_to_inr_multiplier("Thousands ('000)"),
+            Some(1_000.0)
+        );
+
+        let sau_crore_scales = extract_scale_multipliers_in_text("रक्षा व्यय Rs. 5 सौ करोड़");
+        assert!(sau_crore_scales.contains(&1_000_000_000.0_f64.to_bits()));
+        assert!(!sau_crore_scales.contains(&10_000_000.0_f64.to_bits()));
+
+        let sau_lakh_scales = extract_scale_multipliers_in_text("अनुदान Rs. 10 सौ लाख");
+        assert!(sau_lakh_scales.contains(&10_000_000.0_f64.to_bits()));
+        assert!(!sau_lakh_scales.contains(&100_000.0_f64.to_bits()));
+
+        let mut hi_pages = BTreeMap::new();
+        hi_pages.insert(
+            1,
+            "वार्षिक रक्षा समीक्षा 2025\nरक्षा व्यय Rs. 5 सौ करोड़\n".to_string(),
+        );
+        let ctx = json!({"document_type": "audit_table", "expected_sha256": SHA_A});
+        let valid_hi = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "रक्षा व्यय",
+                "amount_printed": 5.0,
+                "unit": "सौ करोड़",
+                "amount_inr": 5_000_000_000.0,
+                "verbatim_quote": "रक्षा व्यय Rs. 5 सौ करोड़"
+            }]
+        });
+        let res_ok = verify_document_extraction(&valid_hi, &hi_pages, &ctx);
+        assert!(
+            res_ok.accepted,
+            "VER-09 Hindi 'सौ करोड़' must be grounded on page: {:?}",
+            res_ok.errors
+        );
+
+        let deflated_hi = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "label": "रक्षा व्यय",
+                "amount_printed": 5.0,
+                "unit": "करोड़",
+                "amount_inr": 50_000_000.0,
+                "verbatim_quote": "रक्षा व्यय Rs. 5 सौ करोड़"
+            }]
+        });
+        assert!(
+            !verify_document_extraction(&deflated_hi, &hi_pages, &ctx).accepted,
+            "VER-09 100x-deflated 'करोड़' must be rejected when page prints 'सौ करोड़'"
+        );
+
+        // VER-09: Devanagari nukta (`U+093C`) in `"हज़ार"` / `"हज़ार करोड़"` must NOT terminate
+        // word scanning in `has_unscaled_currency_figure`, so `unit: "rupees"` cannot bypass
+        // scale checks on `"Rs. 50 हज़ार"` / `"Rs. 50 हज़ार करोड़"`.
+        assert!(!has_unscaled_currency_figure("अनुदान Rs. 50 हज़ार"));
+        assert!(!has_unscaled_currency_figure("अनुदान Rs. 50 हज़ार करोड़"));
+        assert!(has_unscaled_currency_figure("शुल्क Rs. 50 मात्र"));
+
+        for scaled_quote in ["अनुदान Rs. 50 हज़ार", "अनुदान Rs. 50 हज़ार करोड़"]
+        {
+            let mut hazar_pages = BTreeMap::new();
+            hazar_pages.insert(1, format!("वार्षिक समीक्षा 2025\n{scaled_quote}\n"));
+            let rupees_bypass = json!({
+                "document_sha256": SHA_A,
+                "page": 1,
+                "rows": [{
+                    "page": 1,
+                    "label": "अनुदान",
+                    "amount_printed": 50.0,
+                    "unit": "rupees",
+                    "amount_inr": 50.0,
+                    "verbatim_quote": scaled_quote
+                }]
+            });
+            assert!(
+                !verify_document_extraction(&rupees_bypass, &hazar_pages, &ctx).accepted,
+                "VER-09 unit='rupees' must be rejected against {scaled_quote:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ver12_eci_state_null_and_allows_empty_reading_default_doc_type() {
+        // Omitted or empty document_type defaults to union_budget_sbe in parse_options, so
+        // allows_empty_reading must return false for parity.
+        assert!(!allows_empty_reading(json!({}).as_object().unwrap()));
+        assert!(!allows_empty_reading(
+            json!({"context": {"reading": {"document_type": ""}}})
+                .as_object()
+                .unwrap()
+        ));
+
+        // Explicit eci_state: null is unscoped (allows_empty_reading = true), while non-null
+        // eci_state is scoped (allows_empty_reading = false).
+        assert!(allows_empty_reading(
+            json!({"context": {"reading": {
+                "document_type": ECI_SEGMENT_REPORT,
+                "eci_state": null
+            }}})
+            .as_object()
+            .unwrap()
+        ));
+        assert!(!allows_empty_reading(
+            json!({"context": {"reading": {
+                "document_type": ECI_SEGMENT_REPORT,
+                "eci_state": "Goa"
+            }}})
+            .as_object()
+            .unwrap()
+        ));
+
+        // Unscoped ECI context with explicit `"eci_state": null` must NOT activate scoped mode
+        // with `Some("")` or reject valid ECI rows.
+        let mut eci_pages = BTreeMap::new();
+        eci_pages.insert(
+            1,
+            "State: Goa\n\
+             PC:- North Goa\n\
+             Mandrem 100 110 0 210 1 0 0 1 2 0 2 213 150\n\
+             PC:- North Goa 100 110 0 210 1 0 0 1 2 0 2 213 150\n"
+                .to_string(),
+        );
+        let eci_ctx = json!({
+            "document_type": ECI_SEGMENT_REPORT,
+            "expected_sha256": SHA_A,
+            "eci_state": null,
+            "required_fields": ["label", "state", "parliamentary_constituency", "total_electors"],
+            "numeric_fields": ["total_electors"]
+        });
+        let eci_sub = json!({
+            "document_sha256": SHA_A,
+            "page": 1,
+            "rows": [{
+                "page": 1,
+                "state": "Goa",
+                "parliamentary_constituency": "North Goa",
+                "label": "Mandrem",
+                "total_electors": 213,
+                "verbatim_quote": "Mandrem 100 110 0 210 1 0 0 1 2 0 2 213 150"
+            }]
+        });
+        let res_eci = verify_document_extraction(&eci_sub, &eci_pages, &eci_ctx);
+        assert!(
+            res_eci.accepted,
+            "VER-12: eci_state: null must not reject valid unscoped ECI rows: {:?}",
+            res_eci.errors
+        );
     }
 }

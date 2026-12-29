@@ -37,7 +37,7 @@ static HEADER_OR_FOOTER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static COLUMN_SUBHEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:primary|upper\s+primary|secondary|higher\s+secondary|pre[\s-]?primary|elementary|management|managements|government|govt\.?|aided|unaided|private|schools?|teachers?|enrolments?|enrolment|students?|pupils?|ratio|ptr|average|avg\.?|total|zero|single|classes|class|category|others?|state/?ut|states/?uts|all\s+management|foundational|preparatory|middle)\b",
+        r"(?i)\b(?:primary|upper\s+primary|secondary|higher\s+secondary|pre[\s-]?primary|elementary|management|managements|government|govt\.?|aided|unaided|private|schools?|teachers?|enrolments?|enrolment|students?|pupils?|ratio|ptr|average|avg\.?|total|zero|single|classes|class|category|others?|states?\s*/?\s*uts?|union\s+territor(?:y|ies)|balvatika|all\s+management|foundational|preparatory|middle)\b",
     )
     .expect("valid COLUMN_SUBHEADER_RE")
 });
@@ -437,14 +437,18 @@ pub fn merge_wrapped_table_lines(text: &str, min_cols: usize) -> Vec<String> {
                 && !INDIA_ROW_RE.is_match(&lines[j])
                 && has_trailing_int_cols(&lines[j], min_cols)
             {
-                let standalone_name = leading_name_before_int_cols(&lines[j], min_cols);
                 let candidate = lines[i..=j].join(" ");
                 let merged_name = leading_name_before_int_cols(&candidate, min_cols);
-                let standalone_known = !standalone_name.is_empty()
-                    && is_known_state_or_ut_key(&canonical_state_key(&standalone_name));
                 let merged_known = !merged_name.is_empty()
                     && is_known_state_or_ut_key(&canonical_state_key(&merged_name));
-                if !(standalone_known && !merged_known) {
+                let shorter_suffix_known = !merged_known
+                    && ((i + 1)..=j).any(|k| {
+                        let suffix_cand = lines[k..=j].join(" ");
+                        let suffix_name = leading_name_before_int_cols(&suffix_cand, min_cols);
+                        !suffix_name.is_empty()
+                            && is_known_state_or_ut_key(&canonical_state_key(&suffix_name))
+                    });
+                if !shorter_suffix_known {
                     row = candidate;
                     i = j;
                 }
@@ -2291,5 +2295,38 @@ Delhi 5000 1000000 50000 20 10 200 0 0 10 200
             extract_state_metrics_from_pages(&wrong_year, "2025-26", "Jharkhand", None, None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn eng40_merge_wrapped_table_lines_preserves_multiline_state_after_subheaders() {
+        let page_spaced_header = "\
+Table 2.2: Single Teacher
+States / UTs
+Balvatika
+Union Territories
+Andaman &
+Nicobar Islands 410 100 50 10 5 2 0 0 1 1
+";
+        let rows1 = extract_udise_table_rows(page_spaced_header, 10);
+        assert!(
+            rows1.contains_key("andaman-nicobar-islands"),
+            "Andaman & Nicobar Islands must not be swallowed by spaced States / UTs, Balvatika, or Union Territories: {rows1:?}"
+        );
+        assert_eq!(rows1["andaman-nicobar-islands"].1[0], 410);
+
+        // Even an unrecognized preceding non-digit heading must not swallow a multi-line wrapped known UT.
+        let page_unknown_header = "\
+Table 2.2: Single Teacher
+Unrecognized Banner Line
+Andaman &
+Nicobar Islands 410 100 50 10 5 2 0 0 1 1
+Another Banner
+Dadra &
+Nagar Haveli and
+Daman & Diu 220 90 40 8 4 1 0 0 1 1
+";
+        let rows2 = extract_udise_table_rows(page_unknown_header, 10);
+        assert_eq!(rows2["andaman-nicobar-islands"].1[0], 410);
+        assert_eq!(rows2["dadra-nagar-haveli-daman-diu"].1[0], 220);
     }
 }

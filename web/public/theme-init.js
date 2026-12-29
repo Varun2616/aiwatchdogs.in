@@ -115,6 +115,10 @@
     true
   );
 
+  // Expose so the React app knows theme-init.js already installed the async cache-busting
+  // preloadError handler and does not race it with a synchronous window.location.reload().
+  window.__awTriggerStaleReload = triggerStaleReload;
+
   // Also recover when Vite fails to preload a React.lazy route chunk after a deploy.
   window.addEventListener('vite:preloadError', function (event) {
     if (event && typeof event.preventDefault === 'function') {

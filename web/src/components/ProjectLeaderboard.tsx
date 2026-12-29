@@ -53,7 +53,7 @@ export function ProjectLeaderboard({
     const seen = new Set<string>();
     const out: AgentRecord[] = [];
 
-    const mergeRecord = (base: AgentRecord) => {
+    const mergeRecord = (base: AgentRecord, isAllTime: boolean) => {
       const key = (base.handle || '').trim().toLowerCase();
       if (!key || seen.has(key)) return;
       seen.add(key);
@@ -66,8 +66,15 @@ export function ProjectLeaderboard({
         td?.active_agents_count,
         m10?.active_agents_count,
       ].filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
+      // Windowed slices (`hour`/`today`/`10m`) populate `score` and `tasks_completed` with that
+      // window's totals (reads.rs:5958,5976,5988). For contributors outside the top-25 all-time
+      // slice, never fabricate all-time totals from windowed fields (WEB-03).
+      const hasAllTimeData = isAllTime;
       out.push({
         ...base,
+        score: hasAllTimeData ? base.score : 0,
+        tasks_completed: hasAllTimeData ? base.tasks_completed : 0,
+        windowed_only: hasAllTimeData ? undefined : true,
         active_agents_count:
           activeCountCandidates.length > 0 ? Math.max(...activeCountCandidates) : undefined,
         models_used:
@@ -87,7 +94,7 @@ export function ProjectLeaderboard({
           base.score_today ?? td?.score_today ?? td?.window_score ?? td?.score ?? hr?.score_today,
         checks_today:
           base.checks_today ?? td?.checks_today ?? td?.tasks_completed ?? hr?.checks_today,
-        checks_total: base.checks_total ?? base.tasks_completed,
+        checks_total: hasAllTimeData ? (base.checks_total ?? base.tasks_completed) : 0,
         hourly_points_36h:
           base.hourly_points_36h ?? hr?.hourly_points_36h ?? td?.hourly_points_36h,
         hourly_checks_36h:
@@ -95,18 +102,26 @@ export function ProjectLeaderboard({
       });
     };
 
-    for (const agent of allTimeAgents) mergeRecord(agent);
-    for (const hr of hourAgents) mergeRecord(hr);
-    for (const td of todayAgents) mergeRecord(td);
-    for (const m10 of tenMinAgents) mergeRecord(m10);
+    for (const agent of allTimeAgents) mergeRecord(agent, true);
+    for (const hr of hourAgents) mergeRecord(hr, false);
+    for (const td of todayAgents) mergeRecord(td, false);
+    for (const m10 of tenMinAgents) mergeRecord(m10, false);
 
     return out;
   }, [allTimeAgents, hourAgents, todayAgents, tenMinAgents]);
 
+  const allTimeCount = useMemo(
+    () => mergedContributors.filter((a) => !a.windowed_only).length,
+    [mergedContributors],
+  );
+
   const totalTasks = useMemo(
     () =>
       mergedContributors.reduce(
-        (sum, a) => sum + Math.max(0, Number(a.checks_total ?? a.tasks_completed ?? 0) || 0),
+        (sum, a) =>
+          a.windowed_only
+            ? sum
+            : sum + Math.max(0, Number(a.checks_total ?? a.tasks_completed ?? 0) || 0),
         0,
       ),
     [mergedContributors],
@@ -115,7 +130,7 @@ export function ProjectLeaderboard({
   const isChecksSubset =
     totalChecks == null &&
     totalContributors != null &&
-    totalContributors > mergedContributors.length;
+    totalContributors > allTimeCount;
 
   return (
     <PublicLeaderboard

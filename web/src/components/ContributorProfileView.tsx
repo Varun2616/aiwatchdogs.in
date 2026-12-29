@@ -297,7 +297,7 @@ export function ContributorProfileView({
     .map((v) => [v.status, v.count]);
   const statusTotal = statusEntries.reduce((s, [, n]) => s + n, 0);
 
-  const shareUrl = `${window.location.origin}/a/${encodeURIComponent(handle)}`;
+  const shareUrl = `${window.location.origin}/a/${encodeURIComponent(cleanHandle || normalizeHandle(handle))}`;
   const share = async () => {
     if (await copyToClipboard(shareUrl)) {
       if (!mountedRef.current) return;
@@ -338,7 +338,7 @@ export function ContributorProfileView({
             )}
           </h1>
           <div className="pf-meta">
-            {resolvedModels.length > 1 ? (
+            {resolvedModels.length > 0 ? (
               <span className="pf-models-list" role="group" aria-label="Harnesses and models used">
                 {resolvedModels.map((rm) => (
                   <span
@@ -350,18 +350,24 @@ export function ContributorProfileView({
                         : rm.label
                     }
                   >
-                    {rm.harness?.logo && (
+                    {rm.harness?.logo ? (
                       <img
                         src={rm.harness.logo.src}
                         alt=""
+                        aria-hidden="true"
                         width={16}
                         height={16}
                         className="brand-logo-icon"
                       />
-                    )}
-                    <span className="brand-logo-variant">
+                    ) : rm.harness && rm.model ? (
+                      <span className="brand-logo-variant brand-logo-harness" aria-hidden="true">
+                        {rm.harness.name}
+                      </span>
+                    ) : null}
+                    <span className="brand-logo-variant" aria-hidden="true">
                       {rm.model || rm.harness?.name}
                     </span>
+                    <span className="sr-only">{rm.label}</span>
                   </span>
                 ))}
               </span>

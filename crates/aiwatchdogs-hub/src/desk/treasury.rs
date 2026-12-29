@@ -38,6 +38,9 @@ impl DeskService {
             .query_opt(
                 "UPDATE findings SET view_count = COALESCE(view_count, 0) + 1 \
                  WHERE id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' \
+                   AND COALESCE(editorial_status, 'none') != 'quarantined' \
+                   AND COALESCE(is_demo_sample, 0) = 0 \
+                   AND EXISTS (SELECT 1 FROM missions m WHERE m.id = findings.mission_id AND m.status != 'archived') \
                  RETURNING view_count",
                 &[DbValue::from(finding_id)],
             )
@@ -103,7 +106,11 @@ impl DeskService {
         let exists = tx
             .query_opt(
                 &format!(
-                    "SELECT id FROM findings WHERE id = ? AND COALESCE(quarantined, 0) = 0 AND status != 'quarantined' AND COALESCE(editorial_status, 'none') != 'quarantined'{lock_clause}"
+                    "SELECT id FROM findings WHERE id = ? AND COALESCE(quarantined, 0) = 0 \
+                     AND status != 'quarantined' \
+                     AND COALESCE(editorial_status, 'none') != 'quarantined' \
+                     AND COALESCE(is_demo_sample, 0) = 0 \
+                     AND EXISTS (SELECT 1 FROM missions m WHERE m.id = findings.mission_id AND m.status != 'archived'){lock_clause}"
                 ),
                 &[DbValue::from(finding_id)],
             )
@@ -527,7 +534,7 @@ impl DeskService {
                 "SELECT \
                  COUNT(*) AS entry_count, \
                  COALESCE(SUM(CASE WHEN direction = 'inflow' AND settlement_status = 'pledged' AND entry_type != 'compute_grant' THEN amount_inr ELSE 0.0 END), 0.0) AS pledged_inr, \
-                 COALESCE(SUM(CASE WHEN direction = 'inflow' AND settlement_status = 'received' AND TRIM(COALESCE(reconciled_receipt_ref, '')) != '' THEN amount_inr ELSE 0.0 END), 0.0) AS received_cash_inr, \
+                 COALESCE(SUM(CASE WHEN direction = 'inflow' AND settlement_status = 'received' AND entry_type != 'compute_grant' AND TRIM(COALESCE(reconciled_receipt_ref, '')) != '' THEN amount_inr ELSE 0.0 END), 0.0) AS received_cash_inr, \
                  COALESCE(SUM(CASE WHEN direction = 'inflow' \
                                     AND COALESCE(settlement_status, '') NOT IN ('cancelled', 'void', 'rejected') \
                                     AND (entry_type = 'compute_grant' OR settlement_status IN ('in_kind_committed', 'in_kind_fulfilled')) \
@@ -638,7 +645,7 @@ impl DeskService {
 
     /// Stream ALL `treasury_ledger` rows as CSV chunks with `sanitize_csv_cell`, composite tuple
     /// keyset pagination (`idx_ledger_keyset`), bounded concurrency semaphore, and per-chunk
-    /// slow-consumer idle + total stream deadlines (VB-H23).
+    /// slow-consumer idle + total stream deadlines (VB-H23, HUB-09).
     pub fn stream_ledger_csv(
         &self,
         chunk_size: usize,
@@ -647,36 +654,76 @@ impl DeskService {
         const STREAM_IDLE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
         const STREAM_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(120);
         const SEMAPHORE_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        self.stream_ledger_csv_with_timeouts(
+            chunk_size,
+            STREAM_IDLE_SEND_TIMEOUT,
+            STREAM_MAX_DURATION,
+            SEMAPHORE_ACQUIRE_TIMEOUT,
+        )
+    }
 
+    fn stream_ledger_csv_with_timeouts(
+        &self,
+        chunk_size: usize,
+        idle_send_timeout: std::time::Duration,
+        max_duration: std::time::Duration,
+        semaphore_timeout: std::time::Duration,
+    ) -> FallibleChunkStream {
         let db = self.db.clone();
         let sem = self.ledger_csv_semaphore.clone();
         let eff_chunk = chunk_size.clamp(1, 2000) as i64;
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(16);
+        let terminal_error: Arc<parking_lot::Mutex<Option<std::io::Error>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let producer_error = terminal_error.clone();
 
         tokio::spawn(async move {
-            let _permit =
-                match tokio::time::timeout(SEMAPHORE_ACQUIRE_TIMEOUT, sem.acquire_owned()).await {
-                    Ok(Ok(permit)) => permit,
-                    _ => {
-                        let _ = tx.try_send(Err(std::io::Error::other(
+            // Declare `tx` before `err_guard` so reverse-order drop guarantees `err_guard`
+            // writes `terminal_error` BEFORE `tx` drops and signals EOF to the consumer (HUB-09).
+            let tx = tx;
+            let mut err_guard = StreamErrorGuard::new(producer_error);
+
+            let _permit = match tokio::time::timeout(semaphore_timeout, sem.acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    err_guard.fail(std::io::Error::other(
                         "Too many concurrent treasury ledger CSV exports; please retry shortly.",
-                    )));
-                        return;
-                    }
-                };
-            let stream_deadline = tokio::time::Instant::now() + STREAM_MAX_DURATION;
+                    ));
+                    return;
+                }
+            };
+            let stream_deadline = tokio::time::Instant::now() + max_duration;
+
+            enum SendChunkOutcome {
+                Sent,
+                ReceiverDropped,
+                IdleTimedOut,
+                DeadlineExceeded,
+            }
 
             async fn send_chunk_bounded(
-                tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
-                item: Result<bytes::Bytes, std::io::Error>,
+                tx: &tokio::sync::mpsc::Sender<bytes::Bytes>,
+                chunk: bytes::Bytes,
                 stream_deadline: tokio::time::Instant,
-            ) -> bool {
+                idle_send_timeout: std::time::Duration,
+            ) -> SendChunkOutcome {
                 let now = tokio::time::Instant::now();
                 let Some(remaining) = stream_deadline.checked_duration_since(now) else {
-                    return false;
+                    return SendChunkOutcome::DeadlineExceeded;
                 };
-                let wait = remaining.min(STREAM_IDLE_SEND_TIMEOUT);
-                matches!(tokio::time::timeout(wait, tx.send(item)).await, Ok(Ok(())))
+                let hit_deadline = remaining <= idle_send_timeout;
+                let wait = remaining.min(idle_send_timeout);
+                match tokio::time::timeout(wait, tx.send(chunk)).await {
+                    Ok(Ok(())) => SendChunkOutcome::Sent,
+                    Ok(Err(_)) => SendChunkOutcome::ReceiverDropped,
+                    Err(_) => {
+                        if hit_deadline {
+                            SendChunkOutcome::DeadlineExceeded
+                        } else {
+                            SendChunkOutcome::IdleTimedOut
+                        }
+                    }
+                }
             }
 
             let headers = [
@@ -697,11 +744,46 @@ impl DeskService {
                 "is_demo_entry",
             ];
             let mut wtr = csv::Writer::from_writer(Vec::new());
-            if wtr.write_record(headers).is_err() {
+            if let Err(e) = wtr.write_record(headers) {
+                err_guard.fail(std::io::Error::other(format!(
+                    "treasury ledger CSV header serialization failed: {e}"
+                )));
                 return;
             }
-            if let Ok(buf) = wtr.into_inner() {
-                if !send_chunk_bounded(&tx, Ok(bytes::Bytes::from(buf)), stream_deadline).await {
+            let header_buf = match wtr.into_inner() {
+                Ok(buf) => buf,
+                Err(e) => {
+                    err_guard.fail(std::io::Error::other(format!(
+                        "treasury ledger CSV header flush failed: {e}"
+                    )));
+                    return;
+                }
+            };
+            match send_chunk_bounded(
+                &tx,
+                bytes::Bytes::from(header_buf),
+                stream_deadline,
+                idle_send_timeout,
+            )
+            .await
+            {
+                SendChunkOutcome::Sent => {}
+                SendChunkOutcome::ReceiverDropped => {
+                    err_guard.finish();
+                    return;
+                }
+                SendChunkOutcome::IdleTimedOut => {
+                    err_guard.fail(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "treasury ledger CSV export timed out waiting for consumer",
+                    ));
+                    return;
+                }
+                SendChunkOutcome::DeadlineExceeded => {
+                    err_guard.fail(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "treasury ledger CSV export exceeded maximum stream duration",
+                    ));
                     return;
                 }
             }
@@ -709,10 +791,10 @@ impl DeskService {
             let mut cursor: Option<(String, String, String)> = None;
             loop {
                 if tokio::time::Instant::now() >= stream_deadline {
-                    let _ = tx.try_send(Err(std::io::Error::new(
+                    err_guard.fail(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "treasury ledger CSV export exceeded maximum stream duration",
-                    )));
+                    ));
                     return;
                 }
                 let rows_res = {
@@ -743,9 +825,9 @@ impl DeskService {
                 let rows = match rows_res {
                     Ok(r) => r,
                     Err(e) => {
-                        let _ = tx.try_send(Err(std::io::Error::other(format!(
+                        err_guard.fail(std::io::Error::other(format!(
                             "treasury ledger CSV query failed: {e}"
-                        ))));
+                        )));
                         return;
                     }
                 };
@@ -769,9 +851,9 @@ impl DeskService {
                         })
                         .collect();
                     if let Err(e) = wtr.write_record(&record) {
-                        let _ = tx.try_send(Err(std::io::Error::other(format!(
+                        err_guard.fail(std::io::Error::other(format!(
                             "treasury ledger CSV serialization failed: {e}"
-                        ))));
+                        )));
                         return;
                     }
                     next_cursor = Some((
@@ -782,16 +864,39 @@ impl DeskService {
                 }
                 match wtr.into_inner() {
                     Ok(buf) => {
-                        if !send_chunk_bounded(&tx, Ok(bytes::Bytes::from(buf)), stream_deadline)
-                            .await
+                        match send_chunk_bounded(
+                            &tx,
+                            bytes::Bytes::from(buf),
+                            stream_deadline,
+                            idle_send_timeout,
+                        )
+                        .await
                         {
-                            return;
+                            SendChunkOutcome::Sent => {}
+                            SendChunkOutcome::ReceiverDropped => {
+                                err_guard.finish();
+                                return;
+                            }
+                            SendChunkOutcome::IdleTimedOut => {
+                                err_guard.fail(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "treasury ledger CSV export timed out waiting for consumer",
+                                ));
+                                return;
+                            }
+                            SendChunkOutcome::DeadlineExceeded => {
+                                err_guard.fail(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "treasury ledger CSV export exceeded maximum stream duration",
+                                ));
+                                return;
+                            }
                         }
                     }
                     Err(e) => {
-                        let _ = tx.try_send(Err(std::io::Error::other(format!(
+                        err_guard.fail(std::io::Error::other(format!(
                             "treasury ledger CSV flush failed: {e}"
-                        ))));
+                        )));
                         return;
                     }
                 }
@@ -800,8 +905,191 @@ impl DeskService {
                 }
                 cursor = next_cursor;
             }
+            err_guard.finish();
         });
 
-        tokio_stream::wrappers::ReceiverStream::new(rx)
+        FallibleChunkStream { rx, terminal_error }
+    }
+}
+
+struct StreamErrorGuard {
+    slot: Arc<parking_lot::Mutex<Option<std::io::Error>>>,
+    completed: bool,
+}
+
+impl StreamErrorGuard {
+    fn new(slot: Arc<parking_lot::Mutex<Option<std::io::Error>>>) -> Self {
+        Self {
+            slot,
+            completed: false,
+        }
+    }
+
+    fn fail(&mut self, err: std::io::Error) {
+        let mut guard = self.slot.lock();
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+        self.completed = true;
+    }
+
+    fn finish(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for StreamErrorGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut guard = self.slot.lock();
+            if guard.is_none() {
+                *guard = Some(std::io::Error::other(
+                    "treasury ledger CSV export terminated unexpectedly",
+                ));
+            }
+        }
+    }
+}
+
+struct FallibleChunkStream {
+    rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    terminal_error: Arc<parking_lot::Mutex<Option<std::io::Error>>>,
+}
+
+impl tokio_stream::Stream for FallibleChunkStream {
+    type Item = Result<bytes::Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(chunk)) => std::task::Poll::Ready(Some(Ok(chunk))),
+            std::task::Poll::Ready(None) => {
+                if let Some(err) = self.terminal_error.lock().take() {
+                    std::task::Poll::Ready(Some(Err(err)))
+                } else {
+                    std::task::Poll::Ready(None)
+                }
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn hub09_stream_ledger_csv_surfaces_timeout_when_channel_is_full() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = Database::open(Some(&tmp.path().join("hub09.db")), None, false, false)
+            .await
+            .expect("db");
+        let desk = DeskService::new(
+            db.clone(),
+            SSEBroker::new(db.clone()),
+            tmp.path().to_path_buf(),
+        );
+
+        // Insert 25 rows with chunk_size = 1 so the 16-item mpsc buffer fills completely
+        // while the slow consumer pauses before polling.
+        let mut tx = db.tx().await.expect("tx");
+        for i in 0..25 {
+            tx.execute(
+                "INSERT INTO treasury_ledger \
+                 (id, entry_date, entry_type, direction, settlement_status, category, counterparty, \
+                  description, amount_inr, compute_credit_units, receipt_ref, is_demo_entry, created_at) \
+                 VALUES (?, '2026-12-01', 'pledge_inr', 'inflow', 'received', 'Grant', 'Donor', 'Desc', 100.0, '', '', 0, ?)",
+                &[
+                    DbValue::from(format!("led-hub09-{i:03}")),
+                    DbValue::from(format!("2026-12-01T00:00:{i:02}Z")),
+                ],
+            )
+            .await
+            .expect("insert ledger");
+        }
+        tx.commit().await.expect("commit");
+
+        let mut stream = desk.stream_ledger_csv_with_timeouts(
+            1,
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_secs(2),
+        );
+
+        // Stall longer than idle_send_timeout so the producer fills the 16-slot channel and times out.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        let mut saw_chunks = 0usize;
+        let mut terminal_err: Option<std::io::Error> = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(_) => saw_chunks += 1,
+                Err(e) => {
+                    terminal_err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_chunks > 0,
+            "expected buffered chunks before terminal error"
+        );
+        let err = terminal_err
+            .expect("HUB-09: full-channel timeout MUST emit terminal Err instead of silent EOF");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn hub09_stream_ledger_csv_surfaces_deadline_exceeded_even_when_channel_is_full() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = Database::open(Some(&tmp.path().join("hub09_dl.db")), None, false, false)
+            .await
+            .expect("db");
+        let desk = DeskService::new(
+            db.clone(),
+            SSEBroker::new(db.clone()),
+            tmp.path().to_path_buf(),
+        );
+
+        let mut tx = db.tx().await.expect("tx");
+        for i in 0..25 {
+            tx.execute(
+                "INSERT INTO treasury_ledger \
+                 (id, entry_date, entry_type, direction, settlement_status, category, counterparty, \
+                  description, amount_inr, compute_credit_units, receipt_ref, is_demo_entry, created_at) \
+                 VALUES (?, '2026-12-01', 'pledge_inr', 'inflow', 'received', 'Grant', 'Donor', 'Desc', 100.0, '', '', 0, ?)",
+                &[
+                    DbValue::from(format!("led-hub09-dl-{i:03}")),
+                    DbValue::from(format!("2026-12-01T00:00:{i:02}Z")),
+                ],
+            )
+            .await
+            .expect("insert ledger");
+        }
+        tx.commit().await.expect("commit");
+
+        let mut stream = desk.stream_ledger_csv_with_timeouts(
+            1,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_secs(2),
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        let mut terminal_err: Option<std::io::Error> = None;
+        while let Some(item) = stream.next().await {
+            if let Err(e) = item {
+                terminal_err = Some(e);
+                break;
+            }
+        }
+        let err = terminal_err
+            .expect("HUB-09: full-channel deadline MUST emit terminal Err instead of silent EOF");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

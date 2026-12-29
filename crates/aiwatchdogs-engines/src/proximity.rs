@@ -98,33 +98,32 @@ fn is_inactive_award_status(status: &str) -> bool {
     )
 }
 
-fn is_inr_or_empty_currency(val: Option<&Value>) -> bool {
+fn is_explicit_inr_currency(val: Option<&Value>) -> bool {
     let s = val_to_clean_str(val).to_ascii_uppercase();
-    s.is_empty()
-        || matches!(
-            s.as_str(),
-            "INR" | "RS" | "RS." | "RUPEES" | "INDIAN RUPEES" | "₹"
-        )
+    matches!(
+        s.as_str(),
+        "INR" | "RS" | "RS." | "RUPEES" | "INDIAN RUPEES" | "₹"
+    )
+}
+
+fn is_inr_or_empty_currency(val: Option<&Value>) -> bool {
+    let s = val_to_clean_str(val);
+    s.is_empty() || is_explicit_inr_currency(val)
 }
 
 fn record_is_cancelled_award(rec: &Record) -> bool {
     if matches!(rec.get("has_award"), Some(Value::Bool(false))) {
         return true;
     }
-    let row_status = val_to_clean_str(first_non_blank_value(
+    // Check tender-level status independently first so `award_status: "active"` cannot shadow a cancelled tender (ENG-09).
+    let tender_status = val_to_clean_str(first_non_blank_value(
         rec,
-        &[
-            "award_status",
-            "awards/0/status",
-            "award/status",
-            "Award Status",
-            "tender_status",
-            "status",
-        ],
+        &["tender_status", "tender/status"],
     ));
-    if is_inactive_award_status(&row_status) {
+    if is_inactive_award_status(&tender_status) {
         return true;
     }
+    // Prefer structured `awards[]` over raw flat `awards/0/status` columns preserved by OCDS flat normalization (ENG-09).
     if let Some(Value::Array(raw_awards)) = rec.get("awards") {
         let mut saw_obj = false;
         let mut any_active = false;
@@ -139,26 +138,27 @@ fn record_is_cancelled_award(rec: &Record) -> bool {
                 break;
             }
         }
-        if saw_obj && !any_active {
-            return true;
+        if saw_obj {
+            return !any_active;
         }
     }
-    false
+    let row_status = val_to_clean_str(first_non_blank_value(
+        rec,
+        &[
+            "award_status",
+            "awards/0/status",
+            "award/status",
+            "Award Status",
+            "status",
+        ],
+    ));
+    is_inactive_award_status(&row_status)
 }
 
 fn record_is_non_inr(rec: &Record) -> bool {
-    let currency_val = first_non_blank_value(
-        rec,
-        &[
-            "awards/0/value/currency",
-            "award_value_currency",
-            "award_currency",
-            "currency",
-        ],
-    );
-    if !is_inr_or_empty_currency(currency_val) {
-        return true;
-    }
+    let currency_assumed_false =
+        matches!(rec.get("currency_assumed_inr"), Some(Value::Bool(false)));
+    // Prefer structured `awards[]` over raw flat `awards/0/value/currency` columns preserved by OCDS flat normalization (ENG-09).
     if let Some(Value::Array(raw_awards)) = rec.get("awards") {
         let mut saw_active_obj = false;
         let mut any_active_inr = false;
@@ -176,14 +176,49 @@ fn record_is_non_inr(rec: &Record) -> bool {
                     .or_else(|| first_non_blank_value(awd, &["currency"])),
                 _ => first_non_blank_value(awd, &["currency"]),
             };
-            if is_inr_or_empty_currency(awd_curr) {
+            let has_raw_amount = match awd.get("value") {
+                Some(Value::Object(vobj)) => first_non_blank_value(vobj, &["amount"]).is_some(),
+                _ => first_non_blank_value(awd, &["value", "amount"]).is_some(),
+            };
+            let explicitly_unconverted = awd.contains_key("value_inr")
+                && matches!(awd.get("value_inr"), Some(Value::Null))
+                && has_raw_amount
+                && !is_explicit_inr_currency(awd_curr);
+            let curr_ok = if currency_assumed_false && has_raw_amount {
+                is_explicit_inr_currency(awd_curr)
+            } else {
+                is_inr_or_empty_currency(awd_curr)
+            };
+            if !explicitly_unconverted && curr_ok {
                 any_active_inr = true;
                 break;
             }
         }
-        if saw_active_obj && !any_active_inr {
-            return true;
+        if saw_active_obj {
+            return !any_active_inr;
         }
+    }
+    let currency_val = first_non_blank_value(
+        rec,
+        &[
+            "awards/0/value/currency",
+            "award_value_currency",
+            "award_currency",
+            "currency",
+        ],
+    );
+    if !is_inr_or_empty_currency(currency_val) {
+        return true;
+    }
+    if currency_assumed_false
+        && !is_explicit_inr_currency(currency_val)
+        && first_non_blank_value(
+            rec,
+            &["award_value_original", "value_inr", "awards/0/value/amount"],
+        )
+        .is_some()
+    {
+        return true;
     }
     false
 }
@@ -529,7 +564,7 @@ fn tender_groups(records: &[Record], eligible: impl Iterator<Item = usize>) -> V
     let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
     for idx in eligible {
         if let Some(id) = registry_field(&records[idx], &["tender_id"]) {
-            by_id.entry(id).or_default().push(idx);
+            by_id.entry(norm_ws_lower(&id)).or_default().push(idx);
         } else {
             // Display fallbacks such as PROX-1 must never participate in joins.
             isolated.push(vec![idx]);
@@ -581,7 +616,7 @@ fn compare_overlap_rows(a: &Record, b: &Record) -> std::cmp::Ordering {
     let vendor = |rec: &Record| {
         first_nonempty_str(rec, &["vendor_name", "supplier_name"], "").to_lowercase()
     };
-    let cin = |rec: &Record| norm_str(rec.get("cin"), "").to_uppercase();
+    let cin = |rec: &Record| first_nonempty_str(rec, &["cin", "CIN"], "").to_uppercase();
     amount(b)
         .total_cmp(&amount(a))
         .then_with(|| vendor(a).cmp(&vendor(b)))
@@ -1000,6 +1035,25 @@ fn run_electoral_bond_csr_disclosure(
         .filter(|&v| v.is_finite() && v > 0.0)
         .unwrap_or(50.0 * INR_CRORE);
 
+    fn join_basis_rank(basis: &str) -> u8 {
+        match basis {
+            "exact_cin" => 3,
+            "normalized_name" => 2,
+            "" | "unmatched" => 0,
+            _ => 1,
+        }
+    }
+
+    fn join_match_tier_rank(tier: &str) -> u8 {
+        match tier {
+            "exact_cin" => 4,
+            "strict_normalized_name" => 3,
+            "core_normalized_name" => 2,
+            "" | "none" => 0,
+            _ => 1,
+        }
+    }
+
     struct EbEntity {
         display_name: String,
         bond_source_purchaser_names: BTreeSet<String>,
@@ -1018,6 +1072,7 @@ fn run_electoral_bond_csr_disclosure(
         exact_bonds: usize,
         is_csr_linked: bool,
         eb_total_inr: f64,
+        overflowed: bool,
         bond_count: usize,
         row_indices: Vec<i64>,
         party_totals: BTreeMap<String, (String, f64)>,
@@ -1067,9 +1122,6 @@ fn run_electoral_bond_csr_disclosure(
             candidate_count,
         } = link;
         let is_csr_linked = join_basis.is_some();
-        if (total_audited + amt).is_finite() {
-            total_audited += amt;
-        }
 
         let group_key = if let Some(cin) = matched_csr_cin.as_deref().filter(|s| !s.is_empty()) {
             format!("csr:{cin}")
@@ -1090,6 +1142,15 @@ fn run_electoral_bond_csr_disclosure(
         let row_source_url = safe_citation_url_opt(rec.get("source_url"));
         let row_secondary_url = safe_citation_url_opt(rec.get("secondary_source_url"));
 
+        let row_join_basis = join_basis
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unmatched");
+        let row_join_tier = join_match_tier
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+
         let entry = entities.entry(group_key).or_insert_with(|| EbEntity {
             display_name: csr_name.clone().unwrap_or_else(|| purchaser.clone()),
             bond_source_purchaser_names: BTreeSet::new(),
@@ -1098,12 +1159,8 @@ fn run_electoral_bond_csr_disclosure(
             matched_csr_company_name: csr_name.clone(),
             csr_total_inr,
             csr_rank,
-            join_basis: join_basis
-                .clone()
-                .unwrap_or_else(|| "unmatched".to_string()),
-            join_match_tier: join_match_tier
-                .clone()
-                .unwrap_or_else(|| "none".to_string()),
+            join_basis: row_join_basis.to_string(),
+            join_match_tier: row_join_tier.to_string(),
             exact_identifier_verified: exact_verified,
             join_ambiguous,
             join_candidate_cins: BTreeSet::new(),
@@ -1112,6 +1169,7 @@ fn run_electoral_bond_csr_disclosure(
             exact_bonds: 0,
             is_csr_linked,
             eb_total_inr: 0.0,
+            overflowed: false,
             bond_count: 0,
             row_indices: Vec::new(),
             party_totals: BTreeMap::new(),
@@ -1154,13 +1212,34 @@ fn run_electoral_bond_csr_disclosure(
         if let Some(rk) = csr_rank.filter(|&r| r > 0) {
             entry.csr_rank = Some(entry.csr_rank.map_or(rk, |prev| prev.min(rk)));
         }
-        if exact_verified && !entry.exact_identifier_verified {
+        if exact_verified {
             entry.exact_identifier_verified = true;
             entry.join_basis = "exact_cin".to_string();
             entry.join_match_tier = "exact_cin".to_string();
             entry.join_ambiguous = false;
-        } else if join_ambiguous && !entry.exact_identifier_verified {
-            entry.join_ambiguous = true;
+        } else {
+            if join_ambiguous && !entry.exact_identifier_verified {
+                entry.join_ambiguous = true;
+            }
+            if !entry.exact_identifier_verified {
+                // Deterministic monotonic precedence (ENG-35):
+                // join_basis: exact_cin > normalized_name > unmatched
+                // join_match_tier: exact_cin > strict_normalized_name > core_normalized_name > none
+                let cur_br = join_basis_rank(&entry.join_basis);
+                let new_br = join_basis_rank(row_join_basis);
+                if new_br > cur_br
+                    || (new_br == cur_br && row_join_basis < entry.join_basis.as_str())
+                {
+                    entry.join_basis = row_join_basis.to_string();
+                }
+                let cur_tr = join_match_tier_rank(&entry.join_match_tier);
+                let new_tr = join_match_tier_rank(row_join_tier);
+                if new_tr > cur_tr
+                    || (new_tr == cur_tr && row_join_tier < entry.join_match_tier.as_str())
+                {
+                    entry.join_match_tier = row_join_tier.to_string();
+                }
+            }
         }
         if is_csr_linked {
             entry.is_csr_linked = true;
@@ -1182,8 +1261,11 @@ fn run_electoral_bond_csr_disclosure(
         entry.bond_source_purchaser_names.insert(purchaser.clone());
         entry.join_candidate_cins.extend(candidate_cins);
         entry.join_candidate_names.extend(candidate_names);
-        if (entry.eb_total_inr + amt.max(0.0)).is_finite() {
-            entry.eb_total_inr += amt.max(0.0);
+        let add_amt = amt.max(0.0);
+        if (entry.eb_total_inr + add_amt).is_finite() {
+            entry.eb_total_inr += add_amt;
+        } else {
+            entry.overflowed = true;
         }
         entry.bond_count += 1;
         entry.exact_bonds += usize::from(exact_verified);
@@ -1200,9 +1282,13 @@ fn run_electoral_bond_csr_disclosure(
                 }
                 if (*total + amt).is_finite() {
                     *total += amt;
+                } else {
+                    entry.overflowed = true;
                 }
             } else if (entry.unmatched_recipient_inr + amt).is_finite() {
                 entry.unmatched_recipient_inr += amt;
+            } else {
+                entry.overflowed = true;
             }
         }
 
@@ -1228,7 +1314,14 @@ fn run_electoral_bond_csr_disclosure(
     let mut cleared_entities: usize = 0;
 
     for entry in entities.into_values() {
+        if entry.overflowed {
+            unevaluable_records += entry.bond_count;
+            continue;
+        }
         let eb_inr = entry.eb_total_inr;
+        if (total_audited + eb_inr).is_finite() {
+            total_audited += eb_inr;
+        }
         if has_csr_mode {
             if !entry.is_csr_linked || eb_inr <= 0.0 {
                 cleared_entities += 1;
@@ -1815,7 +1908,7 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             &["vendor_name", "supplier_name"],
             "Awarded Corporate Entity",
         ));
-        let cin = neutralize_text(&norm_str(rec.get("cin"), "CIN-UNSPECIFIED"));
+        let cin = neutralize_text(&first_nonempty_str(rec, &["cin", "CIN"], "CIN-UNSPECIFIED"));
         let jurisdiction = norm_str(rec.get("jurisdiction"), "Union of India");
         let safe_jurisdiction = neutralize_text(&jurisdiction);
         let fiscal_year = norm_str(rec.get("fiscal_year"), "Unspecified");
@@ -2039,6 +2132,9 @@ pub fn run_m8(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
             .total_cmp(&a.monetary_exposure_inr)
             .then_with(|| a.entity_name.cmp(&b.entity_name))
             .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.jurisdiction.cmp(&b.jurisdiction))
+            .then_with(|| a.fiscal_year.cmp(&b.fiscal_year))
+            .then_with(|| a.source_locator.cmp(&b.source_locator))
     });
     let total_detected = leads.len();
     let max_leads = resolve_max_leads(ctx, 5);
@@ -3276,5 +3372,310 @@ mod tests {
         assert!(!out_ambig.leads[0]
             .summary
             .contains("matches 1 distinct MCA CSR records"));
+    }
+
+    #[test]
+    fn eng09_active_inr_award_in_awards_array_not_dropped_by_flat_awards0_and_cancelled_tender_wins(
+    ) {
+        // 1. Flat OCDS row with awards/0 cancelled + USD, but awards[] carries active INR award A1 -> MUST NOT be dropped!
+        let flat_multi = rec(json!({
+            "tender_id": "T-OCDS-MULTI",
+            "buyer_name": "Assam PWD",
+            "vendor_name": "Shell Infra Pvt Ltd",
+            "awards/0/status": "cancelled",
+            "awards/0/value/currency": "USD",
+            "awards": [{
+                "id": "A1",
+                "status": "active",
+                "value": 55_000_000.0,
+                "currency": "INR",
+                "value_inr": 55_000_000.0
+            }],
+            "award_value_inr": 55_000_000.0,
+            "incorporation_date": "2024-06-01",
+            "award_date": "2024-07-15"
+        }));
+        let out_multi = run_m8(&[flat_multi], &Context::new()).unwrap();
+        assert_eq!(out_multi.leads.len(), 1);
+        assert_eq!(out_multi.cleared_count, 0);
+        assert_eq!(out_multi.unevaluable_count, 0);
+
+        // 2. award_status: "active" MUST NOT shadow tender_status: "cancelled"
+        let cancelled_tender = rec(json!({
+            "tender_id": "T-TENDER-CANCEL",
+            "buyer_name": "Assam PWD",
+            "vendor_name": "Shell Infra Pvt Ltd",
+            "award_status": "active",
+            "tender_status": "cancelled",
+            "award_value_inr": 55_000_000.0,
+            "incorporation_date": "2024-06-01",
+            "award_date": "2024-07-15"
+        }));
+        let out_cancel = run_m8(&[cancelled_tender], &Context::new()).unwrap();
+        assert!(out_cancel.leads.is_empty());
+        assert_eq!(out_cancel.cleared_count, 1);
+    }
+
+    #[test]
+    fn eng34_uppercase_cin_preserved_in_overlap_selection_and_lead_metrics() {
+        // Single MCA21 CSV row using uppercase "CIN"
+        let mca_row = rec(json!({
+            "tender_id": "T-MCA-UPPER",
+            "buyer_name": "NHAI",
+            "vendor_name": "Rapid Infra Ltd",
+            "CIN": "U22222MH2020PTC000002",
+            "award_value_inr": 60_000_000.0,
+            "incorporation_date": "2024-05-01",
+            "award_date": "2024-06-15"
+        }));
+        let out_single = run_m8(&[mca_row], &Context::new()).unwrap();
+        assert_eq!(out_single.leads.len(), 1);
+        assert_eq!(
+            out_single.leads[0].anomaly_metrics["cin"],
+            json!("U22222MH2020PTC000002")
+        );
+
+        // Overlap with lowercase cin U11111... vs uppercase CIN U22222... selects U11111... canonically
+        let c1 = rec(json!({
+            "tender_id": "T-CIN-TIE",
+            "vendor_name": "Beta Works Ltd",
+            "cin": "U11111MH2020PTC000001",
+            "director_dins": ["00099999"],
+            "award_value_inr": 20_000_000.0
+        }));
+        let c2 = rec(json!({
+            "tender_id": "T-CIN-TIE",
+            "vendor_name": "Beta Works Ltd",
+            "CIN": "U22222MH2020PTC000002",
+            "director_dins": ["00099999"],
+            "award_value_inr": 20_000_000.0
+        }));
+        let out_ab = run_m8(&[c1.clone(), c2.clone()], &Context::new()).unwrap();
+        let out_ba = run_m8(&[c2, c1], &Context::new()).unwrap();
+        assert_eq!(out_ab.leads.len(), 1);
+        assert_eq!(out_ba.leads.len(), 1);
+        assert_eq!(
+            out_ab.leads[0].anomaly_metrics["cin"],
+            json!("U11111MH2020PTC000001")
+        );
+        assert_eq!(
+            out_ba.leads[0].anomaly_metrics["cin"],
+            json!("U11111MH2020PTC000001")
+        );
+    }
+
+    #[test]
+    fn eng35_eb_entity_merge_order_independent_join_basis_and_tier() {
+        // 1. Strict vs core normalized name tier must always pick strict_normalized_name regardless of row order
+        let csr_row = rec(json!({
+            "cin": "L99999MH2005PLC000001",
+            "company_name": "ACME INFRASTRUCTURE INDIA LIMITED",
+            "csr_total_inr": 100_000_000.0
+        }));
+        let bond_strict = rec(json!({
+            "purchaser_name": "ACME INFRASTRUCTURE INDIA LIMITED",
+            "political_party_name": "Party A",
+            "amount": 300_000_000.0,
+            "date_of_purchase": "2023-05-01",
+            "bond_number": "EB-S1"
+        }));
+        let bond_core = rec(json!({
+            "purchaser_name": "ACME INFRASTRUCTURE LIMITED",
+            "political_party_name": "Party A",
+            "amount": 300_000_000.0,
+            "date_of_purchase": "2023-05-02",
+            "bond_number": "EB-C1"
+        }));
+        let out_sc = run_m8(
+            &[csr_row.clone(), bond_strict.clone(), bond_core.clone()],
+            &Context::new(),
+        )
+        .unwrap();
+        let out_cs = run_m8(&[csr_row, bond_core, bond_strict], &Context::new()).unwrap();
+        assert_eq!(out_sc.leads.len(), 1);
+        assert_eq!(out_cs.leads.len(), 1);
+        assert_eq!(
+            out_sc.leads[0].anomaly_metrics["join_match_tier"],
+            json!("strict_normalized_name")
+        );
+        assert_eq!(
+            out_cs.leads[0].anomaly_metrics["join_match_tier"],
+            json!("strict_normalized_name")
+        );
+
+        // 2. Unmatched row before CIN-less normalized_name row must promote join_basis to normalized_name
+        let row_unmatched = rec(json!({
+            "purchaser_name": "DELTA HOLDINGS LIMITED",
+            "political_party_name": "Party B",
+            "amount": 300_000_000.0,
+            "date_of_purchase": "2023-05-01",
+            "bond_number": "EB-U1",
+            "join_basis": "unmatched",
+            "join_match_tier": "none"
+        }));
+        let row_norm = rec(json!({
+            "purchaser_name": "DELTA HOLDINGS LIMITED",
+            "political_party_name": "Party B",
+            "amount": 300_000_000.0,
+            "date_of_purchase": "2023-05-02",
+            "bond_number": "EB-N1",
+            "join_basis": "normalized_name",
+            "join_match_tier": "strict_normalized_name",
+            "csr_company_name": "DELTA HOLDINGS LIMITED",
+            "csr_total_inr": 50_000_000.0
+        }));
+        let out_un = run_m8(&[row_unmatched.clone(), row_norm.clone()], &Context::new()).unwrap();
+        let out_nu = run_m8(&[row_norm, row_unmatched], &Context::new()).unwrap();
+        assert_eq!(out_un.leads.len(), 1);
+        assert_eq!(out_nu.leads.len(), 1);
+        assert_eq!(
+            out_un.leads[0].anomaly_metrics["join_basis"],
+            json!("normalized_name")
+        );
+        assert_eq!(
+            out_nu.leads[0].anomaly_metrics["join_basis"],
+            json!("normalized_name")
+        );
+        assert_eq!(
+            out_un.leads[0].anomaly_metrics["join_match_tier"],
+            json!("strict_normalized_name")
+        );
+    }
+
+    #[test]
+    fn eng36_case_and_whitespace_insensitive_tender_id_groups_competing_bidders() {
+        let r1 = rec(json!({
+            "tender_id": "NHAI/2024/T-101",
+            "vendor_name": "Bidder One Pvt Ltd",
+            "director_dins": ["00112233"],
+            "award_value_inr": 30_000_000.0
+        }));
+        let r2 = rec(json!({
+            "tender_id": "  nhai/2024/t-101  ",
+            "vendor_name": "Bidder Two Pvt Ltd",
+            "director_dins": ["00112233"],
+            "award_value_inr": 30_000_000.0
+        }));
+        let out = run_m8(&[r1, r2], &Context::new()).unwrap();
+        assert_eq!(out.leads.len(), 1);
+        assert_eq!(out.unevaluable_count, 0);
+        assert_eq!(
+            out.leads[0].anomaly_metrics["shared_dins"],
+            json!(["00112233"])
+        );
+    }
+
+    #[test]
+    fn eng53_eb_overflow_quarantined_and_corporate_sort_tie_breaks_deterministically() {
+        // 1. Overflowing EB entity totals must be quarantined as unevaluable, never emitting >100% shares
+        let b1 = rec(json!({
+            "purchaser_name": "OVERFLOW CORP LTD",
+            "political_party_name": "Party Alpha",
+            "amount": 1.0e308,
+            "date_of_purchase": "2023-05-01",
+            "bond_number": "OVF-1"
+        }));
+        let b2 = rec(json!({
+            "purchaser_name": "OVERFLOW CORP LTD",
+            "political_party_name": "Party Beta",
+            "amount": 1.0e308,
+            "date_of_purchase": "2023-05-02",
+            "bond_number": "OVF-2"
+        }));
+        let out_ovf = run_m8(&[b1, b2], &Context::new()).unwrap();
+        assert!(out_ovf.leads.is_empty());
+        assert_eq!(out_ovf.unevaluable_count, 2);
+        assert_eq!(out_ovf.monetary_audited_inr, 0.0);
+
+        // 2. Corporate M8 same-exposure/same-entity/same-title leads sort deterministically by jurisdiction/FY/locator
+        let lead_b = rec(json!({
+            "tender_id": "T-SAME",
+            "buyer_name": "PWD",
+            "vendor_name": "Shell Co",
+            "jurisdiction": "Maharashtra",
+            "fiscal_year": "FY 2024-25",
+            "award_value_inr": 60_000_000.0,
+            "incorporation_date": "2024-06-01",
+            "award_date": "2024-07-01",
+            "source_row_index": 20
+        }));
+        let lead_a = rec(json!({
+            "tender_id": "T-SAME",
+            "buyer_name": "PWD",
+            "vendor_name": "Shell Co",
+            "jurisdiction": "Assam",
+            "fiscal_year": "FY 2024-25",
+            "award_value_inr": 60_000_000.0,
+            "incorporation_date": "2024-06-01",
+            "award_date": "2024-07-01",
+            "source_row_index": 10
+        }));
+        let mut ctx = Context::new();
+        ctx.insert("max_leads".into(), json!(1));
+        let out_ba = run_m8(&[lead_b.clone(), lead_a.clone()], &ctx).unwrap();
+        let out_ab = run_m8(&[lead_a, lead_b], &ctx).unwrap();
+        assert_eq!(out_ba.leads.len(), 1);
+        assert_eq!(out_ab.leads.len(), 1);
+        assert_eq!(out_ba.leads[0].jurisdiction, "Assam");
+        assert_eq!(out_ab.leads[0].jurisdiction, "Assam");
+    }
+
+    #[test]
+    fn ocds_zero_inr_award_and_flat_award_value_inr_not_misclassified_as_non_inr() {
+        // 1. Flattened OCDS zero-value active INR award (`value: 0.0, currency: "INR", value_inr: null`)
+        //    must NOT be misclassified as non-INR, so bidder-overlap checks remain active.
+        let b1 = rec(json!({
+            "tender_id": "T-ZERO-INR",
+            "buyer_name": "Assam PWD",
+            "vendor_name": "Bidder Alpha Pvt Ltd",
+            "director_dins": ["00778899"],
+            "awards": [{
+                "id": "A1",
+                "status": "active",
+                "value": 0.0,
+                "currency": "INR",
+                "value_inr": null
+            }]
+        }));
+        let b2 = rec(json!({
+            "tender_id": "T-ZERO-INR",
+            "buyer_name": "Assam PWD",
+            "vendor_name": "Bidder Beta Pvt Ltd",
+            "director_dins": ["00778899"],
+            "award_value_inr": 20_000_000.0
+        }));
+        assert!(!record_is_non_inr(&b1));
+        let out_overlap = run_m8(&[b1, b2], &Context::new()).unwrap();
+        assert_eq!(out_overlap.leads.len(), 1);
+        assert_eq!(out_overlap.unevaluable_count, 0);
+
+        // Unconverted blank-currency OCDS award with value_inr: null remains quarantined as non-INR.
+        let foreign_unconverted = rec(json!({
+            "awards": [{
+                "id": "AF",
+                "status": "active",
+                "value": 500_000.0,
+                "currency": "",
+                "value_inr": null
+            }]
+        }));
+        assert!(record_is_non_inr(&foreign_unconverted));
+
+        // 2. Flat record with currency_assumed_inr: false, empty currency, and explicit award_value_inr
+        //    must NOT be treated as an unconverted non-INR raw column.
+        let flat_inr = rec(json!({
+            "tender_id": "T-FLAT-INR",
+            "buyer_name": "NHAI",
+            "vendor_name": "New Shell Infra Pvt Ltd",
+            "currency_assumed_inr": false,
+            "currency": "",
+            "award_value_inr": 60_000_000.0,
+            "incorporation_date": "2024-06-01",
+            "award_date": "2024-07-15"
+        }));
+        assert!(!record_is_non_inr(&flat_inr));
+        let out_flat = run_m8(&[flat_inr], &Context::new()).unwrap();
+        assert_eq!(out_flat.leads.len(), 1);
+        assert_eq!(out_flat.unevaluable_count, 0);
     }
 }

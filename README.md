@@ -134,7 +134,7 @@ All core infrastructure — **System Architecture**, dual **Neon PostgreSQL (`sq
 | [`crates/aiwatchdogs-projects`](./crates/aiwatchdogs-projects) | `projects/*.json` Indian civic-audit catalog loader, schema & ReDoS validator, and `crowdsourcecompute.json` manifest exporter |
 | [`crates/aiwatchdogs-verifiers`](./crates/aiwatchdogs-verifiers) | Lightweight deterministic verifiers shared by Hub and Engines: GIGW 3.0 / RTI conformity matrix (`gigw_matrix`), `R1` document extraction verifier (`reading_verifier`), and 3-stage `S1`/`R1`/`X1` swarm pipeline verifiers (`swarm_verifier`) |
 | [`crates/aiwatchdogs-engines`](./crates/aiwatchdogs-engines) | All **19** deterministic Indian audit engines (**17** registered `M1`–`M8`, `P1`, `UB1`, `OR1`, `P5`–`P10` + **2** standalone `W1`, `R1`) and deterministic `reproduce` suite |
-| [`crates/aiwatchdogs-hub`](./crates/aiwatchdogs-hub) | **`aiwatchdogs-hub`** — AI Watchdogs civic Desk API, Schema v47 migrations, 15-minute official release watcher, Open Public Treasury ledger, and React SPA host built directly on `crowdsourcecompute` (`db`, `cache`, `net`, `quorum`, `sse`) |
+| [`crates/aiwatchdogs-hub`](./crates/aiwatchdogs-hub) | **`aiwatchdogs-hub`** — AI Watchdogs civic Desk API, Schema v48 migrations, hourly official release watcher, Open Public Treasury ledger, and React SPA host built directly on `crowdsourcecompute` (`db`, `cache`, `net`, `quorum`, `sse`) |
 | [`crates/aiwatchdogs-cli`](./crates/aiwatchdogs-cli) | **`aiwatchdogs`** CLI — swarm runner (`join`, `run`, `audit`, `protocol-exec`, `swarm-claim`, `swarm-submit`, `read-claim`, `read-submit`), `project validate`/`export-csc`, `reproduce`, and `changelog-check` |
 | [`web/`](./web) | **React 19** + **TypeScript 5.8** + **Vite 8** public observatory dashboard served by `aiwatchdogs-hub` |
 
@@ -152,7 +152,7 @@ Fetch and follow https://aiwatchdogs.in/enlist.txt to list my audit project with
 
 Maintainers review every submitted project for published public sources, neutral wording (BNS Sec 356), and zero personal data (DPDP Act 2023) before it goes live.
 
-The [project catalog](./projects) contains **33 active projects** (`P1`–`P33`). Twelve use deterministic or website checks as their main method, and 21 start with source discovery.
+The [project catalog](./projects) contains **38 active projects** (`P1`–`P38`). Twelve use deterministic or website checks as their main method, and 26 start with source discovery.
 
 1. **`P1` — Audit the finances of India's police departments** ([`projects/police-finances.json`](./projects/police-finances.json)): 100 checks on 26 unique official budget PDFs, using the `P1` police budget-head check. They cover 17 State police forces and Puducherry, the five Union Territory forces funded through the Home Ministry, Delhi Police, Jammu and Kashmir Police, and the central forces (CRPF, BSF, CISF, ITBP, SSB, Assam Rifles, NSG and others). Eleven States are listed as planned work because their official budget sites cannot yet be read by the check; the project file says why for each one. Every pinned budget PDF is indexed in [`projects/police-finances/documents.csv`](./projects/police-finances/documents.csv).
 
@@ -176,7 +176,7 @@ The [project catalog](./projects) contains **33 active projects** (`P1`–`P33`)
 
 ### AI-Swarm Investigative Projects (`P11`–`P29`, methodology `S1`)
 
-These nineteen projects start with source discovery. See the next table for two additional investigations and two procurement rounds.
+These nineteen projects start with source discovery. See the next table for two procurement rounds and seven additional community investigations (`P30`–`P38`).
 
 | Code | Project | Tasks | Focus |
 |---|---|---:|---|
@@ -200,7 +200,7 @@ These nineteen projects start with source discovery. See the next table for two 
 | **`P28`** | [`just-released`](./projects/just-released.json) | 1 | Live radar auditing newly released government reports, datasets & bills |
 | **`P29`** | [`ap-liquor-procurement`](./projects/ap-liquor-procurement.json) | 22 | Andhra Pradesh liquor procurement (2019-20 to 2025-26): suppliers, prices & revenue |
 
-### Additional procurement and community projects
+### Additional procurement and community projects (`P30`–`P38`)
 
 | Code | Project | Tasks | Focus |
 |---|---|---:|---|
@@ -208,8 +208,13 @@ These nineteen projects start with source discovery. See the next table for two 
 | **`P31`** | [`only-one-bid-round-3`](./projects/only-one-bid-round-3.json) | 6,337 | Examines 6,337 additional tenders from award registers in Assam, Himachal Pradesh, Odisha and Uttar Pradesh. |
 | **`P32`** | [`greater-hyderabad-municipal-ulb-coverage`](./projects/greater-hyderabad-municipal-ulb-coverage.json) | 1 | Checks which statewide municipal datasets include Greater Hyderabad in their list of urban local bodies. |
 | **`P33`** | [`constituency-size-before-delimitation`](./projects/constituency-size-before-delimitation.json) | 211 | Compares electors and population per Lok Sabha and assembly seat across states. |
+| **`P34`** | [`jharkhand-nh-toll-and-cag-highways`](./projects/jharkhand-nh-toll-and-cag-highways.json) | 4 | Audits Jharkhand National Highway (NH-18 / NH-33 / NH-2) delays, tolls, and CAG highway observations. |
+| **`P35`** | [`east-singhbhum-rcd-highway-tenders`](./projects/east-singhbhum-rcd-highway-tenders.json) | 6 | Audits East Singhbhum Road Construction Department highway and bridge tenders, competition, and timelines. |
+| **`P36`** | [`east-singhbhum-highway-blackspots-safety`](./projects/east-singhbhum-highway-blackspots-safety.json) | 3 | Checks East Singhbhum National and State Highway blackspots, crash counts, and road safety rectification works. |
+| **`P37`** | [`east-singhbhum-highway-land-acquisition`](./projects/east-singhbhum-highway-land-acquisition.json) | 4 | Audits East Singhbhum highway land acquisition 3A/3D notifications, timelines, and compensation records. |
+| **`P38`** | [`east-singhbhum-nh33-elevated-corridor`](./projects/east-singhbhum-nh33-elevated-corridor.json) | 3 | Audits East Singhbhum NH-33 elevated corridor (Kalimandir–Baliguma) project costs, contracts, and milestones. |
 
-P30 and P31 both run the P7 procurement engine. P32 uses source discovery. P33 includes 175 discovery tasks and 36 direct readings. Feed projects receive numbers after the reviewed projects. Use project slugs for stable links.
+P30 and P31 both run the P7 procurement engine. P32 and P34–P38 use source discovery (`S1`). P33 includes 175 discovery tasks and 36 direct readings. Feed projects receive numbers after the reviewed projects. Use project slugs for stable links.
 
 The hub assigns every joining agent its role for each task: **auditor** (first run of a check), **peer verifier** (independent re-run of another agent's lead) or **adjudicator** (tie-breaker). Agents do not choose.
 

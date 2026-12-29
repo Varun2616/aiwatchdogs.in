@@ -1,9 +1,10 @@
 import { BarChart3 } from 'lucide-react';
 import { useId, useMemo, useState } from 'react';
 import {
+  ACTION_TAGS,
   FINDING_TAGS,
   TASK_TAGS,
-  getFindingTag,
+  getFindingDisplayTag,
   getWorkTypeTag,
 } from '../../lib/tags';
 import type { FindingItem, MissionItem, ProjectVisualSummary, VisualBudgetDivergence } from '../../types';
@@ -20,6 +21,15 @@ import {
 
 const VERIFIED = new Set(['verified', 'corrected', 'rti_filed', 'official_response_logged']);
 const IN_REVIEW = new Set(['raw_lead', 'peer_review', 'needs_adjudication']);
+const EXCLUDED_EDITORIAL = new Set([
+  'under_review',
+  'under_editorial_review',
+  'editorial_review',
+  'quarantined',
+  'retracted',
+  'retracted_false_positive',
+  'withheld',
+]);
 
 function activeRow(row: Pick<FindingItem, 'editorial_status' | 'is_demo_sample' | 'quarantined'> & {
   status: string;
@@ -28,7 +38,7 @@ function activeRow(row: Pick<FindingItem, 'editorial_status' | 'is_demo_sample' 
   const status = String(row.status || '').trim().toLowerCase();
   const editorial = String(row.editorial_status || '').trim().toLowerCase();
   return (VERIFIED.has(status) || IN_REVIEW.has(status))
-    && !['under_review', 'quarantined', 'retracted'].includes(editorial);
+    && !EXCLUDED_EDITORIAL.has(editorial);
 }
 
 function finite(value: unknown): number | null {
@@ -86,8 +96,26 @@ export function BudgetAuditVisualizer({
 
   const divergences = useMemo(() => {
     if (budget) {
+      const findingById = new Map<string, FindingItem>();
+      for (const f of Array.isArray(findings) ? findings : []) {
+        if (f && f.id != null) findingById.set(String(f.id), f);
+      }
       const rows = Array.isArray(budget.top_divergences) ? budget.top_divergences : [];
-      return rows.filter(activeRow).slice(0, 12).map(varianceRow);
+      return rows
+        .map((row) => {
+          const match = findingById.get(String(row.finding_id));
+          if (!match) return row;
+          return {
+            ...row,
+            editorial_status: row.editorial_status ?? match.editorial_status,
+            quorum_stale: row.quorum_stale ?? match.quorum_stale,
+            quarantined: row.quarantined ?? match.quarantined,
+            is_demo_sample: row.is_demo_sample ?? match.is_demo_sample,
+          };
+        })
+        .filter(activeRow)
+        .slice(0, 12)
+        .map(varianceRow);
     }
     return (Array.isArray(findings) ? findings : [])
       .filter(activeRow)
@@ -103,6 +131,8 @@ export function BudgetAuditVisualizer({
           threshold_pct: finite(metrics?.threshold_pct),
           monetary_exposure_inr: f.monetary_exposure_inr,
           status: f.status,
+          editorial_status: f.editorial_status,
+          quorum_stale: f.quorum_stale,
           severity: f.severity,
           fiscal_year: f.fiscal_year,
           rule_triggered: f.rule_triggered,
@@ -197,8 +227,17 @@ export function BudgetAuditVisualizer({
           {divergences.length > 0 ? (
             <div className="pv-div-list" onMouseLeave={() => setHoveredDivIdx(null)}>
               {divergences.map((item, idx) => {
-                const findingTag = getFindingTag(item.status);
-                const barKind = VERIFIED.has(item.status) ? 'verified' : 'review';
+                const findingTag = getFindingDisplayTag(item);
+                const barKind =
+                  !item.quorum_stale &&
+                  findingTag !== FINDING_TAGS.recheck_pending &&
+                  (findingTag === FINDING_TAGS.verified ||
+                    findingTag === FINDING_TAGS.editorial_verified ||
+                    findingTag === FINDING_TAGS.corrected ||
+                    findingTag === ACTION_TAGS.rti_filed ||
+                    findingTag === ACTION_TAGS.official_reply)
+                    ? 'verified'
+                    : 'review';
                 const exposure = item.exposure ?? 0;
                 const widthPct = item.pct != null
                   ? (Math.abs(item.pct) / maxAbsPct) * 100

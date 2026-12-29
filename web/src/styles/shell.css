@@ -255,6 +255,39 @@
   display: none;
 }
 
+.mobile-nav-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.mobile-nav-drawer-head .mobile-nav-section-label {
+  margin-bottom: 0;
+}
+
+.mobile-nav-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin: -8px -10px -8px 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-6);
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.mobile-nav-close-btn:hover {
+  background: var(--sunk);
+  color: var(--ink);
+}
+
 .mobile-nav-section-label {
   margin-bottom: 4px;
 }

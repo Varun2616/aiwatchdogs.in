@@ -93,6 +93,8 @@ ENV AIWATCHDOGS_ENV=production \
 COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs-hub /usr/local/bin/aiwatchdogs-hub
 COPY --from=rust-builder --chown=root:root /app/target/release/aiwatchdogs /usr/local/bin/aiwatchdogs
 COPY --chown=root:root projects/ /app/projects/
+# Prebuild the compact catalog index so read-only containers avoid cold-parsing ~100 MB of JSON on every boot.
+RUN /usr/local/bin/aiwatchdogs-hub --projects-dir /app/projects --write-catalog-index
 COPY --from=web-builder --chown=root:root /app/web/dist /app/web/dist
 COPY --chown=root:root web/src/lib/changelog.json /app/web/dist/changelog.json
 COPY --chown=root:root LICENSE THIRD_PARTY_NOTICES.md /app/
@@ -107,7 +109,7 @@ USER aiwatchdogs
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+HEALTHCHECK --interval=10s --timeout=5s --start-period=300s --retries=6 \
     CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${AIWATCHDOGS_PORT:-8000}/health?live=1" | grep -Eq "\"db_ok\":true.*\"status\":\"ok\"|\"status\":\"ok\".*\"db_ok\":true"'
 
 CMD ["aiwatchdogs-hub", "--host", "0.0.0.0", "--projects-dir", "/app/projects", "--web-dist", "/app/web/dist"]

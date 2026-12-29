@@ -20,7 +20,8 @@ use aiwatchdogs_core::models::{
 use aiwatchdogs_core::plain::render_plain_finding;
 use aiwatchdogs_core::safety::{
     compute_sha256, lint_lead_neutrality, sanitize_external_neutrality_text, scan_forbidden_terms,
-    scrub_pii, scrub_pii_in_value_with_tags, validate_safe_http_url_opts, DEPTH_EXCEEDED_TAG,
+    scrub_pii, scrub_pii_in_value_with_tags, scrub_pii_with_tags, validate_safe_http_url_opts,
+    DEPTH_EXCEEDED_TAG,
 };
 
 use crate::{
@@ -36,6 +37,7 @@ pub const ENGINE_VERSION: &str = "3.1.0";
 /// always match identically.
 const NON_RULE_CONTEXT_KEYS: &[&str] = &[
     "use_cache",
+    "cache_dir",
     "max_download_bytes",
     "max_decompressed_bytes",
     "max_compression_ratio",
@@ -65,6 +67,9 @@ const NON_RULE_CONTEXT_KEYS: &[&str] = &[
     "mirror_catalog_url",
     "retrieval_url",
     "allow_local_files",
+    "allowed_local_dir",
+    "allow_private_urls",
+    "require_https",
     "as_of_date",
 ];
 
@@ -72,7 +77,11 @@ const CITATION_SECONDARY_URL_METHODS: &[&str] = &["P1", "UB1", "P6", "P7", "P8",
 
 const STRIPPED_ENGINE_CTX_KEYS: &[&str] = &[
     "allow_local_files",
+    "allowed_local_dir",
+    "allow_private_urls",
+    "require_https",
     "use_cache",
+    "cache_dir",
     "secondary_path",
     "secondary_url",
     "secondary_dataset_url",
@@ -820,12 +829,20 @@ fn clamp_limit_keys(ctx: &mut Map<String, Value>) {
     }
 }
 
-fn canonical_rule_config(ctx: &Context) -> Map<String, Value> {
+fn is_foreign_methodology_block(key: &str, code: &str) -> bool {
+    METHODOLOGY_CONTEXT_OWNERS
+        .iter()
+        .any(|&(blk_key, owner_code)| blk_key == key && owner_code != code)
+}
+
+fn canonical_rule_config(code: &str, ctx: &Context) -> Map<String, Value> {
     let mut keys: Vec<&String> = ctx.keys().collect();
     keys.sort();
     let mut out = Map::new();
     for k in keys {
-        if NON_RULE_CONTEXT_KEYS.contains(&k.as_str()) {
+        if NON_RULE_CONTEXT_KEYS.contains(&k.as_str())
+            || is_foreign_methodology_block(k.as_str(), code)
+        {
             continue;
         }
         if let Some(v) = ctx.get(k) {
@@ -863,7 +880,7 @@ pub fn get_engine_fingerprint(
         ),
         None => resolve_as_of_date(&norm_code, ctx)?,
     };
-    let rule_cfg = canonical_rule_config(ctx);
+    let rule_cfg = canonical_rule_config(&norm_code, ctx);
     let cfg_json = canonical_json_string(&Value::Object(rule_cfg.clone()));
     let config_hash = compute_sha256(cfg_json.as_bytes());
 
@@ -969,6 +986,21 @@ pub fn build_canonical_fingerprint_context(payload: &Value) -> Map<String, Value
         }
     }
 
+    if let Some(explicit_method) = ctx
+        .get("methodology_code")
+        .or_else(|| payload_obj.get("methodology_code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase)
+    {
+        for &(blk_key, owner_code) in METHODOLOGY_CONTEXT_OWNERS {
+            if explicit_method != owner_code {
+                ctx.remove(blk_key);
+            }
+        }
+    }
+
     clamp_limit_keys(&mut ctx);
 
     ctx
@@ -1050,8 +1082,72 @@ fn scrub_opt_string(opt: Option<String>) -> Option<String> {
     opt.map(|s| scrub_pii(&s))
 }
 
+fn url_contains_email_pii(clean_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(clean_url) else {
+        return true;
+    };
+    let raw_path = parsed.path();
+    if scrub_pii_with_tags(raw_path).1.iter().any(|t| t == "email") {
+        return true;
+    }
+    let decoded_path = percent_encoding::percent_decode_str(raw_path).decode_utf8_lossy();
+    if scrub_pii_with_tags(&decoded_path)
+        .1
+        .iter()
+        .any(|t| t == "email")
+    {
+        return true;
+    }
+    if parsed.query_pairs().any(|(k, v)| {
+        scrub_pii_with_tags(&k).1.iter().any(|t| t == "email")
+            || scrub_pii_with_tags(&v).1.iter().any(|t| t == "email")
+    }) {
+        return true;
+    }
+    if let Some(frag) = parsed.fragment() {
+        let decoded = percent_encoding::percent_decode_str(frag).decode_utf8_lossy();
+        if scrub_pii_with_tags(&decoded).1.iter().any(|t| t == "email") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate canonical citation/lead URLs via `validate_safe_citation_url` (which rejects
+/// non-HTTPS, private hosts, and embedded userinfo/credentials) without running free-text PII
+/// replacement over URL path/ID segments (ENG-26). Rejects URLs whose path/query/fragment carries
+/// email PII and clears the paired SHA-256 (plus legacy `sha256` on citations) rather than
+/// emitting a corrupted `[REDACTED_*]` URL.
+fn sanitize_verified_source_url(
+    url: &mut Option<String>,
+    sha256: &mut Option<String>,
+    legacy_sha256: Option<&mut Option<String>>,
+) {
+    if let Some(raw_url) = url.take() {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            *url = None;
+        } else if let Some(clean_url) = validate_safe_citation_url(trimmed) {
+            if url_contains_email_pii(&clean_url) {
+                *url = None;
+                *sha256 = None;
+                if let Some(legacy) = legacy_sha256 {
+                    *legacy = None;
+                }
+            } else {
+                *url = Some(clean_url);
+            }
+        } else {
+            *url = None;
+            *sha256 = None;
+            if let Some(legacy) = legacy_sha256 {
+                *legacy = None;
+            }
+        }
+    }
+}
+
 fn scrub_citation_in_place(cit: &mut Citation, method: &str) -> Result<(), EngineError> {
-    cit.source_url = scrub_opt_string(cit.source_url.take());
     cit.source_sha256 = scrub_opt_string(cit.source_sha256.take());
     cit.locator = scrub_opt_string(cit.locator.take());
     cit.excerpt = scrub_opt_string(cit.excerpt.take());
@@ -1060,17 +1156,11 @@ fn scrub_citation_in_place(cit: &mut Citation, method: &str) -> Result<(), Engin
     cit.quote = scrub_opt_string(cit.quote.take());
     cit.sha256 = scrub_opt_string(cit.sha256.take());
 
-    if let Some(ref raw_url) = cit.source_url {
-        let trimmed = raw_url.trim();
-        if trimmed.is_empty() {
-            cit.source_url = None;
-        } else if let Some(clean_url) = validate_safe_citation_url(trimmed) {
-            cit.source_url = Some(clean_url);
-        } else {
-            cit.source_url = None;
-            cit.source_sha256 = None;
-        }
-    }
+    sanitize_verified_source_url(
+        &mut cit.source_url,
+        &mut cit.source_sha256,
+        Some(&mut cit.sha256),
+    );
 
     if !cit.extra.is_empty() {
         let extra_val = Value::Object(std::mem::take(&mut cit.extra));
@@ -1111,7 +1201,6 @@ fn sanitize_and_lint_lead(
     lead.editorial_interpretation = scrub_opt_string(lead.editorial_interpretation.take());
     lead.plain_brief = scrub_opt_string(lead.plain_brief.take());
     lead.plain_detail = scrub_opt_string(lead.plain_detail.take());
-    lead.source_url = scrub_opt_string(lead.source_url.take());
     lead.artifact_sha256 = scrub_opt_string(lead.artifact_sha256.take());
     lead.benign_explanations = lead
         .benign_explanations
@@ -1119,18 +1208,8 @@ fn sanitize_and_lint_lead(
         .map(|s| scrub_pii(&s))
         .collect();
 
-    // Defense-in-depth URL validation on lead.source_url (VB-H58).
-    if let Some(ref raw_url) = lead.source_url {
-        let trimmed = raw_url.trim();
-        if trimmed.is_empty() {
-            lead.source_url = None;
-        } else if let Some(clean_url) = validate_safe_citation_url(trimmed) {
-            lead.source_url = Some(clean_url);
-        } else {
-            lead.source_url = None;
-            lead.artifact_sha256 = None;
-        }
-    }
+    // Defense-in-depth URL validation on lead.source_url (VB-H58 / ENG-26).
+    sanitize_verified_source_url(&mut lead.source_url, &mut lead.artifact_sha256, None);
 
     // Recursively scrub anomaly_metrics (fail closed on depth-exceeded tag).
     let (scrubbed_metrics, metric_tags) =
@@ -1484,8 +1563,9 @@ pub fn run_engine(
     let keep_secondary_url = CITATION_SECONDARY_URL_METHODS.contains(&norm_code.as_str());
     let mut effective_ctx = Context::new();
     for (k, v) in ctx {
-        let strip = STRIPPED_ENGINE_CTX_KEYS.contains(&k.as_str())
-            && !(keep_secondary_url && (k == "secondary_url" || k == "secondary_dataset_url"));
+        let strip = (STRIPPED_ENGINE_CTX_KEYS.contains(&k.as_str())
+            && !(keep_secondary_url && (k == "secondary_url" || k == "secondary_dataset_url")))
+            || is_foreign_methodology_block(k.as_str(), &norm_code);
         if !strip {
             effective_ctx.insert(k.clone(), v.clone());
         }
@@ -2650,5 +2730,235 @@ mod tests {
         let p10_loaded = run_engine("P10", &p10_both, &p10_ctx).expect("p10 loaded");
         assert_eq!(p10_loaded.leads.len(), 1);
         assert_eq!(p10_loaded.unevaluable_count, 0);
+    }
+
+    #[test]
+    fn eng26_source_urls_with_numeric_ids_and_uuids_are_not_corrupted_by_pii_scrub() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let sha_d = "d".repeat(64);
+        let lead = AuditLead {
+            title: "Statistical divergence in procurement".into(),
+            summary: "Observed variance across tenders warrants public review.".into(),
+            methodology_code: "M3".into(),
+            entity_name: "Public Works Department".into(),
+            jurisdiction: "Union of India".into(),
+            fiscal_year: "FY2024-25".into(),
+            rule_triggered: "CCI Competition Indicators".into(),
+            source_url: Some("https://eprocure.gov.in/tenders/9876543210.pdf".into()),
+            artifact_sha256: Some(sha_a.clone()),
+            citations: vec![
+                Citation {
+                    source_url: Some(
+                        "https://sansad.in/getFile/annex/266/c152c5cb-c99f-435a-96e5-202420252025?source=dsp2rs"
+                            .into(),
+                    ),
+                    source_sha256: Some(sha_b.clone()),
+                    ..Default::default()
+                },
+                Citation {
+                    source_url: Some(
+                        "https://eprocure.gov.in/tenders/ABCDE1234F?id=8765432109".into(),
+                    ),
+                    source_sha256: Some(sha_c.clone()),
+                    ..Default::default()
+                },
+                Citation {
+                    source_url: Some(
+                        "https://eprocure.gov.in/tenders/doc.pdf?contact=citizen@example.com"
+                            .into(),
+                    ),
+                    source_sha256: Some(sha_d),
+                    ..Default::default()
+                },
+            ],
+            benign_explanations: vec![
+                "Routine administrative variation or phased procurement schedule may explain the observed distribution."
+                    .into(),
+            ],
+            ..Default::default()
+        };
+
+        let clean = sanitize_and_lint_lead(lead, "M3-2026.12-v4").expect("clean lead");
+        assert_eq!(
+            clean.source_url.as_deref(),
+            Some("https://eprocure.gov.in/tenders/9876543210.pdf")
+        );
+        assert_eq!(clean.artifact_sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(
+            clean.citations[0].source_url.as_deref(),
+            Some("https://sansad.in/getFile/annex/266/c152c5cb-c99f-435a-96e5-202420252025?source=dsp2rs")
+        );
+        assert_eq!(
+            clean.citations[0].source_sha256.as_deref(),
+            Some(sha_b.as_str())
+        );
+        assert_eq!(
+            clean.citations[1].source_url.as_deref(),
+            Some("https://eprocure.gov.in/tenders/ABCDE1234F?id=8765432109")
+        );
+        assert_eq!(
+            clean.citations[1].source_sha256.as_deref(),
+            Some(sha_c.as_str())
+        );
+        // Query carrying email PII must clear both URL and SHA-256 rather than emitting [REDACTED_EMAIL].
+        assert!(clean.citations[2].source_url.is_none());
+        assert!(clean.citations[2].source_sha256.is_none());
+    }
+
+    #[test]
+    fn eng26_url_path_raw_and_percent_encoded_emails_rejected_and_clear_legacy_sha256() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let sha_d = "d".repeat(64);
+        let sha_leg = "e".repeat(64);
+        let lead = AuditLead {
+            title: "Statistical divergence in procurement".into(),
+            summary: "Observed variance across tenders warrants public review.".into(),
+            methodology_code: "M3".into(),
+            entity_name: "Public Works Department".into(),
+            jurisdiction: "Union of India".into(),
+            fiscal_year: "FY2024-25".into(),
+            rule_triggered: "CCI Competition Indicators".into(),
+            source_url: Some("https://ministry.gov.in/users/citizen@example.com/order.pdf".into()),
+            artifact_sha256: Some(sha_a),
+            citations: vec![
+                Citation {
+                    source_url: Some(
+                        "https://ministry.gov.in/users/citizen@example.com/order.pdf".into(),
+                    ),
+                    source_sha256: Some(sha_b),
+                    sha256: Some(sha_leg.clone()),
+                    ..Default::default()
+                },
+                Citation {
+                    source_url: Some(
+                        "https://ministry.gov.in/users/officer%40nic.in/doc.pdf".into(),
+                    ),
+                    source_sha256: Some(sha_c),
+                    sha256: Some(sha_leg.clone()),
+                    ..Default::default()
+                },
+                Citation {
+                    source_url: Some("https://ministry.gov.in/orders/9876543210.pdf".into()),
+                    source_sha256: Some(sha_d.clone()),
+                    sha256: Some(sha_leg.clone()),
+                    ..Default::default()
+                },
+            ],
+            benign_explanations: vec![
+                "Routine administrative variation or phased procurement schedule may explain the observed distribution."
+                    .into(),
+            ],
+            ..Default::default()
+        };
+
+        let clean = sanitize_and_lint_lead(lead, "M3-2026.12-v4").expect("clean lead");
+        assert!(clean.source_url.is_none());
+        assert!(clean.artifact_sha256.is_none());
+        assert!(clean.citations[0].source_url.is_none());
+        assert!(clean.citations[0].source_sha256.is_none());
+        assert!(clean.citations[0].sha256.is_none());
+        assert!(clean.citations[1].source_url.is_none());
+        assert!(clean.citations[1].source_sha256.is_none());
+        assert!(clean.citations[1].sha256.is_none());
+        assert_eq!(
+            clean.citations[2].source_url.as_deref(),
+            Some("https://ministry.gov.in/orders/9876543210.pdf")
+        );
+        assert_eq!(
+            clean.citations[2].source_sha256.as_deref(),
+            Some(sha_d.as_str())
+        );
+
+        // Direct `scrub_citation_in_place` also clears legacy `sha256` on rejected URLs while preserving clean ones.
+        let mut bad_cit = Citation {
+            source_url: Some("https://ministry.gov.in/users/officer%40nic.in/doc.pdf".into()),
+            sha256: Some(sha_leg.clone()),
+            ..Default::default()
+        };
+        scrub_citation_in_place(&mut bad_cit, "M3").expect("scrub bad cit");
+        assert!(bad_cit.source_url.is_none());
+        assert!(bad_cit.sha256.is_none());
+
+        let mut ok_cit = Citation {
+            source_url: Some("https://ministry.gov.in/orders/9876543210.pdf".into()),
+            sha256: Some(sha_leg.clone()),
+            ..Default::default()
+        };
+        scrub_citation_in_place(&mut ok_cit, "M3").expect("scrub ok cit");
+        assert_eq!(ok_cit.sha256.as_deref(), Some(sha_leg.as_str()));
+    }
+
+    #[test]
+    fn eng50_non_rule_transport_keys_and_foreign_methodology_blocks_stripped_for_fingerprint_parity(
+    ) {
+        let base_ctx: Context = serde_json::from_value(json!({
+            "jurisdiction": "Union of India",
+            "fiscal_year": "FY2024-25",
+            "min_tenders": 4
+        }))
+        .expect("base_ctx");
+
+        let mut noisy_ctx = base_ctx.clone();
+        noisy_ctx.insert("allowed_local_dir".into(), json!("/home/user/local-cache"));
+        noisy_ctx.insert("allow_private_urls".into(), json!(true));
+        noisy_ctx.insert("require_https".into(), json!(false));
+        noisy_ctx.insert("cache_dir".into(), json!("/tmp/worker-a-cache"));
+        noisy_ctx.insert(
+            "sovereign_lies".into(),
+            json!({"case_key": "foreign-p8-block", "as_of_date": "2025-01-01"}),
+        );
+
+        let base_fp = get_engine_fingerprint("M1", &base_ctx, None).expect("base_fp");
+        let noisy_fp = get_engine_fingerprint("M1", &noisy_ctx, None).expect("noisy_fp");
+        assert_eq!(
+            base_fp["config_hash"], noisy_fp["config_hash"],
+            "forbidden transport keys and foreign methodology blocks must not affect config_hash"
+        );
+        assert_eq!(
+            base_fp["combined_hash"], noisy_fp["combined_hash"],
+            "forbidden transport keys and foreign methodology blocks must not affect combined_hash"
+        );
+        assert_eq!(
+            run_engine("M1", &[], &noisy_ctx)
+                .expect("run_engine")
+                .script_hash,
+            base_fp["combined_hash"].as_str().unwrap()
+        );
+
+        // Owned methodology block IS retained for its own methodology (P8).
+        let p8_fp = get_engine_fingerprint("P8", &noisy_ctx, None).expect("p8_fp");
+        assert!(
+            p8_fp["effective_config"].get("sovereign_lies").is_some(),
+            "P8 must retain its own sovereign_lies block in effective_config"
+        );
+
+        // build_canonical_fingerprint_context also strips the 4 transport keys and foreign blocks.
+        let payload = json!({
+            "methodology_code": "M1",
+            "jurisdiction": "Union of India",
+            "context": {
+                "allowed_local_dir": "/var/tmp/dir",
+                "allow_private_urls": true,
+                "require_https": false,
+                "cache_dir": "/var/tmp/cache",
+                "sovereign_lies": {"case_key": "foreign"},
+                "min_tenders": 4
+            }
+        });
+        let canon = build_canonical_fingerprint_context(&payload);
+        for key in [
+            "allowed_local_dir",
+            "allow_private_urls",
+            "require_https",
+            "cache_dir",
+            "sovereign_lies",
+        ] {
+            assert!(!canon.contains_key(key), "key '{key}' must be stripped");
+        }
+        assert_eq!(canon.get("min_tenders"), Some(&json!(4)));
     }
 }

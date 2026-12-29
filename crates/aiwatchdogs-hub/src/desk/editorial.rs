@@ -39,13 +39,16 @@ impl DeskService {
             None => None,
         };
 
-        // VB-H21: Scope `DbRead` strictly BEFORE any CPU work or write transaction so we never
-        // hold two DB pool connections concurrently or risk PG pool self-deadlock.
+        // VB-H21 + HUB-40: Scope `DbRead` strictly BEFORE any CPU work or write transaction,
+        // hide demo samples and archived-mission findings (404), and block cleared/held statuses.
         let (row, status_low, existing_draft) = {
             let read = self.db.read().await;
             let row = read
                 .query_opt(
-                    "SELECT * FROM findings WHERE id = ?",
+                    "SELECT f.* FROM findings f \
+                     WHERE f.id = ? \
+                       AND COALESCE(f.is_demo_sample, 0) = 0 \
+                       AND EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived')",
                     &[DbValue::from(finding_id)],
                 )
                 .await?
@@ -59,6 +62,11 @@ impl DeskService {
             {
                 return Err(HubError::conflict(format!(
                     "RTI draft generation is on editorial hold for finding '{finding_id}' (status='{status_low}', editorial_status='{ed_low}')."
+                )));
+            }
+            if matches!(status_low.as_str(), "cleared" | "resolved_explained") {
+                return Err(HubError::conflict(format!(
+                    "RTI draft generation is unavailable for cleared/resolved finding '{finding_id}' (status='{status_low}')."
                 )));
             }
 
@@ -171,13 +179,19 @@ impl DeskService {
             }));
         }
 
-        // F060 + VB-H21: Lock finding + read/generate/insert RTI draft atomically inside `tx_no_bump()`
-        // and bump `ReadCache` via `tx.mark_mutated()` ONLY when a new draft row is actually inserted.
+        // F060 + VB-H21 + HUB-40: Lock finding + read/generate/insert RTI draft atomically inside
+        // `tx_no_bump()` (using EXISTS so PG `FOR UPDATE` locks only `findings`) and bump
+        // `ReadCache` via `tx.mark_mutated()` ONLY when a new draft row is actually inserted.
         let mut tx = self.db.tx_no_bump().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let fresh_row = tx
             .query_opt(
-                &format!("SELECT * FROM findings WHERE id = ?{lock_clause}"),
+                &format!(
+                    "SELECT * FROM findings f \
+                     WHERE f.id = ? \
+                       AND COALESCE(f.is_demo_sample, 0) = 0 \
+                       AND EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived'){lock_clause}"
+                ),
                 &[DbValue::from(finding_id)],
             )
             .await?
@@ -372,6 +386,28 @@ impl DeskService {
             )));
         }
 
+        // HUB-41: Reject embedded NUL bytes in editorial prose/metadata fields with HTTP 422
+        // so PostgreSQL never hits SQLSTATE 22021 (HTTP 500).
+        for (field, raw) in [
+            ("summary", params.summary.as_str()),
+            ("details", params.details.as_str()),
+            ("reviewed_by", params.reviewed_by.as_str()),
+            (
+                "rti_editorial_notice",
+                params.rti_editorial_notice.as_deref().unwrap_or(""),
+            ),
+            (
+                "updated_summary",
+                params.updated_summary.as_deref().unwrap_or(""),
+            ),
+        ] {
+            if raw.contains('\0') {
+                return Err(HubError::unprocessable(format!(
+                    "{field} rejected: NUL byte (\\0) is not permitted."
+                )));
+            }
+        }
+
         let now = utc_now_iso();
         let cor_id = format!("cor-{}", rand_hex(6));
         let clean_summary = scrub_pii(params.summary.trim());
@@ -469,13 +505,14 @@ impl DeskService {
             }
             None => None,
         };
-        // VB-L21: Reject negative/NaN/Inf updated_monetary_exposure_inr with HTTP 422 instead of silently dropping.
+        // VB-L21 + HUB-41: Reject negative/NaN/Inf or out-of-range updated_monetary_exposure_inr with HTTP 422.
+        const MAX_MONETARY_INR: f64 = 1e16;
         let clean_updated_exposure = match params.updated_monetary_exposure_inr {
             Some(v) => {
-                if !v.is_finite() || v < 0.0 {
-                    return Err(HubError::unprocessable(
-                        "updated_monetary_exposure_inr must be a finite non-negative number.",
-                    ));
+                if !v.is_finite() || v < 0.0 || v > MAX_MONETARY_INR {
+                    return Err(HubError::unprocessable(format!(
+                        "updated_monetary_exposure_inr ({v}) must be finite and within [0, {MAX_MONETARY_INR:.0}]."
+                    )));
                 }
                 Some(v)
             }
@@ -486,19 +523,53 @@ impl DeskService {
             || clean_updated_metrics.is_some()
             || clean_updated_exposure.is_some();
 
-        let mut tx = self.db.tx().await?;
-        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
-        // W3-AWD-H07: Pre-lock all candidate `agents` rows (`ORDER BY id ASC FOR UPDATE`)
-        // BEFORE locking `findings` so editorial corrections strictly match the canonical
-        // `agents -> findings -> tasks -> missions` PG lock order (`submit_task`).
-        Self::prelock_agents_for_findings_on_tx(&mut tx, &[finding_id.to_string()]).await?;
-        let row = tx
-            .query_opt(
-                &format!("SELECT * FROM findings WHERE id = ?{lock_clause}"),
-                &[DbValue::from(finding_id)],
-            )
-            .await?
-            .ok_or_else(|| HubError::not_found(format!("Finding '{finding_id}' not found.")))?;
+        const MAX_PG_PRELOCK_ATTEMPTS: usize = 3;
+        let (mut tx, row) = {
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                let mut tx = self.db.tx().await?;
+                let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+                // W3-AWD-H07 + HUB-23: Pre-lock all candidate `agents` rows (`ORDER BY id ASC FOR UPDATE`)
+                // BEFORE locking `findings` so editorial corrections strictly match the canonical
+                // `agents -> findings -> tasks -> missions` PG lock order (`submit_task`).
+                let prelocked_agents =
+                    Self::prelock_agents_for_findings_on_tx(&mut tx, &[finding_id.to_string()])
+                        .await?;
+                let row = tx
+                    .query_opt(
+                        &format!("SELECT * FROM findings WHERE id = ?{lock_clause}"),
+                        &[DbValue::from(finding_id)],
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        HubError::not_found(format!("Finding '{finding_id}' not found."))
+                    })?;
+                // HUB-23: Under PG READ COMMITTED, re-check candidate agent IDs AFTER locking
+                // `findings` so any concurrently committed peer verifier is locked BEFORE `findings`.
+                if tx.is_postgres() {
+                    let current_agents =
+                        Self::collect_finding_agent_ids_on_tx(&mut tx, &[finding_id.to_string()])
+                            .await?;
+                    if current_agents
+                        .iter()
+                        .any(|aid| !prelocked_agents.contains(aid))
+                    {
+                        drop(tx);
+                        if attempt < MAX_PG_PRELOCK_ATTEMPTS {
+                            continue;
+                        }
+                        let mut err = HubError::service_unavailable(
+                            "Concurrent verification update in progress; please retry shortly.",
+                        );
+                        err.headers
+                            .push(("Retry-After".to_string(), "2".to_string()));
+                        return Err(err);
+                    }
+                }
+                break (tx, row);
+            }
+        };
         let prev_status = row.get_str("status");
         let prev_ed = row.get_str("editorial_status");
         let prev_quar = row.get_bool("quarantined");
@@ -557,9 +628,49 @@ impl DeskService {
         } else {
             false
         };
-        let eff_status = if is_quar { "quarantined" } else { new_st };
-        // VB-L21: Clamp editorial_status to 'quarantined' whenever sticky quarantine keeps `is_quar = true`.
-        let eff_ed = if is_quar { "quarantined" } else { new_ed };
+        // HUB-25: Normalize contradictory `(new_status, editorial_status)` pairs so status and
+        // editorial_status stay consistent on quarantine/retraction/under_review, and so in-place
+        // figure corrections always carry `editorial_status = 'corrected'` for FP-3 tracking.
+        let eff_status = if is_quar {
+            "quarantined"
+        } else if new_ed == "retracted" {
+            if matches!(new_st, "retracted" | "retracted_false_positive") {
+                new_st
+            } else {
+                "retracted"
+            }
+        } else if new_ed == "under_review" {
+            "under_review"
+        } else {
+            new_st
+        };
+        // VB-L21 + HUB-25: Clamp editorial_status whenever quarantine, retraction, editorial hold,
+        // or in-place figure correction applies.
+        let eff_ed = if is_quar {
+            "quarantined"
+        } else if matches!(eff_status, "retracted" | "retracted_false_positive")
+            && matches!(
+                new_ed,
+                "none" | "restored" | "editorially_verified" | "corrected"
+            )
+        {
+            "retracted"
+        } else if eff_status == "under_review"
+            && matches!(
+                new_ed,
+                "none" | "restored" | "editorially_verified" | "corrected"
+            )
+        {
+            "under_review"
+        } else if is_verified_finding_status(&prev_status)
+            && is_verified_finding_status(eff_status)
+            && has_revised_content
+            && new_ed != "editorially_verified"
+        {
+            "corrected"
+        } else {
+            new_ed
+        };
 
         let clean_rti_notice = params
             .rti_editorial_notice
@@ -669,15 +780,17 @@ impl DeskService {
             }
         }
 
-        // A-U5 + VF-H02: Prevent silently promoting an unverified/disputed/retracted finding to
-        // published verified statuses without full pairwise independence quorum unless
-        // 'editorially_verified'. Allow in-place figure/title/metric corrections on already-verified findings.
+        // A-U5 + VF-H02 + HUB-25: Prevent silently promoting an unverified/disputed/retracted finding
+        // to published verified statuses without full pairwise independence quorum unless
+        // 'editorially_verified'. Allow in-place figure/title/metric corrections on already-verified
+        // findings (always tagged `editorial_status = 'corrected'` for FP-3 quorum-audit parity).
         let req_q = row
             .get_i64("required_quorum")
             .max(DEFAULT_REQUIRED_QUORUM as i64) as usize;
         let is_in_place_figure_correction = is_verified_finding_status(&prev_status)
             && is_verified_finding_status(eff_status)
-            && has_revised_content;
+            && has_revised_content
+            && eff_ed == "corrected";
         if !is_quar
             && !is_in_place_figure_correction
             && is_verified_finding_status(eff_status)
@@ -699,7 +812,8 @@ impl DeskService {
 
         // Guard against stranding findings when the lifetime peer-review task limit has already
         // been exhausted: reopening to `peer_review` or invalidating quorum without editorial
-        // resolution would spawn 0 slots and leave the finding stuck with 0 open tasks.
+        // resolution would spawn 0 slots (or too few slots to reach multi-dispute 75% consensus)
+        // and leave the finding stuck.
         let blocks_peer_verify_pre =
             is_quar || !finding_accepts_peer_verification(eff_status, eff_ed, is_quar);
         let will_spawn_pv = !blocks_peer_verify_pre
@@ -727,7 +841,10 @@ impl DeskService {
                 req_q.max(dispute_cnt.saturating_mul(3))
             };
             let needed = target.saturating_sub(done_confirms);
-            if needed > 0 && open_after_cancel.saturating_add(capacity.remaining) == 0 {
+            let available_slots = open_after_cancel.saturating_add(capacity.remaining);
+            let cannot_reach_multi_dispute =
+                req_q > 2 && dispute_cnt >= 2 && available_slots < needed;
+            if needed > 0 && (available_slots == 0 || cannot_reach_multi_dispute) {
                 return Err(HubError::conflict(format!(
                     "Finding '{finding_id}' has reached the lifetime peer-review task limit ({MAX_TOTAL_PEER_VERIFY_TASKS_PER_FINDING}); cannot reopen for peer verification or invalidate quorum without editorial resolution. Use editorial_status='editorially_verified', 'retracted', or 'quarantined'."
                 )));
@@ -907,16 +1024,17 @@ impl DeskService {
         };
 
         // Manage existing RTI drafts: quarantine (clearing pre-redaction text on content edits),
-        // hold stale/corrected/retracted/disputed drafts, regenerate with revised figures, or
-        // regenerate in place on restoration (VB-H20, VB-M27, VB-L21).
+        // hold stale/corrected/retracted/disputed drafts (scrubbing body on revisions or un-quarantine),
+        // regenerate with revised figures, or regenerate in place on restoration (VB-H20, VB-M27, VB-L21, HUB-05).
         if is_quar || eff_status == "quarantined" || eff_ed == "quarantined" {
             if has_revised_content {
-                // VB-H20: Scrub pre-redaction body from quarantined draft so a later restore
+                // VB-H20 + HUB-05: Scrub pre-redaction body from quarantined draft so a later restore
                 // cannot resurrect unredacted pre-quarantine PII/defamation/figures.
                 tx.execute(
                     "UPDATE rti_drafts SET status = 'quarantined', editorial_notice = ?, \
                      subject = 'Quarantined finding (regeneration required)', \
                      body_text = '[QUARANTINED — REGENERATION REQUIRED]', word_count = 0, \
+                     requested_records_json = '[]', \
                      version = version + 1, updated_at = ? WHERE finding_id = ?",
                     &[
                         DbValue::from(notice),
@@ -941,16 +1059,35 @@ impl DeskService {
             || is_graveyard_finding_status(eff_status)
             || matches!(eff_ed, "retracted" | "under_review")
         {
-            tx.execute(
-                "UPDATE rti_drafts SET status = 'editorial_hold', editorial_notice = ?, \
-                 version = version + 1, updated_at = ? WHERE finding_id = ?",
-                &[
-                    DbValue::from(notice),
-                    DbValue::from(now.as_str()),
-                    DbValue::from(finding_id),
-                ],
-            )
-            .await?;
+            if has_revised_content || prev_quar {
+                // HUB-05: Scrub pre-correction / pre-unquarantine RTI draft text so GET /api/findings/{id}
+                // never leaks stale figures or unredacted PII while on editorial_hold, and subsequent
+                // peer re-verification regenerates from the revised finding.
+                tx.execute(
+                    "UPDATE rti_drafts SET status = 'editorial_hold', editorial_notice = ?, \
+                     subject = 'Editorial hold (regeneration required)', \
+                     body_text = '[EDITORIAL HOLD — REGENERATION REQUIRED]', word_count = 0, \
+                     requested_records_json = '[]', \
+                     version = version + 1, updated_at = ? WHERE finding_id = ?",
+                    &[
+                        DbValue::from(notice),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(finding_id),
+                    ],
+                )
+                .await?;
+            } else {
+                tx.execute(
+                    "UPDATE rti_drafts SET status = 'editorial_hold', editorial_notice = ?, \
+                     version = version + 1, updated_at = ? WHERE finding_id = ?",
+                    &[
+                        DbValue::from(notice),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(finding_id),
+                    ],
+                )
+                .await?;
+            }
         } else if (has_revised_content
             && (is_verified_finding_status(eff_status)
                 || matches!(eff_ed, "corrected" | "editorially_verified" | "restored")))
@@ -1032,13 +1169,16 @@ impl DeskService {
                             error = %e,
                             "RTI regeneration failed after figure revision; placing finding on editorial_hold"
                         );
-                        // HD-09 + VB-L21: If regeneration fails after revised figures, NEVER leave a stale
-                        // RTI draft live as 'draft' — place it on editorial_hold (inserting a guard row if none exists).
+                        // HD-09 + VB-L21 + HUB-05: If regeneration fails after revised figures,
+                        // NEVER leave stale text live — scrub body and place on editorial_hold.
                         let err_notice =
                             format!("RTI regeneration required after figure revision: {notice}");
                         let held = tx
                             .execute(
                                 "UPDATE rti_drafts SET status = 'editorial_hold', editorial_notice = ?, \
+                                 subject = 'Editorial hold (regeneration required)', \
+                                 body_text = '[EDITORIAL HOLD — REGENERATION REQUIRED]', word_count = 0, \
+                                 requested_records_json = '[]', \
                                  version = version + 1, updated_at = ? WHERE finding_id = ?",
                                 &[
                                     DbValue::from(err_notice.as_str()),
@@ -1189,6 +1329,9 @@ impl DeskService {
                         tx.execute(
                             "UPDATE rti_drafts SET status = 'editorial_hold', \
                              editorial_notice = 'RTI regeneration failed on restore; review required.', \
+                             subject = 'Editorial hold (regeneration required)', \
+                             body_text = '[EDITORIAL HOLD — REGENERATION REQUIRED]', word_count = 0, \
+                             requested_records_json = '[]', \
                              version = version + 1, updated_at = ? \
                              WHERE finding_id = ? AND status IN ('editorial_hold', 'quarantined')",
                             &[DbValue::from(now.as_str()), DbValue::from(finding_id)],
@@ -1278,13 +1421,21 @@ impl DeskService {
             }
         }
 
-        // Sync mission verified count (including 'corrected' and 'official_response_logged')
+        // Sync mission verified count (including 'corrected' and 'official_response_logged'),
+        // sharing `catalog.rs::refresh_mission_counters_on_tx`'s exact predicate (W3-AWD-H06 + HUB-25).
         let mid = row.get_str("mission_id");
         let v_cnt = tx
             .query_opt(
                 &format!(
-                    "SELECT COUNT(*) AS c FROM findings WHERE mission_id = ? \
-                     AND status IN {VERIFIED_FINDING_STATUSES_SQL} AND COALESCE(quarantined, 0) = 0"
+                    "SELECT COUNT(*) AS c FROM findings f \
+                     WHERE f.mission_id = ? \
+                       AND f.status IN {VERIFIED_FINDING_STATUSES_SQL} \
+                       AND COALESCE(f.quarantined, 0) = 0 \
+                       AND COALESCE(f.is_demo_sample, 0) = 0 \
+                       AND COALESCE(f.editorial_status, 'none') NOT IN ('quarantined', 'retracted', 'under_review') \
+                       AND (f.task_id IS NULL OR f.task_id = '' OR f.task_id NOT IN ( \
+                           SELECT tq.id FROM tasks tq WHERE (tq.status = 'retired' OR tq.status = 'quarantined') AND tq.id IS NOT NULL \
+                       ))"
                 ),
                 &[DbValue::from(mid.as_str())],
             )
@@ -1472,16 +1623,18 @@ impl DeskService {
         } else {
             ""
         };
-        if reopen_noncompliant && tx.is_postgres() {
-            // W3-AWD-H07: Pre-lock all candidate author `agents` in canonical `ORDER BY id ASC`
-            // BEFORE locking `findings` (which are locked in canonical `ORDER BY id ASC`).
+        let rows = if reopen_noncompliant && tx.is_postgres() {
+            // W3-AWD-H07 + HUB-23 + HUB-25: Pre-lock all candidate author `agents` in canonical
+            // `ORDER BY id ASC` BEFORE locking ONLY those pre-locked `findings` (`id IN (...)`)
+            // in canonical `ORDER BY id ASC FOR UPDATE`, preventing PG READ COMMITTED
+            // `findings -> agents` TOCTOU deadlocks when concurrent submits promote new findings.
             let cand_fids: Vec<String> = tx
                 .query_all(
                     &format!(
                         "SELECT id FROM findings \
                          WHERE status IN {VERIFIED_FINDING_STATUSES_SQL} \
                          AND COALESCE(quarantined, 0) = 0 \
-                         AND COALESCE(editorial_status, '') != 'editorially_verified' \
+                         AND COALESCE(editorial_status, 'none') NOT IN ('editorially_verified', 'retracted', 'under_review', 'quarantined') \
                          ORDER BY id ASC"
                     ),
                     &[],
@@ -1491,20 +1644,41 @@ impl DeskService {
                 .map(|r| r.get_str("id"))
                 .filter(|s| !s.is_empty())
                 .collect();
-            Self::prelock_agents_for_findings_on_tx(&mut tx, &cand_fids).await?;
-        }
-        let rows = tx
-            .query_all(
+            let _ = Self::prelock_agents_for_findings_on_tx(&mut tx, &cand_fids).await?;
+            let mut locked_rows = Vec::with_capacity(cand_fids.len());
+            for chunk in cand_fids.chunks(500) {
+                let ph = vec!["?"; chunk.len()].join(", ");
+                let params: Vec<DbValue> =
+                    chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
+                let mut part = tx
+                    .query_all(
+                        &format!(
+                            "SELECT * FROM findings \
+                             WHERE id IN ({ph}) \
+                             AND status IN {VERIFIED_FINDING_STATUSES_SQL} \
+                             AND COALESCE(quarantined, 0) = 0 \
+                             AND COALESCE(editorial_status, 'none') NOT IN ('editorially_verified', 'retracted', 'under_review', 'quarantined') \
+                             ORDER BY id ASC{lock_clause}"
+                        ),
+                        &params,
+                    )
+                    .await?;
+                locked_rows.append(&mut part);
+            }
+            locked_rows
+        } else {
+            tx.query_all(
                 &format!(
                     "SELECT * FROM findings \
                      WHERE status IN {VERIFIED_FINDING_STATUSES_SQL} \
                      AND COALESCE(quarantined, 0) = 0 \
-                     AND COALESCE(editorial_status, '') != 'editorially_verified' \
-                     ORDER BY id ASC{lock_clause}"
+                     AND COALESCE(editorial_status, 'none') NOT IN ('editorially_verified', 'retracted', 'under_review', 'quarantined') \
+                     ORDER BY id ASC"
                 ),
                 &[],
             )
-            .await?;
+            .await?
+        };
 
         let checked = rows.len();
         let mut noncompliant = Vec::new();
@@ -1539,7 +1713,17 @@ impl DeskService {
                 && eval.qualified_confirms >= req_q
                 && eval.meets_consensus)
                 || disputed_unanimous_quorum;
-            let review_limit_reached = !substantive_dispute_held && capacity.exhausted();
+            let target_confirms = if req_q <= 2 {
+                req_q
+            } else {
+                req_q.max(eval.dispute_count.saturating_mul(3))
+            };
+            let needed_confirms = target_confirms.saturating_sub(eval.qualified_confirms);
+            let available_slots = open_pv_now.saturating_add(capacity.remaining);
+            let cannot_reach_multi_dispute =
+                req_q > 2 && eval.dispute_count >= 2 && available_slots < needed_confirms;
+            let review_limit_reached =
+                !substantive_dispute_held && (capacity.exhausted() || cannot_reach_multi_dispute);
             let requires_editorial_resolution = substantive_dispute_held || review_limit_reached;
             noncompliant.push(json!({
                 "finding_id": fid,
@@ -1585,7 +1769,7 @@ impl DeskService {
                     ],
                 )
                 .await?;
-                if substantive_dispute_held {
+                if requires_editorial_resolution {
                     Self::cancel_remaining_peer_verify_tasks(&mut tx, &fid, "", &now).await?;
                 }
                 // HD-13: Decrement verified counters on reopen so re-verification does not double-count.
@@ -1601,7 +1785,7 @@ impl DeskService {
                     .await?;
                 }
                 let f_mid = row.get_str("mission_id");
-                if !f_mid.trim().is_empty() {
+                if !f_mid.trim().is_empty() && !row.get_bool("is_demo_sample") {
                     *mission_verified_decs.entry(f_mid).or_insert(0) += 1;
                 }
                 tx.execute(
@@ -1618,10 +1802,7 @@ impl DeskService {
                 let deficit = if requires_editorial_resolution {
                     0
                 } else {
-                    let target = req_q.max(eval.dispute_count.saturating_mul(3));
-                    target
-                        .saturating_sub(eval.qualified_confirms)
-                        .saturating_sub(open_pv_now)
+                    needed_confirms.saturating_sub(open_pv_now)
                 };
                 if deficit > 0 {
                     // HD-13: Preserve parent task payload (expected_sha256, secondary_expected_sha256),
@@ -1699,18 +1880,19 @@ impl DeskService {
         }))
     }
 
-    /// Pre-lock all candidate `agents` rows (author, peer verifiers, score-event recipients, and
-    /// active peer_verify lease holders) for a set of findings in canonical `ORDER BY id ASC FOR UPDATE`
-    /// order BEFORE locking `findings` (`W3-AWD-H07`).
-    pub(super) async fn prelock_agents_for_findings_on_tx(
+    /// Collect all candidate `agents.id` values (author, peer verifiers, score-event recipients
+    /// including parent task score events, and active peer_verify lease holders) for `finding_ids`
+    /// in deterministic sorted, deduplicated order (`W3-AWD-H07`, `HUB-23`).
+    pub(super) async fn collect_finding_agent_ids_on_tx(
         tx: &mut DbTx<'_>,
         finding_ids: &[String],
-    ) -> Result<(), DbError> {
-        if !tx.is_postgres() || finding_ids.is_empty() {
-            return Ok(());
+    ) -> Result<Vec<String>, DbError> {
+        if finding_ids.is_empty() {
+            return Ok(Vec::new());
         }
         let mut agent_ids: Vec<String> = Vec::new();
         let mut fallback_handles: Vec<String> = Vec::new();
+        let mut parent_task_ids: Vec<String> = Vec::new();
         for chunk in finding_ids.chunks(200) {
             let ph = vec!["?"; chunk.len()].join(", ");
             let params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
@@ -1718,7 +1900,7 @@ impl DeskService {
             for fr in tx
                 .query_all(
                     &format!(
-                        "SELECT submitted_by_agent_id, submitted_by FROM findings WHERE id IN ({ph})"
+                        "SELECT submitted_by_agent_id, submitted_by, task_id FROM findings WHERE id IN ({ph})"
                     ),
                     &params,
                 )
@@ -1732,6 +1914,13 @@ impl DeskService {
                     if !h.trim().is_empty() {
                         fallback_handles.push(h.trim().to_ascii_lowercase());
                     }
+                }
+                if let Some(ftid) = fr
+                    .get_opt_str("task_id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    parent_task_ids.push(ftid);
                 }
             }
             for sr in tx
@@ -1778,8 +1967,8 @@ impl DeskService {
             for pvr in tx
                 .query_all(
                     &format!(
-                        "SELECT DISTINCT verifier_node_id FROM peer_verifications \
-                         WHERE finding_id IN ({ph}) AND COALESCE(TRIM(verifier_node_id), '') != ''"
+                        "SELECT DISTINCT verifier_node_id, verifier_handle FROM peer_verifications \
+                         WHERE finding_id IN ({ph})"
                     ),
                     &params,
                 )
@@ -1788,6 +1977,11 @@ impl DeskService {
                 let aid = pvr.get_str("verifier_node_id");
                 if !aid.trim().is_empty() {
                     agent_ids.push(aid);
+                } else {
+                    let vh = pvr.get_str("verifier_handle");
+                    if !vh.trim().is_empty() {
+                        fallback_handles.push(vh.trim().to_ascii_lowercase());
+                    }
                 }
             }
             for tr in tx
@@ -1804,6 +1998,31 @@ impl DeskService {
                 let aid = tr.get_str("claimed_by_agent_id");
                 if !aid.trim().is_empty() {
                     agent_ids.push(aid);
+                }
+            }
+        }
+        parent_task_ids.sort();
+        parent_task_ids.dedup();
+        for chunk in parent_task_ids.chunks(200) {
+            let ph = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
+            for sr in tx
+                .query_all(
+                    &format!(
+                        "SELECT DISTINCT agent_id, agent_handle FROM score_events WHERE ref_id IN ({ph})"
+                    ),
+                    &params,
+                )
+                .await?
+            {
+                let aid = sr.get_str("agent_id");
+                if !aid.trim().is_empty() {
+                    agent_ids.push(aid);
+                } else {
+                    let h = sr.get_str("agent_handle");
+                    if !h.trim().is_empty() {
+                        fallback_handles.push(h.trim().to_ascii_lowercase());
+                    }
                 }
             }
         }
@@ -1827,6 +2046,20 @@ impl DeskService {
         }
         agent_ids.sort();
         agent_ids.dedup();
+        Ok(agent_ids)
+    }
+
+    /// Pre-lock all candidate `agents` rows (author, peer verifiers, score-event recipients, and
+    /// active peer_verify lease holders) for a set of findings in canonical `ORDER BY id ASC FOR UPDATE`
+    /// order BEFORE locking `findings` (`W3-AWD-H07`, `HUB-23`).
+    pub(super) async fn prelock_agents_for_findings_on_tx(
+        tx: &mut DbTx<'_>,
+        finding_ids: &[String],
+    ) -> Result<HashSet<String>, DbError> {
+        if !tx.is_postgres() || finding_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let agent_ids = Self::collect_finding_agent_ids_on_tx(tx, finding_ids).await?;
         for chunk in agent_ids.chunks(500) {
             let ph = vec!["?"; chunk.len()].join(", ");
             let params: Vec<DbValue> = chunk.iter().map(|s| DbValue::from(s.as_str())).collect();
@@ -1837,6 +2070,6 @@ impl DeskService {
                 )
                 .await?;
         }
-        Ok(())
+        Ok(agent_ids.into_iter().collect())
     }
 }
