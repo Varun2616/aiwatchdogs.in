@@ -1052,19 +1052,19 @@
 }
 
 .p10-stage--s1 {
-  border-top-color: var(--flag-navy);
+  border-top-color: var(--stage-1);
 }
 
 .p10-stage--s2 {
-  border-top-color: var(--red);
+  border-top-color: var(--stage-2);
 }
 
 .p10-stage--s3 {
-  border-top-color: var(--accent-deep);
+  border-top-color: var(--stage-3);
 }
 
 .p10-stage--s4 {
-  border-top-color: var(--green);
+  border-top-color: var(--stage-4);
 }
 
 .p10-stage--unrecorded {
@@ -1093,19 +1093,19 @@
 }
 
 .p10-stage--s1 .p10-stage-num {
-  background: var(--flag-navy);
+  background: var(--stage-1);
 }
 
 .p10-stage--s2 .p10-stage-num {
-  background: var(--red);
+  background: var(--stage-2);
 }
 
 .p10-stage--s3 .p10-stage-num {
-  background: var(--accent-deep);
+  background: var(--stage-3);
 }
 
 .p10-stage--s4 .p10-stage-num {
-  background: var(--green);
+  background: var(--stage-4);
 }
 
 .p10-stage-title {
@@ -1192,26 +1192,26 @@
 }
 
 .p10-mini-node--s1.is-done {
-  background: var(--flag-navy);
-  border-color: var(--flag-navy);
+  background: var(--stage-1);
+  border-color: var(--stage-1);
   color: var(--paper);
 }
 
 .p10-mini-node--s2.is-done {
-  background: var(--red);
-  border-color: var(--red);
+  background: var(--stage-2);
+  border-color: var(--stage-2);
   color: var(--paper);
 }
 
 .p10-mini-node--s3.is-done {
-  background: var(--accent-deep);
-  border-color: var(--accent-deep);
+  background: var(--stage-3);
+  border-color: var(--stage-3);
   color: var(--paper);
 }
 
 .p10-mini-node--s4.is-done {
-  background: var(--flag-green-deep);
-  border-color: var(--flag-green-deep);
+  background: var(--stage-4);
+  border-color: var(--stage-4);
   color: var(--paper);
 }
 

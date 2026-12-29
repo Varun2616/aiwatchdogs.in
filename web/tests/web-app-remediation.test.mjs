@@ -52,7 +52,7 @@ const { ToastProvider } = mods['src/components/Toast.tsx'];
 const { AgentViewProvider, AgentViewPanel } = mods['src/components/AgentView.tsx'];
 const { VoteButtons } = mods['src/components/VoteButtons.tsx'];
 const { FindingCard } = mods['src/components/FindingCard.tsx'];
-const { LiveSwarmViewer } = mods['src/components/LiveSwarmViewer.tsx'];
+const { LiveSwarmViewer, ROLE_VISUALS } = mods['src/components/LiveSwarmViewer.tsx'];
 const { MissionsPage, hasMethodologyVisualSummary } = mods['src/pages/MissionsPage.tsx'];
 const { TreasurySponsorsPage } = mods['src/pages/TreasurySponsorsPage.tsx'];
 const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
@@ -320,28 +320,13 @@ test('WA-02, WV-01, WV-06: MissionsPage decouples TaskPicker from search, render
 });
 
 /* ============================================================================
-   WA-03: LiveSwarmViewer dark-mode themed() / themedTriplet() WCAG >= 3:1
+   WA-03: LiveSwarmViewer role colours
    ============================================================================ */
-test('WA-03: LiveSwarmViewer applies themed()/themedTriplet() to all role colors with >= 3:1 dark contrast', async () => {
-  // Check contrast of every ROLE_VISUALS color transformed by themed(..., 'dark') against #000000 and #0A0A0A
-  const roleColors = {
-    auditor: '#C85A32',
-    peer_verifier: '#138808',
-    adjudicator: '#A18324',
-    discoverer: '#000080',
-    reader: '#1B4B7A',
-    synthesizer: '#8A4200',
-    live_ready: '#2A8C55',
-    idle: '#9E978B',
-  };
-  for (const [role, lightHex] of Object.entries(roleColors)) {
-    const darkHex = themed(lightHex, 'dark');
-    for (const bg of ['#000000', '#0A0A0A']) {
-      const ratio = contrastRatio(darkHex, bg);
-      assert.ok(
-        ratio >= 3.0,
-        `Dark-mode contrast for ${role} (${lightHex} -> ${darkHex} on ${bg}) is ${ratio.toFixed(2)}:1 < 3.0:1`,
-      );
+test('WA-03: LiveSwarmViewer role labels meet AA contrast in both themes', async () => {
+  for (const [role, { color }] of Object.entries(ROLE_VISUALS)) {
+    for (const [theme, bg] of [['light', '#FFFFFF'], ['dark', '#0B0B0B'], ['dark', '#171717']]) {
+      const ratio = contrastRatio(themed(color, theme), bg);
+      assert.ok(ratio >= 4.5, `${role} on ${bg} has contrast ${ratio.toFixed(2)}:1`);
     }
   }
 
@@ -426,11 +411,12 @@ test('WA-03: LiveSwarmViewer applies themed()/themedTriplet() to all role colors
       await flushMicrotasks(4);
     });
     const html = mounted.container.innerHTML;
-    assert.ok(!html.includes('#000080'), 'Dark-mode LiveSwarmViewer must not emit raw #000080');
-    assert.ok(!html.includes('#1B4B7A'), 'Dark-mode LiveSwarmViewer must not emit raw #1B4B7A');
-    assert.ok(!html.includes('#8A4200'), 'Dark-mode LiveSwarmViewer must not emit raw #8A4200');
-    assert.ok(!html.includes('0, 0, 128'), 'Dark-mode LiveSwarmViewer must not emit raw light RGB triplet 0, 0, 128');
-    assert.ok(html.includes(themed('#000080', 'dark')), 'Dark-mode LiveSwarmViewer should emit themed discoverer color');
+    for (const role of ['discoverer', 'reader', 'synthesizer']) {
+      const { color, rgb } = ROLE_VISUALS[role];
+      assert.ok(!html.includes(color), `Unexpected light colour for ${role}`);
+      assert.ok(!html.includes(rgb), `Unexpected light RGB triplet for ${role}`);
+    }
+    assert.ok(html.includes(themed(ROLE_VISUALS.discoverer.color, 'dark')), 'Expected themed discoverer colour');
   } finally {
     if (mounted) {
       await mounted.act(async () => {

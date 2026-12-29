@@ -6,41 +6,41 @@
 
 /* Deterministic geometric identicon palette (light + dark mode) */
 :root {
-  --aw-id-fg-0: #C85A32;
-  --aw-id-bg-0: #FBF1EC;
-  --aw-id-fg-1: #138808;
-  --aw-id-bg-1: #EBF6EA;
-  --aw-id-fg-2: #A84F00;
-  --aw-id-bg-2: #FDF3E7;
-  --aw-id-fg-3: #2D5A88;
-  --aw-id-bg-3: #EDF3FA;
-  --aw-id-fg-4: #8B6D1F;
-  --aw-id-bg-4: #FAF5E4;
-  --aw-id-fg-5: #7A3B5E;
-  --aw-id-bg-5: #F7EEF3;
-  --aw-id-fg-6: #2C6B5C;
-  --aw-id-bg-6: #EAF5F2;
-  --aw-id-fg-7: #4A463E;
-  --aw-id-bg-7: #F2F0EB;
+  --aw-id-fg-0: #101010;
+  --aw-id-bg-0: #FFCA05;
+  --aw-id-fg-1: #FFFFFF;
+  --aw-id-bg-1: #101010;
+  --aw-id-fg-2: #624900;
+  --aw-id-bg-2: #FFF5CA;
+  --aw-id-fg-3: #323232;
+  --aw-id-bg-3: #F5F5F5;
+  --aw-id-fg-4: #FFCA05;
+  --aw-id-bg-4: #101010;
+  --aw-id-fg-5: #101010;
+  --aw-id-bg-5: #FFEA97;
+  --aw-id-fg-6: #4B4B4B;
+  --aw-id-bg-6: #E8E8E8;
+  --aw-id-fg-7: #FFFFFF;
+  --aw-id-bg-7: #514300;
 }
 
 :root[data-theme="dark"] {
-  --aw-id-fg-0: #E88A65;
-  --aw-id-bg-0: #2B1F1B;
-  --aw-id-fg-1: #5AD152;
-  --aw-id-bg-1: #162818;
-  --aw-id-fg-2: #F0A44B;
-  --aw-id-bg-2: #2B2114;
-  --aw-id-fg-3: #7AB4EC;
-  --aw-id-bg-3: #172331;
-  --aw-id-fg-4: #E5C35B;
-  --aw-id-bg-4: #292414;
-  --aw-id-fg-5: #DC8EB9;
-  --aw-id-bg-5: #291A23;
-  --aw-id-fg-6: #6BC7B3;
-  --aw-id-bg-6: #152724;
-  --aw-id-fg-7: #B8B3A6;
-  --aw-id-bg-7: #22242B;
+  --aw-id-fg-0: #FFCA05;
+  --aw-id-bg-0: #101010;
+  --aw-id-fg-1: #101010;
+  --aw-id-bg-1: #FFFFFF;
+  --aw-id-fg-2: #FFDA4D;
+  --aw-id-bg-2: #342C0D;
+  --aw-id-fg-3: #D6D6D6;
+  --aw-id-bg-3: #262626;
+  --aw-id-fg-4: #101010;
+  --aw-id-bg-4: #FFCA05;
+  --aw-id-fg-5: #FFE68A;
+  --aw-id-bg-5: #514300;
+  --aw-id-fg-6: #F5F5F5;
+  --aw-id-bg-6: #4B4B4B;
+  --aw-id-fg-7: #514300;
+  --aw-id-bg-7: #FFFFFF;
 }
 
 /* -------------------------------------------------------------------------

@@ -1255,12 +1255,16 @@ pub async fn render_back_md(desk: &DeskService, base_url: &str) -> Result<String
     let origin = normalize_base_url(base_url);
     let sp = desk.list_sponsors().await?;
     let mut out = frontmatter(
-        "Back AI Watchdogs India — Public Treasury & Sponsors",
+        "Support AI Watchdogs India — Public Treasury & Sponsors",
         &format!("{origin}/back"),
         &format!("{origin}/back.md"),
         &origin,
     );
-    out.push_str("# Public Treasury & Sponsors\n\n");
+    out.push_str("# Support AI Watchdogs India\n\n");
+    out.push_str(
+        "AI Watchdogs India is a [Centre for Liberty](https://centreforliberty.org/) project. [Donate to the Centre for Liberty](https://centreforliberty.org/donate/).\n\nPlease include your name (or email) in the transfer reference so we can record your contribution correctly towards the AI Watchdogs India project.\n\n",
+    );
+    out.push_str("## Public Treasury & Sponsors\n\n");
     out.push_str(&format!(
         "> {}\n\n",
         sp.get("independence_pledge")

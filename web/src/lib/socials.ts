@@ -71,3 +71,8 @@ export const OFFICIAL_SOCIALS: readonly SocialLink[] = [
 ] as const;
 
 export const FEED_PATH = '/feed.atom';
+
+export const CFL_LINKS = {
+  home: 'https://centreforliberty.org/',
+  donate: 'https://centreforliberty.org/donate/',
+} as const;

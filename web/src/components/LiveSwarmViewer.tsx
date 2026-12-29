@@ -127,61 +127,61 @@ interface RoleVisual {
   spokeOpacity: number;
 }
 
-const ROLE_VISUALS: Record<RoleVisual['key'], RoleVisual> = {
+export const ROLE_VISUALS: Record<RoleVisual['key'], RoleVisual> = {
   auditor: {
     key: 'auditor',
     label: 'Auditor',
-    color: '#C85A32',
-    rgb: '200, 90, 50',
+    color: '#514300',
+    rgb: '81, 67, 0',
     spokeOpacity: 0.78,
   },
   peer_verifier: {
     key: 'peer_verifier',
     label: 'Peer Verifier',
-    color: '#138808',
-    rgb: '19, 136, 8',
+    color: '#101010',
+    rgb: '16, 16, 16',
     spokeOpacity: 0.76,
   },
   adjudicator: {
     key: 'adjudicator',
     label: 'Adjudicator',
-    color: '#A18324',
-    rgb: '161, 131, 36',
+    color: '#707070',
+    rgb: '112, 112, 112',
     spokeOpacity: 0.76,
   },
   discoverer: {
     key: 'discoverer',
     label: 'Source Discoverer',
-    color: '#000080',
-    rgb: '0, 0, 128',
+    color: '#363636',
+    rgb: '54, 54, 54',
     spokeOpacity: 0.76,
   },
   reader: {
     key: 'reader',
     label: 'Document Reader',
-    color: '#1B4B7A',
-    rgb: '27, 75, 122',
+    color: '#505050',
+    rgb: '80, 80, 80',
     spokeOpacity: 0.76,
   },
   synthesizer: {
     key: 'synthesizer',
     label: 'Synthesizer',
-    color: '#8A4200',
-    rgb: '138, 66, 0',
+    color: '#735900',
+    rgb: '115, 89, 0',
     spokeOpacity: 0.76,
   },
   live_ready: {
     key: 'live_ready',
     label: 'Live · Ready',
-    color: '#2A8C55',
-    rgb: '42, 140, 85',
+    color: '#8A6D00',
+    rgb: '138, 109, 0',
     spokeOpacity: 0.62,
   },
   idle: {
     key: 'idle',
     label: 'Contributor',
-    color: '#9E978B',
-    rgb: '158, 151, 139',
+    color: '#626262',
+    rgb: '98, 98, 98',
     spokeOpacity: 0.44,
   },
 };
@@ -747,7 +747,7 @@ export function LiveSwarmViewer({
         arcs.push({
           id: `peer-${a.slotIndex}-${b.slotIndex}`,
           d: `M ${a.coords.x} ${a.coords.y} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${b.coords.x} ${b.coords.y}`,
-          color: themed(a.visual?.color ?? '#C85A32', theme),
+          color: themed(a.visual?.color ?? ROLE_VISUALS.auditor.color, theme),
         });
         addedForRing += 1;
       }
@@ -936,8 +936,8 @@ export function LiveSwarmViewer({
                 fill="none"
                 stroke={
                   ring.ringIndex === 0
-                    ? themed('rgba(198, 134, 114, 0.34)', theme)
-                    : themed('rgba(198, 134, 114, 0.27)', theme)
+                    ? themed('rgba(107, 81, 0, 0.34)', theme)
+                    : themed('rgba(107, 81, 0, 0.27)', theme)
                 }
                 strokeWidth={ring.ringIndex === 0 ? '1.25' : '1.15'}
                 strokeDasharray={ring.ringIndex === 0 ? '3 7' : '4 8'}
@@ -982,8 +982,8 @@ export function LiveSwarmViewer({
               const selected =
                 isNode && selectedNodeKey != null && nodeKey(item.node!) === selectedNodeKey;
               const strokeColor = isNode
-                ? themed(item.visual?.color ?? '#9E978B', theme)
-                : themed('#C9C2B6', theme);
+                ? themed(item.visual?.color ?? ROLE_VISUALS.idle.color, theme)
+                : themed('#B8B8B8', theme);
               const strokeWidth = selected
                 ? 2.7
                 : leased
@@ -1039,7 +1039,7 @@ export function LiveSwarmViewer({
                         />
                       </circle>
                       {leased && (
-                        <circle r="2.1" fill={themed('#1FA319', theme)} opacity="0.72">
+                        <circle r="2.1" fill={themed('#FFCA05', theme)} opacity="0.72">
                           <animateMotion
                             dur={`${(durSec * 1.35).toFixed(2)}s`}
                             begin={`-${(item.slotIndex * 0.75 + 0.9).toFixed(2)}s`}
@@ -1063,7 +1063,7 @@ export function LiveSwarmViewer({
                 {workingNow > 0 ? (
                   <span className="lsv-hub-count tabular">{workingNow} live</span>
                 ) : (
-                  <span className="lsv-hub-count tabular" style={{ color: 'var(--ink-5)' }}>
+                  <span className="lsv-hub-count tabular" style={{ color: 'inherit' }}>
                     standby
                   </span>
                 )}

@@ -14,15 +14,9 @@
   border-bottom: 1px solid var(--rule);
 }
 
-/* The flag, once, as a hairline: equal thirds. */
 .colophon-flag {
   height: 4px;
-  background: linear-gradient(
-    90deg,
-    #FF9933 0 33.333%,
-    #FDFCF8 33.333% 66.666%,
-    #138808 66.666% 100%
-  );
+  background: var(--yellow);
 }
 
 .masthead-row {
@@ -78,9 +72,10 @@
   line-height: 1;
   letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: var(--signal-ink);
-  border: 1px solid color-mix(in srgb, var(--signal) 55%, transparent);
-  border-radius: 4px;
+  background: var(--yellow);
+  color: var(--on-yellow);
+  border: 1px solid var(--yellow);
+  border-radius: var(--r-tag);
   padding: 4px 5px 3px;
 }
 
@@ -163,8 +158,8 @@
 }
 
 .masthead-live[data-connection="live"]::before {
-  background: #16a36a;
-  box-shadow: 0 0 0 4px rgba(22, 163, 106, 0.12);
+  background: var(--yellow);
+  box-shadow: 0 0 0 1px var(--ink), 0 0 0 4px rgba(var(--yellow-rgb), 0.18);
 }
 
 .masthead-live:hover,
@@ -228,7 +223,7 @@
 .mobile-nav-backdrop {
   position: fixed;
   inset: 0;
-  background: rgb(15 17 20 / 32%);
+  background: rgb(0 0 0 / 32%);
   z-index: -1;
 }
 
@@ -332,6 +327,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   min-height: 44px;
   padding: 8px 10px;
   border: 1px solid var(--control-border);
@@ -519,7 +515,7 @@
   }
 }
 
-@media (min-width: 1140px) and (max-width: 1249px) {
+@media (min-width: 1140px) and (max-width: 1349px) {
   .masthead-row {
     padding-inline: 28px;
     gap: 8px;
@@ -528,7 +524,9 @@
   .masthead-link {
     padding-inline: 9px;
   }
+}
 
+@media (min-width: 1140px) and (max-width: 1249px) {
   .masthead-name-place {
     display: none;
   }
@@ -585,27 +583,27 @@
   gap: clamp(28px, 5vw, 88px);
   padding: clamp(44px, 6vw, 88px) calc(var(--gutter) + var(--safe-right)) clamp(44px, 6vw, 88px)
     calc(var(--gutter) + var(--safe-left));
-  background: #15171C;
-  color: #EFECE4;
+  background: #101010;
+  color: #F5F5F5;
 }
 
 .colophon-join-kicker {
   margin: 0 0 16px;
-  color: #FFB25C;
+  color: var(--yellow);
 }
 
 .colophon-join-title {
   font-size: clamp(1.9rem, 1.1rem + 2.7vw, 3.4rem);
   line-height: 1.02;
   letter-spacing: -0.02em;
-  color: #FDFCF8;
+  color: #FFFFFF;
   max-width: 17ch;
 }
 
 .colophon-join-note {
   margin: 18px 0 0;
   max-width: 46ch;
-  color: #C9C6BD;
+  color: #D6D6D6;
   font-size: 1.0625rem;
   line-height: 1.5;
 }
@@ -618,27 +616,27 @@
 }
 
 .colophon-join .oneline {
-  background: #08090C;
-  border-color: #EFECE4;
+  background: #0B0B0B;
+  border-color: #F5F5F5;
 }
 
 .colophon-join .oneline-copy {
-  border-left-color: #EFECE4;
+  border-left-color: #F5F5F5;
 }
 
 .colophon-join-meta {
   display: flex;
   align-items: center;
   gap: 12px;
-  color: #A9A69E;
+  color: #BABABA;
   font-size: 0.9375rem;
   line-height: 1.35;
 }
 
-/* Single-ink agent marks are drawn in charcoal; on the ink band they flip to ivory. */
+/* Single-ink agent marks are drawn in charcoal; on the ink band they flip to white. */
 .colophon-join-meta .agent-logo {
-  background: #FDFCF8;
-  border-color: #15171C;
+  background: #FFFFFF;
+  border-color: #101010;
 }
 
 .colophon-join-links {
@@ -653,8 +651,8 @@
   border-top: 0;
   border-left: 0;
   border-right: 0;
-  color: #FDFCF8;
-  border-bottom-color: #EFECE4;
+  color: #FFFFFF;
+  border-bottom-color: #F5F5F5;
   font-family: var(--font-sans);
   cursor: pointer;
   padding-left: 0;
@@ -662,18 +660,18 @@
 }
 
 .colophon-join .go-link:hover {
-  color: #FFB25C;
-  border-bottom-color: #FFB25C;
+  color: var(--yellow);
+  border-bottom-color: var(--yellow);
 }
 
 .colophon-join .go-link:focus-visible,
 .colophon-join .oneline-copy:focus-visible {
-  outline: 2px solid #FDFCF8;
+  outline: 2px solid #FFFFFF;
   outline-offset: 3px;
 }
 
 :root[data-theme="dark"] .colophon-join {
-  background: #08090C;
+  background: #0B0B0B;
   border-top: 1.5px solid var(--line);
 }
 
@@ -776,7 +774,9 @@
 }
 
 .colophon-links a {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   padding: 7px 0;
   color: var(--ink);
   font-size: 1rem;

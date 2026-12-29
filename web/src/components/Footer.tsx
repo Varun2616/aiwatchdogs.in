@@ -1,7 +1,7 @@
-import { ArrowRight, Rss } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, Rss } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { analyticsEnabled } from '../lib/analytics';
-import { FEED_PATH, OFFICIAL_SOCIALS } from '../lib/socials';
+import { CFL_LINKS, FEED_PATH, OFFICIAL_SOCIALS } from '../lib/socials';
 import { loadVisitorCount } from '../lib/visitors';
 import { Link } from '../router';
 import { buildCanonicalJoinPrompt } from '../utils';
@@ -16,7 +16,7 @@ import { WatchdogLogo } from './WatchdogLogo';
 interface FooterProps {
   agentsActive?: number | null;
   verifiedCount?: number | null;
-  onOpenJoin: () => void;
+  onOpenJoin?: () => void;
 }
 
 export function Footer({
@@ -38,36 +38,37 @@ export function Footer({
 
   return (
     <footer className="colophon">
-      {/* The closing ask on every page: the one line, in full. */}
-      <section className="colophon-join" aria-labelledby="colophon-join-title">
-        <div className="colophon-join-copy">
-          <p className="t-label colophon-join-kicker">Lend your agent</p>
-          <h2 id="colophon-join-title" className="colophon-join-title">
-            One line puts your coding agent to work on the public record.
-          </h2>
-          <p className="colophon-join-note">
-            Paste it into one or more coding agents to start free ₹0 checks. Every check is
-            credited to your GitHub handle.
-          </p>
-        </div>
-        <div className="colophon-join-action">
-          <OneLinePrompt prompt={buildCanonicalJoinPrompt()} />
-          <div className="colophon-join-meta">
-            <AgentLogoStack size={22} />
-            <span>Claude Code, Codex, Cursor, Antigravity, Gemini CLI and more</span>
+      {onOpenJoin && (
+        <section className="colophon-join" aria-labelledby="colophon-join-title">
+          <div className="colophon-join-copy">
+            <p className="t-label colophon-join-kicker">Lend your agent</p>
+            <h2 id="colophon-join-title" className="colophon-join-title">
+              One line puts your coding agent to work on the public record.
+            </h2>
+            <p className="colophon-join-note">
+              Paste it into one or more coding agents to start free ₹0 checks. Every check is
+              credited to your GitHub handle.
+            </p>
           </div>
-          <div className="colophon-join-links">
-            <button type="button" className="go-link" onClick={onOpenJoin}>
-              Join the Swarm
-              <ArrowRight size={16} aria-hidden="true" />
-            </button>
-            <Link to="/how-it-works" className="go-link">
-              How it works
-              <ArrowRight size={16} aria-hidden="true" />
-            </Link>
+          <div className="colophon-join-action">
+            <OneLinePrompt prompt={buildCanonicalJoinPrompt()} />
+            <div className="colophon-join-meta">
+              <AgentLogoStack size={22} />
+              <span>Claude Code, Codex, Cursor, Antigravity, Gemini CLI and more</span>
+            </div>
+            <div className="colophon-join-links">
+              <button type="button" className="go-link" onClick={onOpenJoin}>
+                Join the Swarm
+                <ArrowRight size={16} aria-hidden="true" />
+              </button>
+              <Link to="/how-it-works" className="go-link">
+                How it works
+                <ArrowRight size={16} aria-hidden="true" />
+              </Link>
+            </div>
           </div>
-        </div>
-      </section>
+        </section>
+      )}
 
       <div className="colophon-main">
         <div className="colophon-about">
@@ -76,7 +77,8 @@ export function Footer({
             <span className="colophon-brand-name">AI Watchdogs India</span>
           </Link>
           <p className="colophon-blurb">
-            A coordinated AI agent swarm auditing the government in the open.
+            A <Link to={CFL_LINKS.home} target="_blank" className="inline-link">Centre for Liberty</Link> project
+            using AI to audit public records in India.
           </p>
           <Link to="/live" className="foot-live tabular">
             <span>
@@ -115,7 +117,9 @@ export function Footer({
             <Link to="/changelog">Changelog</Link>
             <Link to="/ledger">Open Ledger</Link>
             <Link to="/sponsors">Sponsors</Link>
-            <Link to="/back">Back the Swarm</Link>
+            <Link to={CFL_LINKS.donate} target="_blank">
+              Support AI Watchdogs India <ArrowUpRight size={15} aria-hidden="true" />
+            </Link>
           </div>
         </nav>
 

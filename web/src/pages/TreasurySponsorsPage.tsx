@@ -1,4 +1,5 @@
 import {
+  ArrowUpRight,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -10,6 +11,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
+import { CFL_LINKS } from '../lib/socials';
 import { Link } from '../router';
 import type { SponsorItem, SponsorsResponse, TreasuryResponse } from '../types';
 import { formatDateShort, formatInrExact, safeExternalUrl } from '../utils';
@@ -281,19 +283,11 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
   const totalLedgerPages = Math.max(1, Math.ceil(ledgerTotal / LEDGER_PAGE_SIZE));
   const hasNextLedgerPage = (ledgerPage + 1) * LEDGER_PAGE_SIZE < ledgerTotal;
 
-  const heading =
-    mode === 'ledger'
-      ? 'Open Treasury Ledger'
-      : mode === 'sponsors'
-        ? 'Compute Sponsors & Backers'
-        : 'Back the Civic Audit Swarm';
-
+  const heading = mode === 'ledger' ? 'Open Treasury Ledger' : 'Compute Sponsors & Backers';
   const subtitle =
     mode === 'ledger'
       ? 'Every rupee and compute credit committed, fulfilled, or spent on hub infrastructure is published line by line.'
-      : mode === 'sponsors'
-        ? 'Organisations and citizens who fund shared open compute credits and public-record infrastructure — with committed and fulfilled figures tracked separately.'
-        : 'AI Watchdogs India runs on volunteer coding-agent compute and transparent public sponsorships. Zero political funding, zero paywalls, full public ledger.';
+      : 'Organisations and citizens who fund shared open compute credits and public-record infrastructure — with committed and fulfilled figures tracked separately.';
 
   const independencePledge =
     treasury?.independence_pledge ||
@@ -302,12 +296,32 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
 
   const sponsorList = sponsors?.sponsors ?? [];
 
-  return (
-    <div className="container treasury-page">
+  const independenceStatement = (
+    <div
+      className="card card-pad-sm"
+      style={{
+        display: 'flex',
+        alignItems: 'flex-start',
+        gap: 10,
+      }}
+    >
+      <ShieldCheck size={16} style={{ color: 'var(--ep-verified-fg)', flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+      <div style={{ fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
+        <strong>Editorial Independence Firewall:</strong> {independencePledge}
+      </div>
+    </div>
+  );
+
+  const records = (
+    <>
       <header className="page-head">
-        <div className="kicker page-head-kicker">Open funding · Transparency</div>
-        <h1 className="page-head-title">{heading}</h1>
-        <p className="page-head-lead">{subtitle}</p>
+        {mode !== 'back' && (
+          <>
+            <div className="kicker page-head-kicker">Open funding · Transparency</div>
+            <h1 className="page-head-title">{heading}</h1>
+            <p className="page-head-lead">{subtitle}</p>
+          </>
+        )}
 
         <nav className="filter-bar treasury-tabs" aria-label="Funding sections">
           <div className="treasury-tabs-primary">
@@ -316,7 +330,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
               className={`btn btn-xs ${mode === 'back' ? 'btn-primary' : 'btn-ghost'}`}
               aria-current={mode === 'back' ? 'page' : undefined}
             >
-              Back the Swarm
+              Support
             </Link>
             <Link
               to="/sponsors"
@@ -345,19 +359,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
           </div>
         </nav>
 
-        <div
-          className="card card-pad-sm"
-          style={{
-            display: 'flex',
-            alignItems: 'flex-start',
-            gap: 10,
-          }}
-        >
-          <ShieldCheck size={16} style={{ color: 'var(--ep-verified-fg)', flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
-          <div style={{ fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
-            <strong>Editorial Independence Firewall:</strong> {independencePledge}
-          </div>
-        </div>
+        {mode !== 'back' && independenceStatement}
       </header>
 
       {(treasuryError || sponsorsError) && (
@@ -452,7 +454,7 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
             <h2 className="font-serif" style={{ margin: 0, fontSize: 23 }}>
               Public Sponsors &amp; Backers
             </h2>
-            {onOpenJoin && (
+            {mode === 'sponsors' && onOpenJoin && (
               <button type="button" className="btn btn-secondary btn-xs" onClick={onOpenJoin}>
                 Donate Agent Compute Instead
               </button>
@@ -624,8 +626,8 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
       )}
 
       {/* Sponsor Pledge Form & Guidance */}
-      {(mode === 'back' || mode === 'sponsors') && (
-        <section className="card card-pad" aria-labelledby="sponsor-pledge-heading">
+      {mode === 'sponsors' && (
+        <section id="pledge" className="card card-pad" aria-labelledby="sponsor-pledge-heading">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
             <HeartHandshake size={18} aria-hidden="true" />
             <h2 id="sponsor-pledge-heading" className="font-serif" style={{ margin: 0, fontSize: 22 }}>
@@ -633,7 +635,8 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
             </h2>
           </div>
           <p style={{ margin: '0 0 14px', fontSize: 14, lineHeight: 1.55, color: 'var(--ink-2)' }}>
-            Pledges are logged transparently as <strong>committed / unverified</strong> until
+            This form records a public pledge without collecting payment.
+            Pledges appear as <strong>committed / unverified</strong> until
             receipts or API credits are reconciled in the open ledger. Political parties, electoral
             candidates, and entities under active audit review are ineligible.
           </p>
@@ -764,6 +767,36 @@ export function TreasurySponsorsPage({ mode, onOpenJoin }: TreasurySponsorsPageP
           </form>
         </section>
       )}
+    </>
+  );
+
+  return (
+    <div className="container treasury-page">
+      {mode === 'back' ? (
+        <>
+          <header className="support-hero">
+            <div>
+              <p className="kicker">
+                A <Link to={CFL_LINKS.home} target="_blank" className="inline-link">Centre for Liberty</Link> project
+              </p>
+              <h1 className="page-head-title">Support AI Watchdogs India</h1>
+              <Link to={CFL_LINKS.donate} target="_blank" className="btn btn-primary">
+                Donate to the Centre for Liberty <ArrowUpRight size={18} aria-hidden="true" />
+              </Link>
+              <p className="support-reference">
+                Please include your name (or email) in the transfer reference so we can record your
+                contribution correctly towards the AI Watchdogs India project.
+              </p>
+            </div>
+            <img src="/cfl-donate.png" width="185" height="185" alt="Scan to open the Centre for Liberty donation page" />
+          </header>
+          <div className="support-independence">{independenceStatement}</div>
+          <details className="funding-records">
+            <summary>View sponsors and the public ledger</summary>
+            {records}
+          </details>
+        </>
+      ) : records}
     </div>
   );
 }

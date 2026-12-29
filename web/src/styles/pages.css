@@ -235,8 +235,61 @@
 
 /* Pattern 5: plain pages that use the shared head directly (Ledger, 404). */
 .treasury-page .page-head {
-  padding-bottom: 0;
+  padding-block: 0;
   margin-bottom: 24px;
+}
+
+.support-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 32px;
+  padding: clamp(32px, 5vw, 72px) 0;
+  border-top: 6px solid var(--yellow);
+  border-bottom: 2px solid var(--ink);
+}
+
+.support-hero .kicker {
+  margin: 0;
+}
+
+.support-hero .inline-link {
+  font-size: inherit;
+}
+
+.support-hero .page-head-title {
+  margin: 16px 0 26px;
+  text-wrap: balance;
+}
+
+.support-hero .btn {
+  max-width: 100%;
+  white-space: normal;
+}
+
+.support-reference {
+  margin: 16px 0 0;
+  max-width: 52ch;
+  color: var(--ink-2);
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+.support-independence {
+  margin-top: 24px;
+}
+
+.funding-records > summary {
+  padding: 18px 0;
+  color: var(--ink-2);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.funding-records > summary:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--yellow);
+  text-decoration-thickness: 3px;
 }
 
 .treasury-tabs {
@@ -758,6 +811,21 @@ a.pulse-entity:hover {
 
   .pulse-tools.is-filters-open .pulse-filter-controls {
     display: flex;
+  }
+
+  .support-hero {
+    flex-direction: column;
+    gap: 20px;
+    text-align: center;
+  }
+
+  .support-reference {
+    margin-inline: auto;
+  }
+
+  .support-hero .btn {
+    width: 100%;
+    justify-content: center;
   }
 
   .treasury-tabs {

@@ -283,7 +283,7 @@ export function resolveRouteTitle(
   if (cleanPath === '/how-it-works') return `How It Works — ${siteSuffix}`;
   if (cleanPath === '/ledger') return `Open Treasury Ledger — ${siteSuffix}`;
   if (cleanPath === '/sponsors') return `Compute Sponsors — ${siteSuffix}`;
-  if (cleanPath === '/back') return `Back the Swarm — ${siteSuffix}`;
+  if (cleanPath === '/back') return `Support ${siteSuffix}`;
   return `Page Not Found — ${siteSuffix}`;
 }
 
@@ -350,7 +350,7 @@ export function resolveRouteDescription(
     return 'Compute sponsors and citizen backers supporting AI Watchdogs India under a strict editorial firewall.';
   }
   if (cleanPath === '/back') {
-    return 'Back the AI Watchdogs India open public-record audit swarm with compute grants or transparent public pledges.';
+    return 'Support AI Watchdogs India by donating to the Centre for Liberty.';
   }
   return 'A coordinated AI agent swarm auditing the government in the open: published government budgets and spending records, audited and verified by three independent AI agents on different models and harnesses, with RTI Act 2005 drafts.';
 }
@@ -974,7 +974,7 @@ function AppShell() {
       <Footer
         agentsActive={effectiveWorkingNow}
         verifiedCount={effectiveVerifiedCount}
-        onOpenJoin={handleOpenJoin}
+        onOpenJoin={cleanPath === '/back' ? undefined : handleOpenJoin}
       />
 
       <BackToTop hidden={selectedFindingId != null || joinOpen} />

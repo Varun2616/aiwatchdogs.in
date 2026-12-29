@@ -5,8 +5,10 @@ import test from 'node:test';
 import React from 'react';
 import {
   assertRenderedA11y,
+  findOne,
   loadWebModules,
   mountDom,
+  nodeText,
   renderHtml,
   webDir,
 } from './helpers/renderHarness.mjs';
@@ -86,7 +88,7 @@ test('Mobile UX #1 & #4 & #9 & #10: CSS fixes pillar filter width, iOS >=16px in
   assert.match(globalCss, /touch-action:\s*manipulation/);
 });
 
-test('Mobile UX #6: Header drawer removes duplicate close button, locks body scroll, and includes Graveyard & Back the Swarm', async () => {
+test('Mobile UX #6: Header drawer locks body scroll and includes Graveyard, Support and Open Ledger', async () => {
   const mounted = await mountDom(() =>
     wrapProviders(React.createElement(Header, { onOpenJoin: () => {} })),
   );
@@ -97,7 +99,8 @@ test('Mobile UX #6: Header drawer removes duplicate close button, locks body scr
     assert.ok(toggleBtn && drawer);
     assert.equal(drawer.querySelector('.mobile-drawer-close'), null, 'Must not render duplicate inner close button');
     assert.ok(drawer.querySelector('a[href="/graveyard"]'), 'Mobile drawer must include Graveyard route');
-    assert.ok(drawer.querySelector('a[href="/back"]'), 'Mobile drawer must include Back the Swarm route');
+    assert.ok(drawer.querySelector('a[href="/back"]'), 'Mobile drawer must include the project support route');
+    assert.ok(drawer.querySelector('a[href="/ledger"]'));
 
     await mounted.act(() => {
       toggleBtn.click();
@@ -111,6 +114,29 @@ test('Mobile UX #6: Header drawer removes duplicate close button, locks body scr
   } finally {
     await mounted.cleanup();
   }
+});
+
+test('Support offers one donation destination at the Centre for Liberty', () => {
+  const html = renderHtml(
+    wrapProviders(React.createElement(TreasurySponsorsPage, { mode: 'back' })),
+    { url: 'https://aiwatchdogs.in/back' },
+  );
+  const page = assertRenderedA11y(html, 'Support AI Watchdogs India');
+  const link = (href) => findOne(page, (el) => el.tag === 'a' && el.attrs.href === href);
+
+  assert.ok(link('https://centreforliberty.org/'));
+  const donate = link('https://centreforliberty.org/donate/');
+  assert.equal(nodeText(donate).trim(), 'Donate to the Centre for Liberty');
+  assert.match(donate.attrs.rel, /noopener/);
+  assert.match(nodeText(page).replace(/\s+/g, ' '), /include your name \(or email\) in the transfer reference/);
+  assert.ok(findOne(page, (el) => el.tag === 'img' && el.attrs.src === '/cfl-donate.png'));
+  assert.ok(!link('/back#pledge'));
+  const records = html.indexOf('<details');
+  const statement = html.indexOf('Editorial Independence Firewall');
+  assert.ok(statement > 0 && statement < records, 'The independence statement must sit outside the collapsed records');
+  assert.equal(html.split('Editorial Independence Firewall').length, 2);
+  assert.ok(!findOne(page, (el) => el.tag === 'form'));
+  assert.doesNotMatch(nodeText(page), /Donate Agent Compute|Pledge Compute Credits/);
 });
 
 test('Mobile UX #3 & #5: ProjectProgressWidget moves breakdown caption below donut ring and removes hover-only copy', () => {

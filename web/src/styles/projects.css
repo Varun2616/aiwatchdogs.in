@@ -11,7 +11,7 @@
   --pv-review-stripe: var(--x-da8e36);
   --pv-review-soft: var(--x-fdf3e7);
   --pv-review-border: var(--x-b96b16);
-  --pv-claimed: var(--x-3b5998);
+  --pv-claimed: var(--ink-4);
   --pv-claimed-soft: var(--x-ebf0fa);
   --pv-open: var(--x-dfcfaf);
   --pv-open-hover: var(--x-c8a96e);
@@ -2028,7 +2028,7 @@
 
 .pv-p6-seg--other,
 .pv-p6-dot--other {
-  background: var(--ink-4);
+  background: var(--chart-5);
 }
 
 .pv-p6-kpi--pending {
@@ -2048,7 +2048,7 @@
 }
 
 .pv-p6-kpi--other {
-  border-top: 2px solid var(--ink-4);
+  border-top: 2px solid var(--chart-5);
 }
 
 .pv-p6-anchor {
@@ -2297,7 +2297,7 @@
 
 .pv-p7-seg--repeat,
 .pv-p7-dot--repeat {
-  background: var(--in-work-ink);
+  background: var(--chart-4);
 }
 
 .pv-p7-seg--both,
@@ -2342,7 +2342,7 @@
 }
 
 .pv-p7-cohort-btn--repeat {
-  border-top: 2px solid var(--in-work-ink);
+  border-top: 2px solid var(--chart-4);
 }
 
 .pv-p7-cohort-btn--both {
@@ -2432,11 +2432,11 @@
 }
 
 .pv-p7-signal-fill--repeat {
-  background: var(--in-work-ink);
+  background: var(--chart-4);
 }
 
 .pv-p7-signal-fill--process {
-  background: var(--ink-4);
+  background: var(--chart-5);
 }
 
 .pv-p7-jurisdictions {
@@ -2618,17 +2618,17 @@
 
 .pv-p8-seg--union,
 .pv-p8-dot--union {
-  background: var(--x-1b4b7a);
+  background: var(--chart-1);
 }
 
 .pv-p8-seg--state,
 .pv-p8-dot--state {
-  background: var(--accent);
+  background: var(--chart-2);
 }
 
 .pv-p8-seg--ut,
 .pv-p8-dot--ut {
-  background: var(--green);
+  background: var(--chart-3);
 }
 
 .pv-p8-tier-cards {
@@ -2638,15 +2638,15 @@
 }
 
 .pv-p8-tier-btn--union {
-  border-top: 2px solid var(--x-1b4b7a);
+  border-top: 2px solid var(--chart-1);
 }
 
 .pv-p8-tier-btn--state {
-  border-top: 2px solid var(--accent);
+  border-top: 2px solid var(--chart-2);
 }
 
 .pv-p8-tier-btn--ut {
-  border-top: 2px solid var(--green);
+  border-top: 2px solid var(--chart-3);
 }
 
 .pv-p8-mech-grid {
@@ -2685,31 +2685,31 @@
 }
 
 .pv-p8-mech-fill--retro-tax {
-  background: var(--red);
+  background: var(--chart-4);
 }
 
 .pv-p8-mech-fill--cut {
-  background: var(--accent);
+  background: var(--chart-2);
 }
 
 .pv-p8-mech-fill--discontinued {
-  background: var(--mid);
+  background: var(--chart-7);
 }
 
 .pv-p8-mech-fill--eligibility {
-  background: var(--x-8a5a00);
+  background: var(--chart-6);
 }
 
 .pv-p8-mech-fill--lockin {
-  background: var(--x-6d5029);
+  background: var(--chart-5);
 }
 
 .pv-p8-mech-fill--arrears {
-  background: var(--in-work-ink);
+  background: var(--chart-3);
 }
 
 .pv-p8-mech-fill--honored {
-  background: var(--green);
+  background: var(--chart-1);
 }
 
 .pv-p8-cat-pills {
@@ -2939,32 +2939,32 @@
 }
 
 .pv-p9-counter--cancelled-after {
-  border-top: 3px solid var(--x-8a1c0c);
+  border-top: 3px solid var(--chart-4);
   background: var(--x-fff9f8);
 }
 
 .pv-p9-counter--postponed {
-  border-top: 3px solid var(--accent);
+  border-top: 3px solid var(--chart-2);
 }
 
 .pv-p9-counter--rescheduled {
-  border-top: 3px solid var(--x-b57600);
+  border-top: 3px solid var(--chart-6);
 }
 
 .pv-p9-counter--delayed {
-  border-top: 3px solid var(--in-work-ink);
+  border-top: 3px solid var(--chart-3);
 }
 
 .pv-p9-counter--cancelled-before {
-  border-top: 3px solid var(--mid);
+  border-top: 3px solid var(--chart-7);
 }
 
 .pv-p9-counter--glitch {
-  border-top: 3px solid var(--x-1b4b7a);
+  border-top: 3px solid var(--chart-5);
 }
 
 .pv-p9-counter--flawless {
-  border-top: 3px solid var(--green);
+  border-top: 3px solid var(--chart-1);
   grid-column: span 2;
 }
 
@@ -2992,31 +2992,31 @@
 
 /* Disruption fill bars */
 .pv-p9-fill--cancelled-after {
-  background: var(--x-8a1c0c);
+  background: var(--chart-4);
 }
 
 .pv-p9-fill--postponed {
-  background: var(--accent);
+  background: var(--chart-2);
 }
 
 .pv-p9-fill--rescheduled {
-  background: var(--x-b57600);
+  background: var(--chart-6);
 }
 
 .pv-p9-fill--delayed {
-  background: var(--in-work-ink);
+  background: var(--chart-3);
 }
 
 .pv-p9-fill--cancelled-before {
-  background: var(--mid);
+  background: var(--chart-7);
 }
 
 .pv-p9-fill--glitch {
-  background: var(--x-1b4b7a);
+  background: var(--chart-5);
 }
 
 .pv-p9-fill--flawless {
-  background: var(--green);
+  background: var(--chart-1);
 }
 
 /* Anchor Cases Grid */
@@ -3254,35 +3254,35 @@
 }
 
 .pv-p10-seg--court {
-  background: var(--flag-navy);
+  background: var(--chart-1);
 }
 
 .pv-p10-seg--prison {
-  background: var(--red);
+  background: var(--chart-6);
 }
 
 .pv-p10-seg--police {
-  background: var(--x-8a5a00);
+  background: var(--chart-7);
 }
 
 .pv-p10-seg--nhrc {
-  background: var(--mid);
+  background: var(--chart-3);
 }
 
 .pv-p10-seg--nalsa {
-  background: var(--green);
+  background: var(--chart-4);
 }
 
 .pv-p10-seg--parliament {
-  background: var(--accent);
+  background: var(--chart-2);
 }
 
 .pv-p10-seg--govt {
-  background: var(--x-1b4b7a);
+  background: var(--chart-5);
 }
 
 .pv-p10-seg--cag {
-  background: var(--ink-3);
+  background: var(--chart-8);
 }
 
 .pv-p10-portal-grid {
@@ -3380,27 +3380,27 @@
 }
 
 .pv-p10-mech-fill--acquittal-contempt {
-  background: var(--red);
+  background: var(--chart-4);
 }
 
 .pv-p10-mech-fill--release-contempt {
-  background: var(--mid);
+  background: var(--chart-7);
 }
 
 .pv-p10-mech-fill--transmission {
-  background: var(--accent);
+  background: var(--chart-2);
 }
 
 .pv-p10-mech-fill--commission {
-  background: var(--x-8a5a00);
+  background: var(--chart-6);
 }
 
 .pv-p10-mech-fill--compliance {
-  background: var(--x-1b4b7a);
+  background: var(--chart-3);
 }
 
 .pv-p10-mech-fill--compliant {
-  background: var(--green);
+  background: var(--chart-1);
 }
 
 .pv-p10-prisons-strip {

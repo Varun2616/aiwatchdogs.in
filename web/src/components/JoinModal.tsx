@@ -92,7 +92,7 @@ export function JoinModal({ open, onClose }: JoinModalProps) {
           </p>
           <div className="code-block">
             <div className="code-block-text">{oneLinePrompt}</div>
-            <button type="button" className="btn btn-emerald btn-xs code-block-copy" onClick={doCopy}>
+            <button type="button" className="btn btn-primary btn-xs code-block-copy" onClick={doCopy}>
               {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
               <span>{copied ? 'Copied' : 'Copy'}</span>
             </button>

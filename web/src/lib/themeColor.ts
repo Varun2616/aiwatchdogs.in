@@ -1,20 +1,4 @@
-/**
- * Light -> dark colour mapping.
- *
- * The site is designed on white paper. Dark mode keeps every hue and flips
- * lightness in OKLCH, so each ink/paper pair keeps its contrast:
- *   - white paper becomes true black, near-black ink becomes near-white, and
- *     the warm greys in between become neutral greys;
- *   - pale tints (washes, hairlines) become deep tints of the same hue;
- *   - dark saturated colours (navy, deep green, brick) are lifted until they
- *     read on dark paper;
- *   - saturated mid-tones (saffron, India green marks) already read on both
- *     papers and are left alone.
- *
- * The dark values in `styles/tokens.css` were generated with this same
- * function, so colours drawn from JavaScript (canvas, inline SVG) match the
- * stylesheet.
- */
+/** Match canvas and SVG colours to the CSS theme, with an OKLCH fallback. */
 
 export interface Rgba {
   r: number;
@@ -118,45 +102,34 @@ function flipLightness(L: number): number {
  * JavaScript canvas/SVG colours match the night stylesheet precisely.
  */
 const TOKEN_DARK_OVERRIDES: Record<string, string> = {
-  '#FAF9F5': '#0E1014', // --paper
-  '#E65319': '#FF8048', // --signal
-  '#B53B0D': '#FF9667', // --signal-ink
-  '#F0EFE9': '#08090C',
-  '#DCDAD2': '#2B2F38',
-  '#E9E7E0': '#1F222A',
-  '#BBBAB3': '#454A56',
-  '#292927': '#6A6F7B', // --line
-  '#83817B': '#737A88', // --control-border
-  '#26486D': '#B9C8FF',
-  '#116344': '#62BD59',
-  '#E2F4EB': '#10260F',
-  '#F5F2EA': '#0E1014',
-  '#FDFCF8': '#161920', // --sheet / --raised
-  '#EBE7DB': '#08090C', // --sunk
-  '#E3DECF': '#050608', // --sunk-2
-  '#15171C': '#EFECE4', // --ink
-  '#363A44': '#C9C6BD', // --ink-2
-  '#4F535E': '#A9A69E', // --ink-3
-  '#5C606A': '#9A978F', // --ink-4
-  '#8E8F93': '#6C6B67', // --ink-5
-  '#BFBDB5': '#45464B', // --ink-6
-  '#D8D2C3': '#2B2F38', // --rule
-  '#E6E1D5': '#1F222A', // --rule-soft
-  '#B5AE9C': '#454A56', // --rule-strong
-  '#A84B06': '#F2A65A', // --saffron-ink
-  '#1A2A80': '#B9C8FF', // --navy-ink
-  '#000080': '#C3D3FF', // --flag-navy
-  '#138808': '#3AA532', // --flag-green / --green
-  '#0E6B06': '#62BD59', // --flag-green-deep
-  '#0C6305': '#74C56B', // --flag-green-card
-  '#FBE8CF': '#33210B', // --saffron-wash
-  '#E2F0DE': '#10260F', // --green-wash / --green-bg
-  '#E4E8F6': '#1B2240', // --navy-wash
-  '#A42A18': '#EE8068', // --red
-  '#F7E2DC': '#2E1410', // --red-bg
-  '#C2412D': '#DB5A44', // --mid
-  '#8A4200': '#E8A166', // --in-work-ink
-  '#F2A04A': '#C98A3C', // --in-work-ring
+  '#FFFFFF': '#0B0B0B',
+  '#F5F5F5': '#111111',
+  '#E8E8E8': '#262626',
+  '#EEEEEE': '#222222',
+  '#101010': '#FFFFFF',
+  '#323232': '#D6D6D6',
+  '#4B4B4B': '#BABABA',
+  '#606060': '#AAAAAA',
+  '#808080': '#888888',
+  '#BDBDBD': '#555555',
+  '#242424': '#989898',
+  '#DCDCDC': '#363636',
+  '#EAEAEA': '#292929',
+  '#B8B8B8': '#545454',
+  '#797979': '#858585',
+  '#FFCA05': '#FFCA05',
+  '#FFDA4D': '#FFDA4D',
+  '#FFF5CA': '#342C0D',
+  '#6B5100': '#FFDA4D',
+  '#684D00': '#FFDC60',
+  '#735900': '#FFD633',
+  '#624900': '#FFE68A',
+  '#363636': '#DADADA',
+  '#505050': '#C4C4C4',
+  '#514300': '#FFEB9E',
+  '#626262': '#ACACAC',
+  '#707070': '#969696',
+  '#8A6D00': '#C79A00',
 };
 
 export function darkRgba({ r, g, b, a }: Rgba): Rgba {
@@ -167,8 +140,7 @@ export function darkRgba({ r, g, b, a }: Rgba): Rgba {
     if (mapped) return { r: mapped.r, g: mapped.g, b: mapped.b, a };
   }
   const [L, sourceC, H] = rgbToOklch(r, g, b);
-  // The light palette's greys are warm (a faint yellow cast); on black that
-  // warmth reads as brown, so they go fully neutral. Real tints keep their hue.
+  // Neutralise near-grey input colours in dark mode while preserving stronger tints.
   const hue = ((H * 180) / Math.PI + 360) % 360;
   const warmGreyBand = hue > 55 && hue < 115;
   const tint = warmGreyBand

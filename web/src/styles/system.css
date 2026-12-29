@@ -36,8 +36,8 @@ body {
 }
 
 ::selection {
-  background: var(--flag-saffron);
-  color: #15171C;
+  background: var(--yellow);
+  color: var(--on-yellow);
 }
 
 h1, h2, h3, h4, h5, h6 {
@@ -200,7 +200,9 @@ code, pre, kbd, samp {
 
 .inline-link:hover,
 .prose a:hover {
-  color: var(--saffron-ink);
+  color: var(--ink);
+  text-decoration-color: var(--yellow);
+  text-decoration-thickness: 3px;
 }
 
 /* A link that reads as a next step: label + arrow that moves on hover. */
@@ -376,25 +378,18 @@ code, pre, kbd, samp {
   gap: 6px;
 }
 
-.btn-primary {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--paper);
-}
-
-.btn-primary:hover {
-  background: var(--ink-2);
-  border-color: var(--ink-2);
-}
-
+.btn-primary,
 .btn-accent {
-  background: var(--flag-saffron);
-  border-color: var(--flag-saffron);
-  color: #15171C;
+  background: var(--yellow);
+  border-color: var(--on-yellow);
+  color: var(--on-yellow);
 }
 
+.btn-primary:hover,
 .btn-accent:hover {
-  background: #FFB25C;
+  background: var(--yellow-hover);
+  border-color: var(--on-yellow);
+  color: var(--on-yellow);
 }
 
 .btn-primary:active,
@@ -443,9 +438,9 @@ code, pre, kbd, samp {
 }
 
 .btn-rti:hover {
-  background: var(--flag-saffron);
+  background: var(--yellow);
   border-color: var(--ink);
-  color: #15171C;
+  color: var(--on-yellow);
 }
 
 .btn:disabled,
@@ -505,9 +500,9 @@ code, pre, kbd, samp {
 
 .badge-verified,
 .chip-verified {
-  --tone-fg: var(--flag-green-deep);
-  --tone-bg: var(--green-wash);
-  --tone-bd: var(--flag-green-deep);
+  --tone-fg: var(--paper);
+  --tone-bg: var(--ink);
+  --tone-bd: var(--ink);
   color: var(--tone-fg);
   background: var(--tone-bg);
   border: 1px solid var(--tone-bd);
@@ -556,9 +551,9 @@ code, pre, kbd, samp {
   --tone-bd: var(--red);
   color: var(--tone-fg);
   background: var(--tone-bg);
-  border: 1px solid var(--tone-bd);
+  border: 3px double var(--tone-bd);
   font-style: normal;
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .badge-missing,
@@ -785,8 +780,8 @@ textarea {
   align-items: stretch;
   border: 1.5px solid var(--line);
   border-radius: var(--r-tag);
-  background: #15171C;
-  color: #EFECE4;
+  background: #101010;
+  color: #F5F5F5;
   overflow: hidden;
 }
 
@@ -820,9 +815,9 @@ textarea {
   gap: 8px;
   padding: 0 18px;
   border: 0;
-  border-left: 1.5px solid #15171C;
-  background: var(--flag-saffron);
-  color: #15171C;
+  border-left: 1.5px solid #101010;
+  background: var(--yellow);
+  color: var(--on-yellow);
   font-family: var(--font-sans);
   font-size: 0.9375rem;
   font-weight: 650;
@@ -839,8 +834,8 @@ textarea {
   padding: 0 14px;
   border: 0;
   border-left: 1px solid rgba(255, 255, 255, 0.16);
-  background: #23262E;
-  color: #EFECE4;
+  background: #262626;
+  color: #F5F5F5;
   font-family: var(--font-sans);
   font-size: 0.875rem;
   font-weight: 600;
@@ -849,7 +844,7 @@ textarea {
 }
 
 .oneline-copy:hover {
-  background: #FFB25C;
+  background: var(--yellow-hover);
 }
 
 .oneline-copy[data-copied="true"] {
@@ -859,11 +854,11 @@ textarea {
 
 :root[data-theme="dark"] .oneline-copy[data-copied="true"] {
   background: var(--flag-green);
-  color: #08090C;
+  color: var(--on-yellow);
 }
 
 :root[data-theme="dark"] .oneline {
-  background: #050608;
+  background: #050505;
   border-color: var(--rule-strong);
 }
 
@@ -873,7 +868,7 @@ textarea {
   }
 
   .oneline-actions {
-    border-top: 1.5px solid #15171C;
+    border-top: 1.5px solid #101010;
   }
 
   .oneline-copy {

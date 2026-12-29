@@ -1217,7 +1217,7 @@
 .findings-calendar {
   margin: 14px 0 6px;
   padding: 14px 16px 10px;
-  border: 1px solid var(--x-cfcbc2, #cfcbc2);
+  border: 1px solid var(--rule);
   border-radius: var(--r-14);
   background: var(--paper);
   max-width: 460px;
@@ -1244,7 +1244,7 @@
   cursor: pointer;
 }
 .findings-calendar-nav:hover:not(:disabled) {
-  border-color: var(--x-cfcbc2, #cfcbc2);
+  border-color: var(--rule);
 }
 .findings-calendar-nav:disabled {
   opacity: 0.3;
@@ -1280,10 +1280,10 @@
   cursor: default;
   opacity: 0.55;
 }
-.findings-calendar-day.level-1 { background: color-mix(in srgb, var(--ep-verified-fg, #2f7d32) 12%, transparent); }
-.findings-calendar-day.level-2 { background: color-mix(in srgb, var(--ep-verified-fg, #2f7d32) 24%, transparent); }
-.findings-calendar-day.level-3 { background: color-mix(in srgb, var(--ep-verified-fg, #2f7d32) 38%, transparent); }
-.findings-calendar-day.level-4 { background: color-mix(in srgb, var(--ep-verified-fg, #2f7d32) 55%, transparent); }
+.findings-calendar-day.level-1 { background: color-mix(in srgb, var(--yellow) 12%, transparent); }
+.findings-calendar-day.level-2 { background: color-mix(in srgb, var(--yellow) 24%, transparent); }
+.findings-calendar-day.level-3 { background: color-mix(in srgb, var(--yellow) 38%, transparent); }
+.findings-calendar-day.level-4 { background: color-mix(in srgb, var(--yellow) 45%, transparent); }
 .findings-calendar-day:hover:not(:disabled) {
   border-color: var(--ink-3);
 }

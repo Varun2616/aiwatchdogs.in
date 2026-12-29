@@ -58,6 +58,7 @@ playwright-report/
 test-results/
 *.png
 !web/public/*.png
+!web/brand/*.png
 *.log
 
 # Deployment / Vercel local link metadata

@@ -20,6 +20,7 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import { OneLinePrompt } from '../components/OneLinePrompt';
 import { PublicLeaderboard } from '../components/PublicLeaderboard';
 import { resolveMediaUrl } from '../lib/media';
+import { CFL_LINKS } from '../lib/socials';
 import { FINDING_TAGS, getFindingDisplayTag } from '../lib/tags';
 import '../styles/home.css';
 import { Link } from '../router';
@@ -54,8 +55,8 @@ function formatCount(value: number | null | undefined): string {
 
 // Both layers use the same cached file. The dark theme preserves the original flag colours.
 const PARLIAMENT_ART = {
-  src: '/media/parliament.webp',
-  srcSet: '/media/parliament-small.webp 768w, /media/parliament.webp 1536w',
+  src: '/media/parliament-yellow.webp',
+  srcSet: '/media/parliament-yellow-small.webp 768w, /media/parliament-yellow.webp 1536w',
   sizes: '(max-width: 480px) 100vw, (max-width: 760px) 480px, (min-width: 1608px) 900px, 56vw',
   width: 1536,
   height: 1024,
@@ -864,7 +865,9 @@ export function HomePage({
         <div className="hp-hero-main">
           <p className="hp-hero-kicker">
             <Sunburst />
-            Citizen-powered AI audits
+            <Link to={CFL_LINKS.home} target="_blank" className="inline-link">
+              A Centre for Liberty project
+            </Link>
           </p>
           <h1 id="hp-hero-title" className="hp-hero-title">
             Auditing the government, <em>in the open.</em>

@@ -1,6 +1,5 @@
 import { Check, X } from 'lucide-react';
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { useTheme } from '../lib/theme';
 
 export const TOAST_DEFAULT_DURATION_MS = 5000;
 const TOAST_MIN_RESUME_MS = 1200;
@@ -27,7 +26,6 @@ type PushToast = (message: string, options?: ToastOptions) => void;
 const ToastContext = createContext<PushToast>(() => {});
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
-  const theme = useTheme();
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const timersRef = useRef<Map<number, ToastTimerState>>(new Map());
   const nextIdRef = useRef(1);
@@ -161,7 +159,6 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
           >
             <Check
               size={14}
-              color={theme === 'dark' ? '#138808' : '#5FD35A'}
               className="toast-icon"
               aria-hidden="true"
             />

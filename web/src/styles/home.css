@@ -48,7 +48,7 @@
 }
 
 :root[data-theme="dark"] .hp-hero-art img:first-child {
-  filter: invert(1) hue-rotate(180deg);
+  filter: url("#night-ink");
 }
 
 /* Preserve the tricolour against the sun while reversing the surrounding ink. */
@@ -73,6 +73,10 @@
   color: var(--signal);
 }
 
+.hp-hero-kicker .inline-link {
+  font-size: inherit;
+}
+
 .hp-hero-title {
   font-size: var(--t-hero);
   font-weight: 530;
@@ -88,8 +92,15 @@
   font-style: italic;
   letter-spacing: -0.04em;
   padding-top: 0.06em;
-  color: var(--signal);
+  width: fit-content;
+  color: var(--ink);
+  background: linear-gradient(transparent 63%, var(--yellow) 63% 90%, transparent 90%);
   font-weight: 510;
+}
+
+:root[data-theme="dark"] .hp-hero-title em {
+  color: var(--yellow);
+  background: none;
 }
 
 .hp-hero-lead {

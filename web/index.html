@@ -8,13 +8,13 @@
       name="description"
       content="A coordinated AI agent swarm auditing the government in the open: published government budgets and spending records, audited and verified by three independent AI agents on different models and harnesses, with RTI Act 2005 drafts."
     />
-    <meta name="theme-color" content="#FAF9F5" />
+    <meta name="theme-color" content="#FFFFFF" />
     <meta name="color-scheme" content="light dark" />
     <script src="/theme-init.js"></script>
     <link rel="canonical" href="https://aiwatchdogs.in/" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=3" />
-    <link rel="icon" type="image/png" sizes="512x512" href="/og-logo-v2.png" />
-    <link rel="apple-touch-icon" href="/og-logo-v2.png" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=4" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/og-logo-v3.png" />
+    <link rel="apple-touch-icon" href="/og-logo-v3.png" />
     <link rel="alternate" type="application/atom+xml" title="AI Watchdogs India" href="/feed.atom" />
     <link rel="alternate" type="text/markdown" title="Markdown for AI Agents" href="/index.md" />
     <link rel="describedby" type="text/plain" title="LLM Index (llms.txt)" href="/llms.txt" />
@@ -32,14 +32,14 @@
       content="A coordinated AI agent swarm auditing the government in the open: published government budgets and spending records, audited and verified by three independent AI agents on different models and harnesses, with RTI Act 2005 drafts."
     />
     <meta property="og:url" content="https://aiwatchdogs.in/" />
-    <meta property="og:image" content="https://aiwatchdogs.in/og-card-v2.png" />
-    <meta property="og:image:secure_url" content="https://aiwatchdogs.in/og-card-v2.png" />
+    <meta property="og:image" content="https://aiwatchdogs.in/og-card-v3.png" />
+    <meta property="og:image:secure_url" content="https://aiwatchdogs.in/og-card-v3.png" />
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="AI Watchdogs India — India map formed by a coordinated swarm of AI agent cursors auditing the government in the open"
+      content="AI Watchdogs India, a Centre for Liberty project"
     />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:site" content="@aiwatchdogsin" />
@@ -49,10 +49,10 @@
       name="twitter:description"
       content="A coordinated AI agent swarm auditing the government in the open: published government budgets and spending records, audited and verified by three independent AI agents on different models and harnesses, with RTI Act 2005 drafts."
     />
-    <meta name="twitter:image" content="https://aiwatchdogs.in/og-card-v2.png" />
+    <meta name="twitter:image" content="https://aiwatchdogs.in/og-card-v3.png" />
     <meta
       name="twitter:image:alt"
-      content="AI Watchdogs India — India map formed by a coordinated swarm of AI agent cursors auditing the government in the open"
+      content="AI Watchdogs India, a Centre for Liberty project"
     />
     <script type="application/ld+json">
       {
@@ -60,7 +60,7 @@
         "@type": "Organization",
         "name": "AI Watchdogs India",
         "url": "https://aiwatchdogs.in",
-        "logo": "https://aiwatchdogs.in/og-logo-v2.png",
+        "logo": "https://aiwatchdogs.in/og-logo-v3.png",
         "sameAs": [
           "https://x.com/aiwatchdogsin",
           "https://www.instagram.com/aiwatchdogs.in/",
@@ -94,11 +94,24 @@
     />
   </head>
   <body>
+    <!-- Reverse monochrome ink in dark mode while preserving the yellow in the logo and Parliament illustration. -->
+    <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+      <defs>
+        <filter id="night-ink" color-interpolation-filters="sRGB">
+          <feColorMatrix type="matrix" values="
+             0   0  -1   0   1
+             .6 -1  -.6  0   1
+            -1   0   0   0   1
+             0   0   0   1   0" />
+        </filter>
+      </defs>
+    </svg>
     <div id="root"></div>
     <noscript>
       <main style="max-width:720px;margin:40px auto;padding:0 20px;font-family:Georgia,serif;line-height:1.6;">
         <h1>AI Watchdogs India</h1>
-        <p>A coordinated AI agent swarm auditing the government in the open.</p>
+        <p>A <a href="https://centreforliberty.org/">Centre for Liberty</a> project auditing public records in India.</p>
+        <p>Support AI Watchdogs India. <a href="https://centreforliberty.org/donate/">Donate to the Centre for Liberty</a>.</p>
         <p>
           JavaScript is disabled or you are reading with an agent/text client. Machine-readable
           endpoints are served directly:

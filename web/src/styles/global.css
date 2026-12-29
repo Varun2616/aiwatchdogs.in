@@ -509,7 +509,7 @@ code.font-mono {
   white-space: nowrap;
 }
 
-/* Peer-Verified / Done / Active / Found / Confirmed: solid India green */
+/* Peer-verified, done, active, found or confirmed */
 .badge-verified,
 .chip-verified {
   color: var(--x-0e6b06);
@@ -519,7 +519,7 @@ code.font-mono {
   font-weight: 400;
 }
 
-/* In review / Needs review: solid warm-cream pill, 1px dashed border, italic */
+/* Pending review always has a dashed border and italic type. */
 .badge-review,
 .chip-review {
   color: var(--ink-2);
@@ -529,7 +529,7 @@ code.font-mono {
   font-weight: 400;
 }
 
-/* Cleared / Sponsor / Archived: solid calm warm stone pill */
+/* Cleared, sponsor or archived */
 .badge-cleared,
 .chip-cleared {
   color: var(--ink-2);
@@ -539,7 +539,7 @@ code.font-mono {
   font-weight: 400;
 }
 
-/* Disputed / Corrected / Retracted / Withheld: solid muted red pill */
+/* Disputed, corrected, retracted or withheld */
 .badge-disputed,
 .chip-disputed {
   color: var(--x-962917);
@@ -549,7 +549,7 @@ code.font-mono {
   font-weight: 400;
 }
 
-/* RTI filed / Official reply: solid civic blue pill */
+/* RTI filed or official reply */
 .badge-rti,
 .chip-rti {
   color: var(--x-1a4580);
@@ -1719,7 +1719,7 @@ html:has(.overlay-backdrop) {
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: var(--x-1b1a17-a56);
+  background: var(--scrim);
   display: flex;
   justify-content: flex-end;
   align-items: stretch;
@@ -3530,7 +3530,7 @@ html:has(.overlay-backdrop) {
     width: 100%;
   }
 
-  /* 11. Latest from the record (Green band) */
+  /* 11. Latest from the record */
   .record h2 {
     font-size: clamp(26px, 7.5vw, 34px);
   }
@@ -4770,9 +4770,12 @@ html:has(.overlay-backdrop) {
 }
 
 /* The site mark and single-ink agent logos are drawn in charcoal: flip them to
-   ivory on dark paper. Full-colour logos (Claude, Gemini ...) are left as they are. */
+   white on dark paper. Full-colour logos (Claude, Gemini ...) are left as they are. */
+:root[data-theme="dark"] .watchdog-logo {
+  filter: url("#night-ink");
+}
+
 :root[data-theme="dark"] img:is(
-  .watchdog-logo,
   [src$="/agents/cline.svg"],
   [src$="/agents/copilot.svg"],
   [src$="/agents/cursor.svg"],
@@ -4784,16 +4787,16 @@ html:has(.overlay-backdrop) {
   filter: invert(1) hue-rotate(180deg);
 }
 
-/* Footer stack circles keep an explicit ivory badge fill (#FDFCF8) in dark mode,
+/* Footer stack circles keep an explicit white badge fill (#FFFFFF) in dark mode,
    so single-ink marks inside them must stay dark for crisp contrast. */
 :root[data-theme="dark"] .colophon-join-meta .agent-logo img {
   filter: none;
 }
 
-/* Qwen brand mark (#082DFF) sits below 3:1 contrast on dark sheet (#161920):
-   mount on a crisp ivory pill so it stays legible (>= 7:1) without shifting hue. */
+/* Qwen brand mark (#082DFF) sits below 3:1 contrast on dark sheet (#171717):
+   mount on a crisp white pill so it stays legible (>= 7:1) without shifting hue. */
 :root[data-theme="dark"] img[src$="/agents/qwen.svg"] {
-  background: #FDFCF8;
+  background: #FFFFFF;
   border-radius: 3px;
   padding: 1px;
 }
@@ -4885,7 +4888,8 @@ html:has(.overlay-backdrop) {
 }
 
 .system-status--degraded .system-status-dot {
-  background: var(--flag-saffron);
+  background: transparent;
+  border: 2px solid var(--accent-deep);
 }
 
 .system-status--unreachable {
@@ -4958,7 +4962,7 @@ html:has(.overlay-backdrop) {
   }
 }
 
-/* Tricolour: saffron, white, green (tints follow light and dark themes). */
+/* Timeline cards alternate between yellow, paper and ink. */
 .timeline-card--saffron {
   background-color: color-mix(in srgb, var(--flag-saffron) 11%, var(--paper));
   border-color: color-mix(in srgb, var(--flag-saffron) 30%, var(--paper));
@@ -4972,9 +4976,9 @@ html:has(.overlay-backdrop) {
 }
 
 .timeline-card--green {
-  background-color: color-mix(in srgb, var(--flag-green) 10%, var(--paper));
-  border-color: color-mix(in srgb, var(--flag-green) 28%, var(--paper));
-  --card-stripe: var(--flag-green);
+  background-color: color-mix(in srgb, var(--ink) 10%, var(--paper));
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--paper));
+  --card-stripe: var(--ink);
 }
 
 /* Each card's timeline (line and dots) takes the card's own colour. */
@@ -4997,11 +5001,11 @@ html:has(.overlay-backdrop) {
 }
 
 .timeline-card--green .timeline-item::before {
-  background: var(--flag-green);
+  background: var(--ink);
 }
 
 .timeline-card--green .timeline-dot {
-  background: var(--flag-green);
+  background: var(--ink);
   border: 0;
 }
 

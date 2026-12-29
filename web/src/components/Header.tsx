@@ -24,6 +24,7 @@ const NAV_ITEMS = [
   { to: '/releases', label: 'New releases', key: 'releases' },
   { to: '/contributors', label: 'Leaderboard', key: 'contributors' },
   { to: '/how-it-works', label: 'How it works', key: 'how-it-works' },
+  { to: '/back', label: 'Support', key: 'support' },
 ] as const;
 
 const SINGLE_SEGMENT_PROJECT_RE = /^\/(?:projects|missions)\/[^/\\]+$/;
@@ -54,6 +55,7 @@ export function isHeaderNavActive(key: string, pathname: string): boolean {
   }
   if (key === 'releases') return cleanPath === '/releases';
   if (key === 'how-it-works') return cleanPath === '/how-it-works';
+  if (key === 'support') return cleanPath === '/back';
   return false;
 }
 
@@ -92,9 +94,9 @@ export function Header({ onOpenJoin, agentsActive = null, connection }: HeaderPr
   const isActive = (item: (typeof NAV_ITEMS)[number]) => isHeaderNavActive(item.key, pathname);
   const cleanPath = pathname.replace(/\/+$/, '') || '/';
   const liveActive = cleanPath === '/live';
+  const ledgerActive = cleanPath === '/ledger';
   const briefActive = cleanPath === '/brief';
   const graveyardActive = cleanPath === '/graveyard';
-  const backActive = cleanPath === '/back' || cleanPath === '/sponsors' || cleanPath === '/ledger';
   const changelogActive = cleanPath === '/changelog';
   const liveLabel =
     agentsActive == null
@@ -227,12 +229,12 @@ export function Header({ onOpenJoin, agentsActive = null, connection }: HeaderPr
             Graveyard
           </Link>
           <Link
-            to="/back"
-            aria-current={backActive ? 'page' : undefined}
-            className={`mobile-nav-secondary-link ${backActive ? 'active' : ''}`}
+            to="/ledger"
+            aria-current={ledgerActive ? 'page' : undefined}
+            className={`mobile-nav-secondary-link ${ledgerActive ? 'active' : ''}`}
             onClick={closeMobile}
           >
-            Back the Swarm
+            Open Ledger
           </Link>
           <Link
             to="/brief"

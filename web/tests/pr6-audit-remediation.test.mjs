@@ -497,9 +497,9 @@ test('VF-H07 & VF-H08: Dark-mode asset fixes, ProjectProgressWidget role="group"
 
 test('VF-H09, VF-H10, VF-H11: WCAG 2.1 AA contrast, CSS cascade order, and scoped P7-P10 mobile tables', () => {
   const tokens = parseCssThemeVars(readWeb('src/styles/tokens.css'));
-  // Dark .oneline-copy[data-copied="true"]: #08090C on --flag-green
+  // Dark .oneline-copy[data-copied="true"]: --on-yellow on --flag-green
   assert.ok(
-    contrastRatio('#08090C', tokens.dark['--flag-green']) >= 4.5,
+    contrastRatio(tokens.dark['--on-yellow'], tokens.dark['--flag-green']) >= 4.5,
     'Dark copied button contrast must be >= 4.5:1',
   );
   // Light --flag-green-deep on --paper & --sunk
