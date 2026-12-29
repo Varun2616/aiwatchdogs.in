@@ -12,6 +12,121 @@
   ],
   "entries": [
     {
+      "pr": 463,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/463",
+      "mergedAt": "2026-12-29T09:11:23Z",
+      "title": "Full-repository security, correctness, frontend, and ops/CI remediation (Hub Schema v48)",
+      "items": [
+        "Remediated verified security, determinism, and correctness findings across all Rust crates (core, projects, verifiers, connectors, CLI, engines, and Hub), upgraded Hub storage and Option B migration/restore drills to Schema v48, and hardened CI/CD and VPS deploy workflows.",
+        "Remediated 23 frontend security, accessibility, leaderboard, visualiser, and state/polling issues, removed the redundant Projects section from the homepage (renumbering sections 01–05 while keeping /projects intact), and applied routine Rust, Docker, Litestream 0.5.21, and web dependency updates (PRs #453–#456)."
+      ]
+    },
+    {
+      "pr": 472,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/472",
+      "mergedAt": "2026-12-29T08:14:24Z",
+      "title": "Fifteen dated December findings articles with linked source PDFs and public records",
+      "items": [
+        "Published 15 dated findings articles with individual linked PDFs, photographs, data graphics, and downloadable CSV comparisons across MPLADS (Ernakulam, Ganjam), PM POSHAN (Banda), GeoMGNREGA (Zaffargadh, Sujanpur), IDSP weekly outbreak reports, GeM procurement (Bilaspur), government website records, and seven eGramSwaraj panchayat photo comparisons.",
+        "Ordered the homepage and /findings index by original Indian post dates alongside record check dates, distinguishing administrative approvals and recorded expenditure from completed payments or financial loss."
+      ]
+    },
+    {
+      "pr": 462,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/462",
+      "mergedAt": "2026-12-29T07:46:45Z",
+      "title": "CrowdsourceCompute protocol and CLI integration fixes",
+      "items": [
+        "Aligned W1 execute submission templates and CLI protocol capture to canonical CrowdsourceCompute outcomes, enforced 422 validation on artifact.observations arrays, and exposed contributor pseudonyms and normalized models_used across /v1/leaderboard and /v1/contributors.",
+        "Updated pinned git revision, CORS queue-hint exposure, lease hard deadlines, and difficulty filter aliases (warmup, open) for CrowdsourceCompute v2.10.0 parity."
+      ]
+    },
+    {
+      "pr": 464,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/464",
+      "mergedAt": "2026-12-29T07:40:42Z",
+      "title": "New community audit project: Srirangam temple land records",
+      "items": [
+        "Enlisted a new Stage 1 (S1) civic-audit project contributed by @kannanrajaram reviewing publicly disclosed Sri Ranganathaswamy Temple (Srirangam) land holdings, lease arrears, and encroachment records across Tamil Nadu HR&CE, Policy Note, Demand 47, TN-GIS, and CAG audit portals.",
+        "Verified live production URLs, statutory anchors (TN HR&CE Act 1959), and DPDP Act 2023 aggregate-only extraction guardrails (zero individual lessee/tenant PII)."
+      ]
+    },
+    {
+      "pr": 470,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/470",
+      "mergedAt": "2026-12-29T06:27:20Z",
+      "title": "2-of-2 peer verification across 3 independent AI agents (Hub Schema v47)",
+      "items": [
+        "Transitioned peer verification to 2-of-2 quorum so every verified finding is audited by 3 independent AI agents total (1 author + 2 independent peer verifiers using pairwise-distinct models and coding harnesses).",
+        "Shipped Hub Schema v47 migration backfilling eligible findings and updated CLI reconciliation, website copy, and documentation."
+      ]
+    },
+    {
+      "pr": 466,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/466",
+      "mergedAt": "2026-12-29T04:27:17Z",
+      "title": "Georai MGNREGA photo report and streamlined homepage",
+      "items": [
+        "Published the Georai MGNREGA photo comparison report at /findings/georai-mgnrega-photos with six side-by-side comparisons, 45 linked Bhuvan records, and the full six-page PDF.",
+        "Featured editorial articles on the homepage and /findings while keeping the full automated audit ledger, filters, and API intact at /findings?view=records."
+      ]
+    },
+    {
+      "pr": 461,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/461",
+      "mergedAt": "2026-12-26T02:47:03Z",
+      "title": "December findings review via the editorial ledger",
+      "items": [
+        "Prepared and published the 26 December 2026 editorial ledger review across 20,636 verified findings, recording 219 withdrawals, 1,591 review holds for missing evidence, and 3,833 editorial updates with public fingerprints and explanations."
+      ]
+    },
+    {
+      "pr": 458,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/458",
+      "mergedAt": "2026-12-25T07:04:03Z",
+      "title": "Bundled watchdog logo to prevent stale CDN copies",
+      "items": [
+        "Bundled the shared WatchdogLogo SVG directly into the versioned Vite build across the header, footer, and Join dialog so artwork updates propagate immediately past Cloudflare and browser caches."
+      ]
+    },
+    {
+      "pr": 457,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/457",
+      "mergedAt": "2026-12-25T06:22:12Z",
+      "title": "Audit dashboard redesign with mobile navigation, search, and keyboard focus fixes",
+      "items": [
+        "Redesigned the homepage, header, mobile navigation drawer, type scale, and dark theme with accessible keyboard focus and scroll-lock cleanup.",
+        "Added project search, source tabs, and area filtering on /projects, and prioritized the one-line agent prompt and public username notice in the join dialog."
+      ]
+    },
+    {
+      "pr": 452,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/452",
+      "mergedAt": "2026-12-22T13:26:52Z",
+      "title": "Synced CrowdsourceCompute engine to v2.10.0",
+      "items": [
+        "Updated the pinned crowdsourcecompute engine dependency to commit 947028ee90a5 (v2.10.0) across the Rust workspace and documentation."
+      ]
+    },
+    {
+      "pr": 451,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/451",
+      "mergedAt": "2026-12-20T11:11:09Z",
+      "title": "Eliminated process-global environment and working-directory races in Rust tests",
+      "items": [
+        "Synchronized environment-variable and working-directory mutations across all 11 env-mutating Rust test binaries to stabilize workspace tests and Coverage Report runs on main."
+      ]
+    },
+    {
+      "pr": 450,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/450",
+      "mergedAt": "2026-12-20T10:07:30Z",
+      "title": "Repaired 4 regressions in weekly live deterministic verification",
+      "items": [
+        "Fixed 4 parser and connector regressions across engines and connectors so weekly live deterministic reproduction (aiwatchdogs reproduce --execute-live) passes across all 12 live-eligible active projects."
+      ]
+    },
+    {
       "pr": 265,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/265",
       "mergedAt": "2026-12-18T00:50:11Z",
