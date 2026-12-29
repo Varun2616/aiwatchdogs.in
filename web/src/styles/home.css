@@ -492,8 +492,11 @@
   }
 }
 
+/* The list shows in full here, so lift the scrolling card's height cap (global.css, 960px and
+   below): with visible overflow the extra items would run over the links underneath. */
 .hp-open .timeline-card .timeline {
   flex: none;
+  max-height: none;
   overflow: visible;
   padding: 0;
 }

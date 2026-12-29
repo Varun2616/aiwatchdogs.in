@@ -304,3 +304,11 @@ test('Home links to audit records and shows only the latest public record for ea
   assert.match(html, /title="Sample demonstration data [^"]*"/);
   assert.doesNotMatch(html, /Older version|Pending record|Hidden record|Prior public copy|Editorial hold|Withheld entry|Editorial quarantine/);
 });
+
+test('Home changelog list shows in full on phones instead of running over the links below it', () => {
+  const rule = readCss('src/styles/home.css').match(/\.hp-open \.timeline-card \.timeline \{([^}]*)\}/);
+  assert.ok(rule, 'home.css styles the homepage changelog list');
+  assert.match(rule[1], /overflow:\s*visible/);
+  // global.css caps .timeline-card .timeline at 300px on small screens.
+  assert.match(rule[1], /max-height:\s*none/);
+});
