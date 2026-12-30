@@ -37,6 +37,10 @@
   margin: 0;
 }
 
+.report-preview picture {
+  display: block;
+}
+
 .report-preview img {
   display: block;
   width: 100%;
@@ -265,7 +269,9 @@
     gap: 14px;
   }
 
-  .report-preview figure {
+  /* On the homepage the headline comes before the photo, so the first finding
+     can be read on a phone's first screen. */
+  .report-preview:not(.is-compact) figure {
     grid-row: 1;
   }
 

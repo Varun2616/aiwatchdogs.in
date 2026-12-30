@@ -21,7 +21,6 @@ import type { MouseEvent } from 'react';
 import '../styles/finding-badges.css';
 import { AgentBadge, isKnownAgent, ProviderModelBadge } from './AgentLogos';
 import { normalizeHandle } from './GitHubAvatar';
-import { VoteButtons } from './VoteButtons';
 import { api } from '../api/client';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { getEditorialStatusTag, getFindingDisplayTag, getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
@@ -69,6 +68,7 @@ import {
   formatWalkbackMechanism,
   isOfficialGovUrl,
   resolveCitationHref,
+  isClearedStatus,
   isVerifiedStatus,
   publishedSchemeExposure,
   resolveFindingDrawerMetric,
@@ -160,6 +160,12 @@ function isCentralRtiPortalUrl(rawUrl?: string | null): boolean {
   } catch {
     return false;
   }
+}
+
+// Long SHA-256 digests in agent-written summaries are unreadable on a phone; keep the first
+// eight characters so the value can still be matched against the provenance section below.
+function shortenHashes(text: string): string {
+  return text.replace(/\b[0-9a-f]{64}\b/gi, (hash) => `${hash.slice(0, 8)}…`);
 }
 
 export function resolveRtiJurisdictionKind(
@@ -483,6 +489,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
     0;
   const methodMeta = finding ? METHODOLOGY_DESCRIPTIONS[finding.methodology_code] : null;
   const isQuarantined = Boolean(finding?.quarantined || finding?.status === 'quarantined');
+  // RTI drafts, severity and the check count only make sense for some states: a cleared
+  // record has nothing to request, and an unverified lead must not read as an accusation.
+  const isVerifiedFinding = isVerifiedStatus(finding?.status);
+  const isClearedFinding = isClearedStatus(finding?.status);
+  const canDraftRti = isVerifiedFinding && !isQuarantined;
   const hasEditorialNotice = Boolean(
     finding &&
       (finding.has_corrections ||
@@ -836,17 +847,6 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
             {showSeparateRecordTitle && (
               <p className="drawer-record-title">Record title: {finding?.title}</p>
             )}
-            {!loading && finding && (
-              <div className="drawer-votes">
-                <span className="drawer-votes-label">Was this finding useful?</span>
-                <VoteButtons
-                  findingId={finding.id}
-                  upvotes={finding.upvotes}
-                  downvotes={finding.downvotes}
-                  disabled={Boolean(finding.quarantined || finding.status === 'quarantined')}
-                />
-              </div>
-            )}
           </div>
 
           {loading && (
@@ -1014,16 +1014,24 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         </div>
                       </div>
                       <div>
-                        <div className="kicker" style={{ fontSize: 10.5 }}>Severity / Quorum</div>
-                        <div className="font-mono tabular" style={{ fontSize: 14, marginTop: 3 }}>
-                          <span className={`sev-${finding.severity}`}>{finding.severity.toUpperCase()}</span>
-                          {', '}
-                          {isCorrectedPendingQuorum ? (
+                        <div className="kicker" style={{ fontSize: 10.5 }}>{isVerifiedFinding ? 'Severity · Checks' : 'Checks'}</div>
+                        <div className="tabular" style={{ fontSize: 14, marginTop: 3 }}>
+                          {isClearedFinding ? (
+                            <span>Checked, nothing flagged</span>
+                          ) : isCorrectedPendingQuorum ? (
                             <span>
-                              Editorially corrected · <strong>{confirmCount}/{requiredQuorum}</strong> peer re-checks
+                              Editorially corrected · <strong>{confirmCount} of {requiredQuorum}</strong> re-checks done
                             </span>
                           ) : (
-                            <strong>{confirmCount}/{requiredQuorum}</strong>
+                            <span>
+                              {isVerifiedFinding && (
+                                <>
+                                  <span className={`sev-${finding.severity}`}>{finding.severity.toUpperCase()}</span>
+                                  {' · '}
+                                </>
+                              )}
+                              <strong>{Math.min(confirmCount, requiredQuorum)} of {requiredQuorum}</strong> done
+                            </span>
                           )}
                         </div>
                       </div>
@@ -1043,7 +1051,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                   <div className="card card-pad">
                     <div className="section-kicker">Factual Public-Record Summary</div>
                     <p style={{ margin: '6px 0 10px', fontSize: 14.5, lineHeight: 1.6, color: 'var(--ink-2)' }}>
-                      {finding.summary}
+                      {shortenHashes(finding.summary)}
                     </p>
                     {finding.editorial_interpretation && (
                       <div
@@ -2998,7 +3006,8 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                     )}
                   </div>
 
-                  {/* 1-Click RTI Act 2005 Sec 6(1) Draft Generator & Viewer */}
+                  {/* 1-Click RTI Act 2005 Sec 6(1) Draft Generator & Viewer, verified findings only */}
+                  {canDraftRti ? (
                   <div id="drawer-rti-section" className="card card-pad" style={{ borderColor: 'var(--ep-rti-bd)' }}>
                     <div
                       style={{
@@ -3284,6 +3293,17 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       </div>
                     )}
                   </div>
+                  ) : (
+                    <p className="drawer-rti-unavailable">
+                      {isClearedFinding
+                        ? 'This record was checked and nothing was flagged, so there is no RTI request to draft.'
+                        : isQuarantined
+                          ? 'RTI drafts are withheld while this record is under review.'
+                          : rtiHold === 'disputed'
+                            ? 'This finding is disputed, so there is no RTI draft until the dispute is settled.'
+                          : `An RTI draft becomes available once ${requiredQuorum} independent checks agree. ${Math.min(confirmCount, requiredQuorum)} of ${requiredQuorum} are done.`}
+                    </p>
+                  )}
                 </>
               )}
 
@@ -3307,7 +3327,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
               {copiedKey === 'share' ? <Check size={15} aria-hidden="true" /> : <Share2 size={15} aria-hidden="true" />}
               <span>{copiedKey === 'share' ? 'Link copied' : 'Share dossier'}</span>
             </button>
-            {!isQuarantined && !isRtiOnEditorialHold && (
+            {canDraftRti && !isRtiOnEditorialHold && (
               hasRtiDraftBody ? (
                 <button
                   type="button"

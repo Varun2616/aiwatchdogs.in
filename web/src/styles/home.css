@@ -516,14 +516,16 @@
     min-height: 46px;
   }
 
+  /* Scaled, not cropped, so the watchdog on the steps and the dark-theme flag
+     overlay stay in place while the first finding moves up the screen. */
   .hp-hero-art {
     position: relative;
-    width: min(100%, 480px);
-    margin: 16px 0 0 auto;
+    width: min(66%, 340px);
+    margin: 8px 0 0 auto;
   }
 
   .hp-news {
-    padding-top: 26px;
+    padding-top: 16px;
   }
 
   .hp-news-head {

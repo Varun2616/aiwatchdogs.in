@@ -131,6 +131,8 @@ test('Support offers one donation destination at the Centre for Liberty', () => 
   assert.match(donate.attrs.rel, /noopener/);
   assert.match(nodeText(page).replace(/\s+/g, ' '), /include your name \(or email\) and “AI Watchdogs” in the transfer reference/);
   assert.ok(findOne(page, (el) => el.tag === 'img' && el.attrs.src === '/cfl-donate.png'));
+  assert.match(nodeText(page), /Scan to donate from your phone/);
+  assert.match(fs.readFileSync(new URL('../src/styles/pages.css', import.meta.url), 'utf8'), /@media[^{]*max-width: 760px[\s\S]*\.support-qr \{\s*display: none;/);
   assert.ok(!link('/back#pledge'));
   assert.match(nodeText(page), /Editorial independence:/);
   assert.doesNotMatch(html, /<details/);

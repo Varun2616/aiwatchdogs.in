@@ -1,11 +1,12 @@
 import { ArrowRight, FileText } from 'lucide-react';
-import { reportDate, reportFile, type Report } from '../lib/reports';
+import { reportCardImage, reportDate, reportFile, type Report } from '../lib/reports';
 import { Link } from '../router';
 import '../styles/reports.css';
 
 export function ReportPreview({ report, compact = false }: { report: Report; compact?: boolean }) {
   const to = `/findings/${report.slug}`;
   const Heading = compact ? 'h3' : 'h2';
+  const cardImage = reportCardImage(report.cover);
   return (
     <article className={compact ? 'report-preview is-compact' : 'report-preview'}>
       <div>
@@ -24,7 +25,10 @@ export function ReportPreview({ report, compact = false }: { report: Report; com
       </div>
       <figure>
         <Link to={to} tabIndex={-1}>
-          <img loading={compact ? undefined : 'lazy'} src={reportFile(report, report.cover)} alt={report.alt} width="700" height="467" />
+          <picture>
+            {cardImage && <source type="image/webp" srcSet={reportFile(report, cardImage)} />}
+            <img loading={compact ? undefined : 'lazy'} src={reportFile(report, report.cover)} alt={report.alt} width="700" height="467" />
+          </picture>
         </Link>
         <figcaption>{report.credit}</figcaption>
       </figure>

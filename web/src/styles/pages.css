@@ -253,6 +253,22 @@
   white-space: normal;
 }
 
+.support-qr {
+  margin: 0;
+  text-align: center;
+}
+
+.support-qr img {
+  display: block;
+}
+
+.support-qr figcaption {
+  margin-top: 8px;
+  max-width: 185px;
+  color: var(--ink-3);
+  font-size: 0.875rem;
+}
+
 .support-reference {
   margin: 16px 0 0;
   max-width: 52ch;
@@ -702,6 +718,10 @@ a.pulse-entity:hover {
   .support-hero .btn {
     width: 100%;
     justify-content: center;
+  }
+
+  .support-qr {
+    display: none;
   }
 
   .how {

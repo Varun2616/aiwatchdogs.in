@@ -686,8 +686,9 @@ test('RTI drawer withholds filing actions on a draft or finding hold and keeps a
           if (holdKind === 'editorial') {
             assert.match(text, /Editorial Hold:/);
           } else {
-            assert.match(text, /Peer Dispute Hold:/);
-            assert.doesNotMatch(text, /Editorial Hold:/);
+            // A disputed finding is not verified, so the panel offers no draft at all.
+            assert.match(text, /This finding is disputed, so there is no RTI draft/);
+            assert.doesNotMatch(text, /Editorial Hold:|Generate RTI Act 2005 Draft/);
           }
           assert.doesNotMatch(text, /Filing Guide|rtionline\.gov\.in|Refresh Draft|Copy Text|Download \.txt/);
           if (draftStatus === 'quarantined') assert.doesNotMatch(text, /Records request fixture/);
@@ -696,6 +697,50 @@ test('RTI drawer withholds filing actions on a draft or finding hold and keeps a
           assert.match(text, /Filing Guide/);
           assert.match(text, /Copy Text/);
           assert.match(text, /Download \.txt/);
+        }
+      } finally {
+        await mounted.cleanup();
+      }
+    }
+  } finally {
+    api.getFindingDetail = originalDetail;
+    api.recordFindingView = originalView;
+  }
+});
+
+test('Finding panel shows RTI drafts and severity only on verified findings, with no votes', async () => {
+  const originalDetail = api.getFindingDetail;
+  const originalView = api.recordFindingView;
+  const { normalizeFinding } = mods['src/api/client.ts'];
+  api.recordFindingView = async () => {};
+  const hash = 'd4a0846bbe9179f7e1c9df7e7cf275785c9a99ef1b1e573fa3104a4c9a170383';
+  try {
+    for (const [status, confirms] of [['cleared', 0], ['peer_review', 1], ['verified', 2]]) {
+      const finding = normalizeFinding({
+        id: 'f-panel', status, severity: 'low', title: 'Public record', confirm_count: confirms, required_quorum: 2,
+        summary: `Verified primary-source SHA-256 (${hash}) and ran the check.`,
+      });
+      api.getFindingDetail = async () => finding;
+      const mounted = await mountDom(() => wrapProviders(React.createElement(FindingDrawer, {
+        findingId: 'f-panel', onClose: () => {},
+      })));
+      try {
+        await mounted.act(async () => { await flushMicrotasks(6); });
+        const text = mounted.container.textContent || '';
+        assert.doesNotMatch(text, /Was this finding useful\?|Severity \/ Quorum/);
+        assert.doesNotMatch(text, new RegExp(hash));
+        assert.match(text, /d4a0846b…/);
+        if (status === 'cleared') {
+          assert.match(text, /Checked, nothing flagged/);
+          assert.match(text, /nothing was flagged, so there is no RTI request to draft/);
+          assert.doesNotMatch(text, /Generate RTI Act 2005 Draft|RTI draft$|LOW/);
+        } else if (status === 'peer_review') {
+          assert.match(text, /1 of 2 done/);
+          assert.match(text, /An RTI draft becomes available once 2 independent checks agree/);
+          assert.doesNotMatch(text, /Generate RTI Act 2005 Draft|LOW/);
+        } else {
+          assert.match(text, /LOW · 2 of 2 done/);
+          assert.match(text, /Generate RTI Act 2005 Draft/);
         }
       } finally {
         await mounted.cleanup();

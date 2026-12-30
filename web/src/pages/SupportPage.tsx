@@ -24,7 +24,11 @@ export function SupportPage() {
             The Centre for Liberty receives and reports donations.
           </p>
         </div>
-        <img src="/cfl-donate.png" width="185" height="185" alt="Scan to open the Centre for Liberty donation page" />
+        {/* A QR code helps someone reading on a computer donate from their phone; on a phone the button above does the same job. */}
+        <figure className="support-qr">
+          <img src="/cfl-donate.png" width="185" height="185" alt="Scan to open the Centre for Liberty donation page" />
+          <figcaption>Scan to donate from your phone</figcaption>
+        </figure>
       </header>
       <div className="support-independence">
         <div className="card card-pad-sm" style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>

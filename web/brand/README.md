@@ -10,7 +10,7 @@ Use black ink (`#101010`) on white in the light theme and white on near-black (`
 | --- | --- |
 | ![Homepage with black text and a yellow sun behind Parliament](home-light.webp) | ![Homepage with white text and the yellow accent preserved](home-dark.webp) |
 
-The [mobile Support page](support-mobile.webp) has one donation destination. Both the button and QR code open the [Centre for Liberty donation page](https://centreforliberty.org/donate/). If the URL changes, update the website link, QR code, header, support card and caption together.
+The [mobile Support page](support-mobile.webp) has one donation destination. Both the button and QR code open the [Centre for Liberty donation page](https://centreforliberty.org/donate/). The QR code shows on computers only, since a phone cannot scan its own screen. If the URL changes, update the website link, QR code, header, support card and caption together.
 
 ## Artwork for X
 
