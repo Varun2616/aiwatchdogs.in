@@ -1197,12 +1197,12 @@ pub async fn render_graveyard_md(desk: &DeskService, base_url: &str) -> Result<S
         .cloned()
         .unwrap_or_default();
     let mut out = frontmatter(
-        "The Graveyard — AI Watchdogs India",
+        "Withdrawn and Disputed Findings — AI Watchdogs India",
         &format!("{origin}/graveyard"),
         &format!("{origin}/graveyard.md"),
         &origin,
     );
-    out.push_str("# The Graveyard — Retracted, Disputed & Withdrawn Leads\n\n| ID | Cause | Project | Title |\n| --- | --- | --- | --- |\n");
+    out.push_str("# Withdrawn and Disputed Findings\n\n| ID | Cause | Project | Title |\n| --- | --- | --- | --- |\n");
     for e in &entries {
         let fid = e.get("id").and_then(Value::as_str).unwrap_or("");
         out.push_str(&format!(

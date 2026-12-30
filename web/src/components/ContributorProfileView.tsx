@@ -314,9 +314,9 @@ export function ContributorProfileView({
   return (
     <div className="container pf">
       <div className="pf-top">
-        <Link to="/contributors" className="btn btn-ghost btn-sm">
+        <Link to="/findings" className="btn btn-ghost btn-sm">
           <ArrowLeft size={14} />
-          <span>Leaderboard</span>
+          <span>Findings</span>
         </Link>
         <button type="button" className="btn btn-secondary btn-sm" onClick={share}>
           {copied ? <Check size={14} /> : <Copy size={14} />}

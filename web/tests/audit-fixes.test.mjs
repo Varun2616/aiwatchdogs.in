@@ -16,7 +16,6 @@ const mods = await loadWebModules([
   'src/router.tsx',
   'src/components/AgentView.tsx',
   'src/components/Toast.tsx',
-  'src/components/PublicLeaderboard.tsx',
   'src/components/Footer.tsx',
   'src/pages/BriefPage.tsx',
 ]);
@@ -25,7 +24,6 @@ const utilsMod = mods['src/utils.ts'];
 const { RouterProvider } = mods['src/router.tsx'];
 const { AgentViewProvider } = mods['src/components/AgentView.tsx'];
 const { ToastProvider } = mods['src/components/Toast.tsx'];
-const lbMod = mods['src/components/PublicLeaderboard.tsx'];
 const { Footer } = mods['src/components/Footer.tsx'];
 const { BriefPage } = mods['src/pages/BriefPage.tsx'];
 
@@ -65,43 +63,6 @@ test('isOfficialGovUrl accepts P11-P21 official CDN and agency domains and rejec
   for (const url of invalid) {
     assert.equal(utilsMod.isOfficialGovUrl(url), false, `Expected non-official host: ${url}`);
   }
-});
-
-test('PublicLeaderboard resolveDefaultSelection never lands on an empty Points · This hour state and renders real rows cleanly', () => {
-  // Active swarm contributors doing Stage 1/2 checks (checks_1h > 0, score_1h === 0)
-  const checksOnly = [
-    { handle: 'ahaan-civic', score: 0, score_1h: 0, checks_1h: 25, checks_total: 25 },
-    { handle: 'varun2616', score: 357295, score_1h: 0, checks_1h: 1, checks_total: 14065 },
-  ];
-  const selChecks = lbMod.resolveDefaultSelection(checksOnly, 'points');
-  assert.deepEqual(selChecks, { metric: 'checks', windowMode: '1h', resolvedHour: true });
-
-  // Contributors with settled points in the last hour -> Points · This hour
-  const withHourPts = [
-    { handle: 'kheersagarpatel', score: 120300, score_1h: 40, checks_1h: 2, checks_total: 8008 },
-  ];
-  const selPts = lbMod.resolveDefaultSelection(withHourPts, 'points');
-  assert.deepEqual(selPts, { metric: 'points', windowMode: '1h', resolvedHour: true });
-
-  // Quiet hour (0 points, 0 checks in 1h) -> Points · All time
-  const quietHour = [
-    { handle: 'varun2616', score: 357295, score_1h: 0, checks_1h: 0, checks_total: 14065 },
-  ];
-  const selAll = lbMod.resolveDefaultSelection(quietHour, 'points');
-  assert.deepEqual(selAll, { metric: 'points', windowMode: 'all', resolvedHour: false });
-
-  // Real React 19 rendered output for PublicLeaderboard
-  const html = renderHtml(
-    wrapProviders(
-      React.createElement(lbMod.PublicLeaderboard, {
-        contributors: checksOnly,
-        joinPrompt: 'Join swarm',
-      }),
-    ),
-  );
-  assert.match(html, /ahaan-civic/);
-  assert.match(html, /varun2616/);
-  assertRenderedA11y(html, 'PublicLeaderboard checksOnly');
 });
 
 test('Rendered Footer and BriefPage omit dead /mcp links, and dead files remain removed', () => {

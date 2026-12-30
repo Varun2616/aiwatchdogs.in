@@ -972,7 +972,7 @@ async fn graveyard_atom(
                     &entries,
                     &base_c,
                     "/graveyard.atom",
-                    "AI Watchdogs India: the graveyard",
+                    "AI Watchdogs India: withdrawn and disputed findings",
                     "/graveyard",
                 )))
             }
@@ -4875,6 +4875,16 @@ async fn serve_static_file_with_range(
     Some((StatusCode::OK, h, stream_file_range(file, total_len)).into_response())
 }
 
+/// Where a retired public page now leads. Keep in step with `RETIRED_ROUTES` in `web/src/App.tsx`.
+fn retired_page_target(norm_path: &str) -> Option<&'static str> {
+    match norm_path {
+        "live" => Some("/"),
+        "contributors" | "leaderboard" => Some("/how-it-works"),
+        "ledger" | "sponsors" => Some("/back"),
+        _ => None,
+    }
+}
+
 /// Return `true` iff `norm_path` (without leading/trailing slashes) matches a known React SPA route
 /// declared in `web/src/App.tsx`. Unknown paths still serve `index.html` for browser UX, but with
 /// HTTP 404 Not Found instead of 200 OK (M-N12 / L-N10 / C-L12).
@@ -5276,6 +5286,12 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
                 return resp;
             }
         }
+    }
+
+    // Retired public pages: send browsers to the closest live page. Runs after the Markdown
+    // handling above so agents can still read `/leaderboard.md`, `/live.md` and similar twins.
+    if let Some(target) = retired_page_target(norm_path) {
+        return Redirect::temporary(target).into_response();
     }
 
     // Direct static files inside `web/dist` (with RFC 9110 Range / 206 streaming support for MP4 & media)
@@ -6323,6 +6339,50 @@ mod tests {
         )
         .await;
         assert_eq!(st_nested, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn retired_pages_redirect_browsers_but_keep_markdown_for_agents() {
+        let tmp = TempDir::new().expect("tmp");
+        let dist = tmp.path().join("web_dist");
+        std::fs::create_dir_all(&dist).expect("mkdir");
+        std::fs::write(
+            dist.join("index.html"),
+            "<!doctype html><html><head><title>App</title></head><body></body></html>",
+        )
+        .expect("write");
+        let (app, _) = make_unit_hub(&tmp, None, Some(dist), false).await;
+        let get = |uri: &str, accept: &str| {
+            Request::builder()
+                .uri(uri)
+                .header(header::ACCEPT, accept)
+                .body(Body::empty())
+                .expect("req")
+        };
+
+        for (path, target) in [
+            ("/live", "/"),
+            ("/leaderboard", "/how-it-works"),
+            ("/contributors", "/how-it-works"),
+            ("/ledger", "/back"),
+            ("/sponsors", "/back"),
+        ] {
+            let (status, headers, _) = oneshot_req(&app, get(path, "text/html")).await;
+            assert_eq!(status, StatusCode::TEMPORARY_REDIRECT, "{path}");
+            assert_eq!(header_str(&headers, "location"), Some(target), "{path}");
+            let (status, _, _) = oneshot_req(&app, get(target, "text/html")).await;
+            assert_eq!(status, StatusCode::OK, "{target}");
+        }
+
+        for (uri, accept) in [
+            ("/leaderboard", "text/markdown"),
+            ("/leaderboard.md", "*/*"),
+        ] {
+            let (status, _, _) = oneshot_req(&app, get(uri, accept)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+        let (status, _, _) = oneshot_req(&app, get("/a/nobody", "text/markdown")).await;
+        assert_ne!(status, StatusCode::TEMPORARY_REDIRECT);
     }
 
     #[tokio::test]

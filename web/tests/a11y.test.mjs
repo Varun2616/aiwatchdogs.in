@@ -22,18 +22,14 @@ const mods = await loadWebModules([
   'src/utils.ts',
   'src/api/client.ts',
   'src/components/Header.tsx',
-  'src/components/LiveAgentStrip.tsx',
   'src/components/Toast.tsx',
   'src/components/VoteButtons.tsx',
-  'src/components/LiveSwarmViewer.tsx',
-  'src/components/JoinModal.tsx',
   'src/components/Footer.tsx',
-  'src/components/PublicLeaderboard.tsx',
   'src/components/AgentView.tsx',
   'src/components/FindingCard.tsx',
   'src/components/FindingDrawer.tsx',
   'src/pages/FindingsPage.tsx',
-  'src/pages/TreasurySponsorsPage.tsx',
+  'src/pages/SupportPage.tsx',
   'src/pages/BriefPage.tsx',
   'src/App.tsx',
 ]);
@@ -42,13 +38,9 @@ const { RouterProvider } = mods['src/router.tsx'];
 const { SLUG_PROJECT_CODES } = mods['src/utils.ts'];
 const { api } = mods['src/api/client.ts'];
 const { Header } = mods['src/components/Header.tsx'];
-const { LiveAgentStrip } = mods['src/components/LiveAgentStrip.tsx'];
 const { ToastProvider, useToast, TOAST_DEFAULT_DURATION_MS } = mods['src/components/Toast.tsx'];
 const { VoteButtons } = mods['src/components/VoteButtons.tsx'];
-const { LiveSwarmViewer } = mods['src/components/LiveSwarmViewer.tsx'];
-const { JoinModal } = mods['src/components/JoinModal.tsx'];
 const { Footer } = mods['src/components/Footer.tsx'];
-const { PublicLeaderboard } = mods['src/components/PublicLeaderboard.tsx'];
 const { AgentViewProvider } = mods['src/components/AgentView.tsx'];
 
 function wrapProviders(child) {
@@ -62,82 +54,6 @@ function wrapProviders(child) {
     ),
   );
 }
-
-test('A11y (live DOM): LiveSwarmViewer roster tablist renders valid ARIA tabs, aria-controls, and switches tabpanel aria-labelledby dynamically', async () => {
-  const nowIso = new Date().toISOString();
-  const activeNodes = Array.from({ length: 18 }, (_, i) => ({
-    handle: `auditor${i + 1}`,
-    display_name: `Auditor ${i + 1}`,
-    state: i < 10 ? 'working' : 'recent',
-    coding_agent: 'claude-code',
-    coding_agent_model: 'claude-sonnet-4-6',
-    github_verified: true,
-    last_seen_at: nowIso,
-    tasks_completed: 12 - (i % 5),
-    score: 120 + i,
-  }));
-
-  const mounted = await mountDom(() =>
-    wrapProviders(
-      React.createElement(LiveSwarmViewer, {
-        snapshot: {
-          generated_at: nowIso,
-          working_now: 10,
-          active_leases_count: 10,
-          total_agents: 25,
-          live_window_seconds: 120,
-          active_nodes: activeNodes,
-          recent_joins: [],
-          live_whispers: [],
-          progress: {
-            tasks_total: 100,
-            tasks_completed: 25,
-            tasks_in_progress: 10,
-            findings_verified: 4,
-            findings_in_review: 2,
-          },
-        },
-        onOpenJoin: () => {},
-      }),
-    ),
-  );
-  try {
-    const moreBtn = mounted.container.querySelector('.lsv-more-pill');
-    assert.ok(moreBtn, 'Expected overflow roster toggle button .lsv-more-pill');
-    assert.equal(moreBtn.getAttribute('aria-expanded'), 'false');
-
-    await mounted.act(() => {
-      moreBtn.click();
-    });
-
-    assert.equal(moreBtn.getAttribute('aria-expanded'), 'true');
-    const html = mounted.container.innerHTML;
-    const tree = assertRenderedA11y(html, 'LiveSwarmViewer roster open');
-    const tablist = findOne(tree, (el) => el.attrs.role === 'tablist');
-    assert.ok(tablist, 'Expected rendered role="tablist"');
-    const tabs = findAll(tablist, (el) => el.attrs.role === 'tab');
-    assert.equal(tabs.length, 4, 'Expected 4 roster filter tabs');
-    for (const tab of tabs) {
-      assert.equal(tab.attrs['aria-controls'], 'lsv-roster-tabpanel');
-      assert.match(tab.attrs.id || '', /^lsv-roster-tab-/);
-    }
-    const panel = mounted.container.querySelector('#lsv-roster-tabpanel');
-    assert.ok(panel, 'Expected #lsv-roster-tabpanel');
-    assert.equal(panel.getAttribute('role'), 'tabpanel');
-    assert.equal(panel.getAttribute('aria-labelledby'), 'lsv-roster-tab-all');
-
-    // Click the "Working" tab and verify aria-selected + aria-labelledby update dynamically
-    const workingTab = mounted.container.querySelector('#lsv-roster-tab-working');
-    assert.ok(workingTab);
-    await mounted.act(() => {
-      workingTab.click();
-    });
-    assert.equal(workingTab.getAttribute('aria-selected'), 'true');
-    assert.equal(panel.getAttribute('aria-labelledby'), 'lsv-roster-tab-working');
-  } finally {
-    await mounted.cleanup();
-  }
-});
 
 test('A11y (B-A11Y-2 live DOM): Header mobile menu wires aria-controls, hidden/inert, focus trap, and Escape focus return', async () => {
   const mounted = await mountDom(() =>
@@ -191,67 +107,6 @@ test('A11y (B-A11Y-2 live DOM): Header mobile menu wires aria-controls, hidden/i
     assert.equal(drawer.hidden, true);
     assert.equal(drawer.inert, true);
     assert.equal(mounted.document.activeElement, toggleBtn, 'Focus must return to toggle button on Escape');
-  } finally {
-    await mounted.cleanup();
-  }
-});
-
-test('A11y (B-A11Y-5 live DOM): LiveAgentStrip popover links aria-controls, moves initial focus in, traps Tab, and restores focus on Escape', async () => {
-  const mounted = await mountDom(() =>
-    wrapProviders(
-      React.createElement(LiveAgentStrip, {
-        workingNow: 3,
-        totalAgents: 12,
-        onOpenJoin: () => {},
-      }),
-    ),
-  );
-  try {
-    const infoBtn = mounted.container.querySelector('.lsv-strip-info-btn');
-    assert.ok(infoBtn, 'Expected .lsv-strip-info-btn');
-    assert.equal(infoBtn.getAttribute('aria-controls'), 'lsv-strip-popover');
-    assert.equal(infoBtn.getAttribute('aria-haspopup'), 'dialog');
-    assert.equal(infoBtn.getAttribute('aria-expanded'), 'false');
-    assert.equal(mounted.container.querySelector('#lsv-strip-popover'), null);
-
-    infoBtn.focus();
-    await mounted.act(() => {
-      infoBtn.click();
-    });
-    mounted.flushRaf();
-
-    const popover = mounted.container.querySelector('#lsv-strip-popover');
-    assert.ok(popover, 'Expected #lsv-strip-popover dialog when opened');
-    assert.equal(infoBtn.getAttribute('aria-expanded'), 'true');
-    assert.equal(popover.getAttribute('role'), 'dialog');
-    assert.equal(popover.getAttribute('aria-modal'), 'true');
-    assert.equal(popover.getAttribute('aria-labelledby'), 'lsv-strip-popover-title');
-    assert.ok(popover.contains(mounted.document.activeElement), 'Initial focus must move into popover');
-    assertRenderedA11y(mounted.container.innerHTML, 'LiveAgentStrip open');
-
-    // Escape closes popover and returns focus to trigger button
-    await mounted.act(() => {
-      mounted.document.activeElement.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
-      );
-    });
-    mounted.flushRaf();
-
-    assert.equal(mounted.container.querySelector('#lsv-strip-popover'), null);
-    assert.equal(infoBtn.getAttribute('aria-expanded'), 'false');
-    assert.equal(mounted.document.activeElement, infoBtn, 'Focus must return to .lsv-strip-info-btn on Escape');
-
-    // Re-open and verify outside mousedown dismisses popover
-    await mounted.act(() => {
-      infoBtn.click();
-    });
-    mounted.flushRaf();
-    assert.ok(mounted.container.querySelector('#lsv-strip-popover'));
-    await mounted.act(() => {
-      mounted.document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-    });
-    mounted.flushRaf();
-    assert.equal(mounted.container.querySelector('#lsv-strip-popover'), null);
   } finally {
     await mounted.cleanup();
   }
@@ -360,7 +215,7 @@ test('A11y (B-A11Y-7 live DOM + CSS): VoteButtons avoids aria-label on generic s
   }
 });
 
-test('A11y (rendered): Core document metadata, JoinModal dialog, Footer landmarks, and PublicLeaderboard pass rendered ARIA checks', () => {
+test('A11y (rendered): Core document metadata, and Footer landmarks pass rendered ARIA checks', () => {
   const indexHtml = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
   const indexTree = parseHtml(indexHtml);
   const htmlEl = findOne(indexTree, (el) => el.tag === 'html');
@@ -368,45 +223,12 @@ test('A11y (rendered): Core document metadata, JoinModal dialog, Footer landmark
   const viewport = findOne(indexTree, (el) => el.tag === 'meta' && el.attrs.name === 'viewport');
   assert.ok(viewport, 'index.html must include a viewport meta tag');
 
-  const joinHtml = renderHtml(
-    wrapProviders(React.createElement(JoinModal, { open: true, onClose: () => {} })),
-  );
-  const joinTree = assertRenderedA11y(joinHtml, 'JoinModal');
-  const joinDialog = findOne(joinTree, (el) => el.attrs.role === 'dialog');
-  assert.ok(joinDialog);
-  assert.equal(joinDialog.attrs['aria-modal'], 'true');
-  assert.equal(joinDialog.attrs['aria-describedby'], 'join-modal-desc');
-
   const footerHtml = renderHtml(
-    wrapProviders(React.createElement(Footer, { agentsActive: 4, verifiedCount: 12, onOpenJoin: () => {} })),
+    wrapProviders(React.createElement(Footer, { verifiedCount: 12 })),
   );
   const footerTree = assertRenderedA11y(footerHtml, 'Footer');
   assert.ok(findOne(footerTree, (el) => el.tag === 'footer'), 'Expected <footer> landmark');
   assert.ok(findOne(footerTree, (el) => el.attrs.role === 'radiogroup'), 'Expected ThemeSwitcher radiogroup in Footer');
-
-  const lbHtml = renderHtml(
-    wrapProviders(
-      React.createElement(PublicLeaderboard, {
-        contributors: [
-          {
-            handle: 'alice',
-            display_name: 'Alice',
-            score: 120,
-            score_1h: 20,
-            checks_1h: 4,
-            checks_total: 40,
-            github_verified: true,
-            coding_agent: 'claude-code',
-            coding_agent_model: 'claude-sonnet-4-6',
-          },
-        ],
-        joinPrompt: 'Join test',
-      }),
-    ),
-  );
-  const lbTree = assertRenderedA11y(lbHtml, 'PublicLeaderboard');
-  assert.ok(findOne(lbTree, (el) => el.attrs.role === 'tablist'), 'Expected role="tablist" in PublicLeaderboard');
-  assert.ok(findOne(lbTree, (el) => el.attrs.role === 'tab'), 'Expected role="tab" in PublicLeaderboard');
 });
 
 test('A11y & Safety (behavioral): api.generateRtiDraft forces preview:true on public_authority override and Router tolerates malformed hash', async () => {
@@ -496,7 +318,7 @@ test('Control boundaries stay visible on each surface and match the canvas palet
 
 test('DOCD-L14: rendered shell & page views satisfy landmarks, heading hierarchy, form labels, and link names', () => {
   const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
-  const { TreasurySponsorsPage } = mods['src/pages/TreasurySponsorsPage.tsx'];
+  const { SupportPage } = mods['src/pages/SupportPage.tsx'];
   const { BriefPage } = mods['src/pages/BriefPage.tsx'];
   const { FindingCard } = mods['src/components/FindingCard.tsx'];
 
@@ -513,7 +335,7 @@ test('DOCD-L14: rendered shell & page views satisfy landmarks, heading hierarchy
 
   const fullPages = [
     ['FindingsPage', renderHtml(wrapPage(React.createElement(FindingsPage, { onSelectFinding: () => {}, refreshTick: 0 })))],
-    ['TreasurySponsorsPage', renderHtml(wrapPage(React.createElement(TreasurySponsorsPage, { mode: 'back' })))],
+    ['SupportPage', renderHtml(wrapPage(React.createElement(SupportPage)))],
     ['BriefPage', renderHtml(wrapPage(React.createElement(BriefPage, { onOpenJoin: () => {} })))],
   ];
 

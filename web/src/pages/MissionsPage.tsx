@@ -4,15 +4,12 @@ import '../styles/finding-badges.css';
 import '../styles/projects.css';
 import { api } from '../api/client';
 import { FindingCard } from '../components/FindingCard';
-import { JoinOneLineButton } from '../components/JoinOneLineButton';
 import { ListProjectRow } from '../components/ListProjectRow';
-import { ProjectLeaderboard } from '../components/ProjectLeaderboard';
 import {
   CompactProgressBar,
   ProjectProgressWidget,
   ProjectResultsVisualizer,
 } from '../components/ProjectVisuals';
-import { useToast } from '../components/Toast';
 import { getProjectStatusTag, getTaskTag, getWorkTypeTag } from '../lib/tags';
 import { Link, useRouter } from '../router';
 import type {
@@ -24,10 +21,6 @@ import type {
 } from '../types';
 import {
   METHODOLOGY_DESCRIPTIONS,
-  buildCanonicalJoinPrompt,
-  safeBuildProjectJoinPrompt,
-  safeBuildTaskJoinPrompt,
-  copyToClipboard,
   formatSeconds,
   formatTokens,
   isAutoListedMission,
@@ -198,7 +191,6 @@ export function MissionsPage({
   refreshTick,
 }: MissionsPageProps) {
   const { pathname, search, hash, navigate } = useRouter();
-  const toast = useToast();
 
   const [missions, setMissions] = useState<MissionItem[]>([]);
   const [detail, setDetail] = useState<MissionItem | null>(null);
@@ -213,15 +205,10 @@ export function MissionsPage({
   const [error, setError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
 
-  const [copiedProjectSlug, setCopiedProjectSlug] = useState<string | null>(null);
-  const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
   const [showAllFindings, setShowAllFindings] = useState(false);
   const [taskFilterRequest, setTaskFilterRequest] = useState<TaskFilterRequest | null>(null);
 
   const prevSearchRef = useRef(search);
-  const mountedRef = useRef(true);
-  const projectCopyTimerRef = useRef<number | null>(null);
-  const taskCopyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (slug) return;
@@ -253,15 +240,6 @@ export function MissionsPage({
     },
     [slug, search, pathname, hash, navigate],
   );
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (projectCopyTimerRef.current !== null) window.clearTimeout(projectCopyTimerRef.current);
-      if (taskCopyTimerRef.current !== null) window.clearTimeout(taskCopyTimerRef.current);
-    };
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -343,50 +321,6 @@ export function MissionsPage({
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, []);
 
-  const handleCopyProject = useCallback(
-    async (mission: MissionItem): Promise<boolean> => {
-      const prompt = safeBuildProjectJoinPrompt(mission.slug, mission.methodology_code);
-      const ok = await copyToClipboard(prompt);
-      if (!mountedRef.current) return ok;
-      if (ok) {
-        setCopiedProjectSlug(mission.slug);
-        toast(`Copied 1-line join prompt for ${mission.slug}`);
-        if (projectCopyTimerRef.current !== null) window.clearTimeout(projectCopyTimerRef.current);
-        projectCopyTimerRef.current = window.setTimeout(() => {
-          projectCopyTimerRef.current = null;
-          if (mountedRef.current) setCopiedProjectSlug(null);
-        }, 2000);
-      } else {
-        toast('Could not access clipboard automatically.');
-      }
-      return ok;
-    },
-    [toast],
-  );
-
-  const handleCopyTask = useCallback(
-    async (taskId: string | number, taskTitle?: string): Promise<boolean> => {
-      if (!detail) return false;
-      const idStr = String(taskId);
-      const prompt = safeBuildTaskJoinPrompt(detail.slug, idStr, detail.methodology_code);
-      const ok = await copyToClipboard(prompt);
-      if (!mountedRef.current) return ok;
-      if (ok) {
-        setCopiedTaskId(idStr);
-        toast(`Copied 1-line prompt for ${taskTitle || idStr}`);
-        if (taskCopyTimerRef.current !== null) window.clearTimeout(taskCopyTimerRef.current);
-        taskCopyTimerRef.current = window.setTimeout(() => {
-          taskCopyTimerRef.current = null;
-          if (mountedRef.current) setCopiedTaskId(null);
-        }, 2000);
-      } else {
-        toast('Could not access clipboard automatically.');
-      }
-      return ok;
-    },
-    [detail, toast],
-  );
-
   // =========================================================================
   // PROJECT DETAIL VIEW (/projects/:slug)
   // =========================================================================
@@ -400,39 +334,11 @@ export function MissionsPage({
         : null;
     const methodInfo = activeDetail ? METHODOLOGY_DESCRIPTIONS[activeDetail.methodology_code] : null;
     const isWebsiteAudit = activeDetail?.methodology_code === WEBSITE_METHOD;
-    const isUnionBudget = activeDetail?.methodology_code === UNION_BUDGET_METHOD;
-    const isOneRoad = activeDetail?.methodology_code === ONE_ROAD_METHOD;
-    const isOneTeacher = activeDetail?.methodology_code === ONE_TEACHER_METHOD;
     const isParliament = activeDetail?.methodology_code === PARLIAMENT_METHOD;
     const isOnlyOneBid = activeDetail?.methodology_code === ONLY_ONE_BID_METHOD;
     const isSovereignLies = activeDetail?.methodology_code === SOVEREIGN_LIES_METHOD;
     const isAuditingExams = activeDetail?.methodology_code === AUDITING_EXAMS_METHOD;
     const isInnocentButLockedUp = activeDetail?.methodology_code === INNOCENT_BUT_LOCKED_UP_METHOD;
-
-    const projectAllAgents = activeDetail?.contributors_all ?? [];
-    const projectHourAgents = activeDetail?.contributors_hour ?? [];
-    const projectTodayAgents = activeDetail?.contributors_today ?? [];
-    const projectTenMinAgents = activeDetail?.contributors_10m ?? [];
-    const projectContributorsCount = activeDetail
-      ? activeDetail.contributors_total_count != null
-        ? Math.max(projectAllAgents.length, activeDetail.contributors_total_count)
-        : projectAllAgents.length
-      : 0;
-    const projectJoinPrompt = activeDetail
-      ? safeBuildProjectJoinPrompt(activeDetail.slug, activeDetail.methodology_code)
-      : buildCanonicalJoinPrompt();
-
-    const projectLeaderboardSubtitle = activeDetail
-      ? projectContributorsCount > 0
-        ? `${projectContributorsCount.toLocaleString('en-IN')} ${
-            projectContributorsCount === 1 ? 'contributor has' : 'contributors have'
-          } completed ${activeDetail.completed_tasks.toLocaleString('en-IN')} of ${activeDetail.total_tasks.toLocaleString(
-            'en-IN',
-          )} tasks on this project.`
-        : `No contributors on this project yet. Paste one line into one or more coding agents to claim the first of ${(
-            activeDetail.queued_tasks ?? activeDetail.total_tasks
-          ).toLocaleString('en-IN')} open tasks.`
-      : undefined;
 
     const hasScopeContent = Boolean(
       activeDetail &&
@@ -734,7 +640,6 @@ export function MissionsPage({
             {/* Mobile quick-jump navigation for long project pages */}
             <nav className="mobile-jump-bar" aria-label="Jump to project section">
               <a href="#project-progress">Progress</a>
-              <a href="#project-leaderboard">Leaderboard</a>
               <a href="#project-results">Results</a>
               {!isWebsiteAudit && allFindings.length > 0 && <a href="#project-findings">Findings</a>}
               {(hasScopeContent || projectSourcesCount > 0) && <a href="#project-sources">Sources</a>}
@@ -751,47 +656,6 @@ export function MissionsPage({
                 mission={detail}
                 visualSummary={detail.visual_summary}
                 tasks={detail.tasks ?? []}
-                onCopyTaskPrompt={(task) => void handleCopyTask(task.id, task.title)}
-              />
-            </div>
-
-            {/* 3. UNIFIED PROJECT PUBLIC LEADERBOARD + 1-LINE JOIN */}
-            <div id="project-leaderboard" className="mobile-jump-target">
-              <ProjectLeaderboard
-                key={detail.slug}
-                title="Project leaderboard"
-                subtitle={projectLeaderboardSubtitle}
-                allTimeAgents={projectAllAgents}
-                hourAgents={projectHourAgents}
-                todayAgents={projectTodayAgents}
-                tenMinAgents={projectTenMinAgents}
-                totalContributors={projectContributorsCount}
-                joinPrompt={projectJoinPrompt}
-                joinButtonLabel="Join the effort: copy one line"
-                joinHelperText={
-                  isUnionBudget
-                    ? 'Paste the line into a coding agent to compare budget figures or read an assigned statement.'
-                    : isOneRoad
-                      ? 'Paste one line into one or more coding agents to start right away at ₹0: reads the assigned CAG Union report PDF in code and submits duplicate-billing leads or cleared results.'
-                    : isOneTeacher
-                      ? 'Paste one line into one or more coding agents to start right away at ₹0: reads the assigned UDISE+ national booklet PDF in code and maps single-teacher and primary staffing counts.'
-                    : isParliament
-                      ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies a Digital Sansad ministerial assurance and cites the original promise, recorded status, and follow-up answer.'
-                    : isOnlyOneBid
-                      ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies a SHA-256-pinned public tender record against GFR 2017 and CVC guidelines and submits a pattern lead or cleared result.'
-                    : isSovereignLies
-                      ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned launch promises against subsequent official revisions and submits a documentary lead or cleared result.'
-                    : isAuditingExams
-                      ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned official exam schedules against disruption or conduct notices and submits a documentary lead or cleared result.'
-                    : isInnocentButLockedUp
-                      ? 'Paste one line into one or more coding agents to start right away at ₹0: verifies SHA-256-pinned court, prison, police, NHRC/NALSA, and parliamentary records across the 4-stage custody chain and submits a documentary lead or cleared result.'
-                    : isWebsiteAudit
-                      ? 'Paste one line into one or more coding agents to start right away at ₹0: audits a batch of .gov.in sites against GIGW 3.0, RTI Act 2005, and GoI checks.'
-                      : 'Paste one line into one or more coding agents to start free ₹0 checks immediately — all credit your GitHub handle.'
-                }
-                scoreUnit={isWebsiteAudit ? 'tasks' : 'points'}
-                showSeeAllLink={true}
-                compact={true}
               />
             </div>
 
@@ -1025,12 +889,10 @@ export function MissionsPage({
               </div>
             )}
 
-            {/* 7. TASKS TABLE (6 INITIALLY + SHOW ALL + PICK ANY TASK + 1-LINE COPY) */}
+            {/* 7. TASKS TABLE (6 INITIALLY + SHOW ALL) */}
             <ProjectCompute
               key={detail.slug}
               detail={detail}
-              copiedTaskId={copiedTaskId}
-              onCopyTask={handleCopyTask}
               filterRequest={taskFilterRequest}
             />
           </div>
@@ -1086,7 +948,7 @@ export function MissionsPage({
           <h1>Active projects</h1>
           <div className="lb-sub-row">
             <p className="lb-sub">
-              Browse public audits, check their progress or contribute a coding agent.
+              Browse public audits, and check their progress.
             </p>
             <div className="project-head-links">
               <a
@@ -1261,7 +1123,6 @@ export function MissionsPage({
                 const claimed = m.claimed_tasks ?? 0;
                 const queued =
                   m.queued_tasks ?? Math.max(0, m.total_tasks - m.completed_tasks - claimed);
-                const isCopied = copiedProjectSlug === m.slug;
 
                 return (
                   <article
@@ -1327,27 +1188,13 @@ export function MissionsPage({
                     </div>
 
                     <div className="project-index-actions">
-                      {m.total_tasks === 0 && m.status === 'needs_data' ? (
-                        <Link
-                          to={projectHref}
-                          className="btn btn-secondary btn-sm"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          View planned work
-                        </Link>
-                      ) : (
-                        <JoinOneLineButton
-                          label="Copy join prompt"
-                          copied={isCopied}
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            void handleCopyProject(m);
-                          }}
-                          title={safeBuildProjectJoinPrompt(m.slug, m.methodology_code)}
-                          aria-label={`Copy join prompt for ${m.title}`}
-                        />
-                      )}
+                      <Link
+                        to={projectHref}
+                        className="btn btn-secondary btn-sm"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {m.total_tasks === 0 && m.status === 'needs_data' ? 'View planned work' : 'View project'}
+                      </Link>
                     </div>
                   </article>
                 );
@@ -1445,7 +1292,6 @@ type TaskFilter = 'audits' | 'checks' | 'open' | 'progress' | 'done' | 'all';
 
 const PROJECT_TASKS_SECTION_ID = 'project-tasks';
 /** Most open tasks listed in the "pick any task" menu of a large project. */
-const PICKER_MAX_OPTIONS = 100;
 const SEARCH_DEBOUNCE_MS = 300;
 
 const isPeerCheck = (t: MissionTask) => t.task_type === 'peer_verify';
@@ -1520,23 +1366,8 @@ function taskSearchCopy(methodologyCode: string): { placeholder: string; label: 
   };
 }
 
-function pickerFilterPlaceholder(methodologyCode: string): string {
-  if (methodologyCode === WEBSITE_METHOD) return 'Filter batch # or domain…';
-  if (methodologyCode === UNION_BUDGET_METHOD) return 'Search a ministry, scheme or year…';
-  if (methodologyCode === ONE_ROAD_METHOD) return 'Search a CAG report, sector or year…';
-  if (methodologyCode === ONE_TEACHER_METHOD) return 'Search a State, UT or academic year…';
-  if (methodologyCode === PARLIAMENT_METHOD) return 'Search a ministry, assurance ref, or status…';
-  if (methodologyCode === ONLY_ONE_BID_METHOD) return 'Search an authority, year, or tender ID…';
-  if (methodologyCode === SOVEREIGN_LIES_METHOD) return 'Search a scheme, State/UT, SGB tranche, or mechanism…';
-  if (methodologyCode === AUDITING_EXAMS_METHOD) return 'Search an exam, authority, State/UT, or year…';
-  if (methodologyCode === INNOCENT_BUT_LOCKED_UP_METHOD) return 'Search a court, prison, State/UT, portal, or year…';
-  return 'Filter open tasks…';
-}
-
 interface ProjectComputeProps {
   detail: MissionItem;
-  copiedTaskId: string | null;
-  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<boolean | void>;
   filterRequest?: TaskFilterRequest | null;
 }
 
@@ -1585,229 +1416,8 @@ function TaskProgressLine({
       {checksTotal > 0
         ? `, ${checksDone.toLocaleString('en-IN')} of ${checksTotal.toLocaleString('en-IN')} peer checks done`
         : ''}
-      . Pick any open task below and paste its 1-line prompt into any coding agent.
+      .
     </p>
-  );
-}
-
-interface TaskPickerProps {
-  detail: MissionItem;
-  /** Open tasks offered in the menu. */
-  claimableTasks: MissionTask[];
-  /** Every open task on the project (may exceed `claimableTasks` for a large project). */
-  openTotal: number;
-  /** True when `claimableTasks` is only a slice of the open tasks. */
-  capped: boolean;
-  copiedTaskId: string | null;
-  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<boolean | void>;
-  /** Optional server-backed open-task pagination/search for large projects (>200 tasks). */
-  serverBacked?: boolean;
-  loading?: boolean;
-  error?: string | null;
-  onRetry?: () => void;
-  searchValue?: string;
-  onSearchChange?: (value: string) => void;
-  page?: number;
-  pageSize?: number;
-  totalMatching?: number;
-  onPageChange?: (nextPage: number) => void;
-}
-
-/** Quick "pick any task to run" bar (declarative WebMCP tool). */
-function TaskPicker({
-  detail,
-  claimableTasks,
-  openTotal,
-  capped,
-  copiedTaskId,
-  onCopyTask,
-  serverBacked = false,
-  loading = false,
-  error = null,
-  onRetry,
-  searchValue,
-  onSearchChange,
-  page = 0,
-  pageSize = PICKER_MAX_OPTIONS,
-  totalMatching,
-  onPageChange,
-}: TaskPickerProps) {
-  const [localQuery, setLocalQuery] = useState('');
-  const [pickedTaskId, setPickedTaskId] = useState('');
-
-  const pickerQuery = serverBacked ? (searchValue ?? '') : localQuery;
-  const setPickerQuery = serverBacked ? (onSearchChange ?? (() => {})) : setLocalQuery;
-
-  const filteredTasks = useMemo(() => {
-    if (serverBacked) return claimableTasks;
-    const pq = pickerQuery.trim().toLowerCase();
-    if (!pq) return claimableTasks;
-    return claimableTasks.filter(
-      (t) =>
-        (t.title ?? '').toLowerCase().includes(pq) || String(t.id).toLowerCase().includes(pq),
-    );
-  }, [claimableTasks, pickerQuery, serverBacked]);
-
-  const effectivePickedId =
-    pickedTaskId && filteredTasks.some((t) => String(t.id) === pickedTaskId)
-      ? pickedTaskId
-      : filteredTasks[0]
-        ? String(filteredTasks[0].id)
-        : '';
-  const pickedTask = filteredTasks.find((t) => String(t.id) === effectivePickedId) ?? null;
-  const pickedPrompt = pickedTask
-    ? safeBuildTaskJoinPrompt(detail.slug, String(pickedTask.id), detail.methodology_code)
-    : '';
-  const isPickedCopied = Boolean(pickedTask && copiedTaskId === String(pickedTask.id));
-
-  if (claimableTasks.length === 0 && openTotal <= 0 && !pickerQuery.trim() && !loading && !error) {
-    return null;
-  }
-
-  const matchingCount = serverBacked ? (totalMatching ?? openTotal) : filteredTasks.length;
-  const totalPickerPages = Math.max(1, Math.ceil(matchingCount / pageSize));
-  const sliceStart = serverBacked ? page * pageSize + 1 : 1;
-  const sliceEnd = serverBacked ? page * pageSize + filteredTasks.length : filteredTasks.length;
-  const showFilterInput = serverBacked || (!capped && claimableTasks.length > PICKER_MAX_OPTIONS);
-  const isPickerQueryTooShort =
-    serverBacked && normalizeServerTaskSearchQuery(pickerQuery) === null;
-  const activeServerPickerQuery = serverBacked
-    ? normalizeServerTaskSearchQuery(pickerQuery) ?? ''
-    : pickerQuery.trim();
-  const showHint = capped || (serverBacked && matchingCount > pageSize);
-
-  return (
-    <form
-      className="project-task-picker"
-      aria-label="Pick any task to run"
-      {...webMcpFormAttrs(
-        'pick_project_task',
-        `Select an open task on project ${detail.slug} and copy its 1-line agent join prompt.`,
-      )}
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (pickedTask) void onCopyTask(pickedTask.id, pickedTask.title);
-      }}
-    >
-      <label htmlFor="project-task-picker-select" className="project-task-picker-label">
-        Pick any task to run ({openTotal.toLocaleString('en-IN')} open)
-      </label>
-      {showFilterInput && (
-        <input
-          type="search"
-          className="input-field project-task-picker-filter"
-          placeholder={pickerFilterPlaceholder(detail.methodology_code)}
-          aria-label="Filter open tasks in picker"
-          aria-describedby={isPickerQueryTooShort ? 'project-task-picker-min-hint' : undefined}
-          maxLength={MAX_TASK_SEARCH_LENGTH}
-          value={pickerQuery}
-          onChange={(e) => setPickerQuery(e.target.value.slice(0, MAX_TASK_SEARCH_LENGTH))}
-        />
-      )}
-      <select
-        id="project-task-picker-select"
-        name="task_id"
-        className="project-task-picker-select"
-        value={effectivePickedId}
-        disabled={Boolean(error) || (loading && filteredTasks.length === 0)}
-        onChange={(e) => setPickedTaskId(e.target.value)}
-        aria-describedby={showHint ? 'project-task-picker-hint' : undefined}
-        {...webMcpFieldAttrs(`Open task ID to claim on ${detail.slug}`)}
-      >
-        {loading && filteredTasks.length === 0 ? (
-          <option value="">Loading open tasks…</option>
-        ) : error && filteredTasks.length === 0 ? (
-          <option value="">Open tasks unavailable</option>
-        ) : filteredTasks.length === 0 ? (
-          <option value="">No matching open tasks</option>
-        ) : (
-          filteredTasks.map((t) => (
-            <option key={String(t.id)} value={String(t.id)}>
-              {t.title || String(t.id)}
-            </option>
-          ))
-        )}
-      </select>
-      <JoinOneLineButton
-        type="submit"
-        size="compact"
-        label="Copy join prompt"
-        copied={isPickedCopied}
-        disabled={!pickedTask}
-        title={pickedPrompt || undefined}
-        aria-label={
-          pickedTask
-            ? `Copy join prompt for ${pickedTask.title || String(pickedTask.id)}`
-            : 'Copy join prompt'
-        }
-      />
-      {error && (
-        <div className="state-banner" role="alert" style={{ gridColumn: '1 / -1', marginTop: 6 }}>
-          <div
-            className="state-banner-row"
-            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}
-          >
-            <span>Could not load open tasks for quick picker: {error}</span>
-            {onRetry && (
-              <button type="button" className="btn btn-secondary btn-xs" onClick={onRetry}>
-                Retry
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-      {isPickerQueryTooShort && (
-        <div
-          id="project-task-picker-min-hint"
-          className="project-task-picker-hint"
-          role="status"
-          aria-live="polite"
-        >
-          Type at least {MIN_SERVER_TASK_SEARCH_CHARS} characters to search open tasks.
-        </div>
-      )}
-      {showHint && !error && (
-        <div
-          id="project-task-picker-hint"
-          className="project-task-picker-hint"
-          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}
-        >
-          <span>
-            {serverBacked && filteredTasks.length > 0
-              ? `Showing open tasks ${sliceStart.toLocaleString('en-IN')}–${sliceEnd.toLocaleString('en-IN')} of ${matchingCount.toLocaleString('en-IN')}${activeServerPickerQuery ? ' matching' : ''}.`
-              : `This menu lists ${filteredTasks.length.toLocaleString('en-IN')} of ${openTotal.toLocaleString('en-IN')} open tasks. Search above or use the task table below to pick any task.`}
-          </span>
-          {serverBacked && onPageChange && totalPickerPages > 1 && (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                disabled={loading || page <= 0}
-                onClick={() => onPageChange(Math.max(0, page - 1))}
-              >
-                Prev {pageSize}
-              </button>
-              <span className="font-mono tabular" style={{ fontSize: 11.5 }}>
-                {page + 1}/{totalPickerPages}
-              </span>
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                disabled={loading || page + 1 >= totalPickerPages}
-                onClick={() => onPageChange(page + 1)}
-              >
-                Next {pageSize}
-              </button>
-            </span>
-          )}
-        </div>
-      )}
-      {pickedPrompt && (
-        <div className="project-task-picker-cmd">
-          <code>{pickedPrompt}</code>
-        </div>
-      )}
-    </form>
   );
 }
 
@@ -1820,9 +1430,6 @@ function TaskTableHead() {
         <th scope="col">Status</th>
         <th scope="col">Compute</th>
         <th scope="col">Agent</th>
-        <th scope="col" style={{ textAlign: 'right' }}>
-          Run
-        </th>
       </tr>
     </thead>
   );
@@ -1831,19 +1438,13 @@ function TaskTableHead() {
 function TaskRow({
   detail,
   task: t,
-  copiedTaskId,
-  onCopyTask,
 }: {
   detail: MissionItem;
   task: MissionTask;
-  copiedTaskId: string | null;
-  onCopyTask: (taskId: string | number, taskTitle?: string) => Promise<boolean | void>;
 }) {
   const u = t.usage;
   const secs = u?.agent_seconds ?? u?.hub_seconds;
   const contributor = t.claimed_by_handle ?? t.claimed_by;
-  const canCopy = t.status === 'queued';
-  const isRowCopied = copiedTaskId === String(t.id);
   const statusTag = getTaskTag(t.status);
   const taskMethod = (t.methodology_code || detail.methodology_code || '').toUpperCase();
   const workTag = getWorkTypeTag(t.work_type || t.task_type, taskMethod);
@@ -1944,25 +1545,6 @@ function TaskRow({
           <span className="not-reported">—</span>
         )}
       </td>
-      <td
-        className={`project-task-run${canCopy ? ' project-task-run--action' : ' project-task-run--static'}`}
-      >
-        {canCopy ? (
-          <JoinOneLineButton
-            size="compact"
-            label="Copy task prompt"
-            copied={isRowCopied}
-            data-task-id={String(t.id)}
-            onClick={() => void onCopyTask(t.id, t.title)}
-            title={safeBuildTaskJoinPrompt(detail.slug, String(t.id), detail.methodology_code)}
-            aria-label={`Copy task prompt for ${t.title || String(t.id)}`}
-          />
-        ) : (
-          <span className="not-reported" title={statusTag.description}>
-            {statusTag.label}
-          </span>
-        )}
-      </td>
     </tr>
   );
 }
@@ -1981,7 +1563,7 @@ function TaskTableNote({ start, end, total }: { start: number; end: number; tota
 }
 
 /** Small projects: every task is in the detail payload, so filter and page in the browser. */
-function ClientFilteredTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: ProjectComputeProps) {
+function ClientFilteredTasks({ detail, filterRequest }: ProjectComputeProps) {
   const tasks = useMemo(() => detail.tasks ?? [], [detail.tasks]);
   const planned = detail.planned_tasks ?? [];
 
@@ -1996,11 +1578,6 @@ function ClientFilteredTasks({ detail, copiedTaskId, onCopyTask, filterRequest }
     setFilter('all');
     setTablePage(0);
   }, [filterRequest]);
-
-  const claimableTasks = useMemo(
-    () => tasks.filter((t) => t.status === 'queued').sort(byTitleThenId),
-    [tasks],
-  );
 
   const audits = useMemo(() => tasks.filter((t) => !isPeerCheck(t)), [tasks]);
   const checks = useMemo(() => tasks.filter(isPeerCheck), [tasks]);
@@ -2067,15 +1644,6 @@ function ClientFilteredTasks({ detail, copiedTaskId, onCopyTask, filterRequest }
           checksTotal={checks.length}
         />
       )}
-
-      <TaskPicker
-        detail={detail}
-        claimableTasks={claimableTasks}
-        openTotal={claimableTasks.length}
-        capped={false}
-        copiedTaskId={copiedTaskId}
-        onCopyTask={onCopyTask}
-      />
 
       {/* FILTER PILLS + SEARCH (Declarative WebMCP search tool) */}
       {tasks.length > 0 && (
@@ -2144,7 +1712,7 @@ function ClientFilteredTasks({ detail, copiedTaskId, onCopyTask, filterRequest }
 
       {/* TASK TABLE */}
       <p className="pv-scroll-hint pv-scroll-hint--tablet-only" aria-hidden="true">
-        Swipe table horizontally for status, compute &amp; run action →
+        Swipe table horizontally for status and compute →
       </p>
       <div className="table-wrap project-tasks-table-wrap">
         <table className="ledger-table project-tasks-table">
@@ -2152,7 +1720,7 @@ function ClientFilteredTasks({ detail, copiedTaskId, onCopyTask, filterRequest }
           <tbody>
             {tasks.length > 0 && page.length === 0 && (
               <tr className="project-task-empty-row">
-                <td colSpan={6} className="not-reported project-task-empty">
+                <td colSpan={5} className="not-reported project-task-empty">
                   No tasks match.
                 </td>
               </tr>
@@ -2162,8 +1730,6 @@ function ClientFilteredTasks({ detail, copiedTaskId, onCopyTask, filterRequest }
                 key={String(t.id)}
                 detail={detail}
                 task={t}
-                copiedTaskId={copiedTaskId}
-                onCopyTask={onCopyTask}
               />
             ))}
             {(filter === 'all' || filter === 'audits') &&
@@ -2196,9 +1762,6 @@ function ClientFilteredTasks({ detail, copiedTaskId, onCopyTask, filterRequest }
                     </td>
                     <td className="project-task-agent" data-label="Agent">
                       <span className="not-reported">—</span>
-                    </td>
-                    <td className="project-task-run project-task-run--static">
-                      <span className="not-reported">{plannedTag.label}</span>
                     </td>
                   </tr>
                 );
@@ -2284,8 +1847,7 @@ const SERVER_STATUS_TABS: [ProjectTaskStatusFilter, string][] = [
  * Large projects: the detail payload holds only the first open tasks, so the table pages
  * through `GET /api/missions/{slug}/tasks` and every count comes from the hub.
  */
-function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: ProjectComputeProps) {
-  const inlineTasks = useMemo(() => detail.tasks ?? [], [detail.tasks]);
+function ServerPagedTasks({ detail, filterRequest }: ProjectComputeProps) {
   const sc = detail.visual_summary?.status_counts;
 
   const [status, setStatus] = useState<ProjectTaskStatusFilter>('all');
@@ -2297,31 +1859,12 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
   const [error, setError] = useState<string | null>(null);
   const [taskRetryTick, setTaskRetryTick] = useState(0);
 
-  // Server-backed open task picker so projects with >200 tasks never lose the picker
-  // once the first 200 tasks are completed or claimed.
-  const [pickerQuery, setPickerQuery] = useState('');
-  const [debouncedPickerQuery, setDebouncedPickerQuery] = useState('');
-  const [pickerPage, setPickerPage] = useState(0);
-  const [pickerResult, setPickerResult] = useState<ProjectTaskPage | null>(null);
-  const [pickerLoading, setPickerLoading] = useState(false);
-  const [pickerError, setPickerError] = useState<string | null>(null);
-  const [pickerRetryTick, setPickerRetryTick] = useState(0);
-  // Keep TaskPicker's open count decoupled from search-filtered lower-table `result.counts.open`.
+  // Keep the open count decoupled from search-filtered lower-table `result.counts.open`.
   const [unfilteredOpenTotal, setUnfilteredOpenTotal] = useState<number | null>(null);
 
   useEffect(() => {
     setUnfilteredOpenTotal(null);
   }, [detail.slug]);
-
-  useEffect(() => {
-    const next = normalizeServerTaskSearchQuery(pickerQuery);
-    if (next === null || next === debouncedPickerQuery) return;
-    const id = window.setTimeout(() => {
-      setDebouncedPickerQuery(next);
-      setPickerPage(0);
-    }, SEARCH_DEBOUNCE_MS);
-    return () => window.clearTimeout(id);
-  }, [pickerQuery, debouncedPickerQuery]);
 
   useEffect(() => {
     if (!filterRequest) return;
@@ -2389,63 +1932,10 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
 
   const fallbackOpenTotal =
     (sc?.queued ?? detail.queued_tasks ?? 0) + (detail.peer_checks_open ?? 0);
-  const pickerOpenTotal = unfilteredOpenTotal ?? fallbackOpenTotal;
-  const hasOpenTasks = pickerOpenTotal > 0;
-
-  useEffect(() => {
-    const safePickerQ = normalizeServerTaskSearchQuery(debouncedPickerQuery) ?? '';
-    if (!hasOpenTasks && !safePickerQ) {
-      setPickerResult(null);
-      setPickerError(null);
-      setPickerLoading(false);
-      return;
-    }
-    const controller = new AbortController();
-    setPickerLoading(true);
-    setPickerError(null);
-    api
-      .getProjectTasks(
-        detail.slug,
-        {
-          status: 'open',
-          q: safePickerQ,
-          kind: 'all',
-          offset: pickerPage * PICKER_MAX_OPTIONS,
-          limit: PICKER_MAX_OPTIONS,
-        },
-        controller.signal,
-      )
-      .then((res) => {
-        if (controller.signal.aborted) return;
-        if (res.tasks.length === 0 && pickerPage > 0 && res.total > 0) {
-          setPickerPage(0);
-          return;
-        }
-        setPickerResult(res);
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) {
-          setPickerResult(null);
-          setPickerError(err instanceof Error ? err.message : 'Could not load open tasks');
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setPickerLoading(false);
-      });
-    return () => controller.abort();
-  }, [detail.slug, detail.completed_tasks, hasOpenTasks, debouncedPickerQuery, pickerPage, pickerRetryTick]);
-
-  const inlineClaimable = useMemo(
-    () => inlineTasks.filter((t) => t.status === 'queued').slice(0, PICKER_MAX_OPTIONS),
-    [inlineTasks],
-  );
-  const claimableTasks = pickerError ? [] : pickerResult ? pickerResult.tasks : inlineClaimable;
-  const effectiveOpenTotal = Math.max(pickerOpenTotal, pickerResult?.counts.open ?? 0, claimableTasks.length);
-  const pickerMatchingTotal = pickerError ? 0 : pickerResult ? pickerResult.total : effectiveOpenTotal;
-
+  const openTotal = unfilteredOpenTotal ?? fallbackOpenTotal;
   const tabCounts: Record<ProjectTaskStatusFilter, number> = result?.counts ?? {
     all: sc?.total ?? detail.total_tasks,
-    open: pickerOpenTotal,
+    open: openTotal,
     claimed: sc?.claimed ?? detail.claimed_tasks ?? 0,
     completed: sc?.completed ?? detail.completed_tasks,
   };
@@ -2466,25 +1956,6 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
         auditsTotal={sc?.audits_total ?? detail.total_tasks}
         checksDone={sc?.checks_done ?? detail.peer_checks_done ?? 0}
         checksTotal={sc?.checks_total ?? detail.peer_checks_total ?? 0}
-      />
-
-      <TaskPicker
-        detail={detail}
-        claimableTasks={claimableTasks}
-        openTotal={effectiveOpenTotal}
-        capped={pickerMatchingTotal > claimableTasks.length}
-        copiedTaskId={copiedTaskId}
-        onCopyTask={onCopyTask}
-        serverBacked={true}
-        loading={pickerLoading}
-        error={pickerError}
-        onRetry={() => setPickerRetryTick((n) => n + 1)}
-        searchValue={pickerQuery}
-        onSearchChange={(q) => setPickerQuery(q)}
-        page={pickerPage}
-        pageSize={PICKER_MAX_OPTIONS}
-        totalMatching={pickerMatchingTotal}
-        onPageChange={setPickerPage}
       />
 
       {/* STATUS TABS + SERVER-SIDE SEARCH (Declarative WebMCP search tool) */}
@@ -2568,7 +2039,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
       </form>
 
       <p className="pv-scroll-hint pv-scroll-hint--tablet-only" aria-hidden="true">
-        Swipe table horizontally for status, compute &amp; run action →
+        Swipe table horizontally for status and compute →
       </p>
       <div className="table-wrap project-tasks-table-wrap" aria-busy={loading}>
         <table className="ledger-table project-tasks-table">
@@ -2576,7 +2047,7 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
           <tbody>
             {error ? (
               <tr className="project-task-empty-row">
-                <td colSpan={6} className="not-reported project-task-empty">
+                <td colSpan={5} className="not-reported project-task-empty">
                   <div
                     role="alert"
                     className="state-banner-row"
@@ -2595,13 +2066,13 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
               </tr>
             ) : !result ? (
               <tr className="project-task-empty-row">
-                <td colSpan={6} className="not-reported project-task-empty">
+                <td colSpan={5} className="not-reported project-task-empty">
                   Loading tasks…
                 </td>
               </tr>
             ) : rows.length === 0 ? (
               <tr className="project-task-empty-row">
-                <td colSpan={6} className="not-reported project-task-empty">
+                <td colSpan={5} className="not-reported project-task-empty">
                   No tasks match.
                 </td>
               </tr>
@@ -2611,8 +2082,6 @@ function ServerPagedTasks({ detail, copiedTaskId, onCopyTask, filterRequest }: P
                   key={String(t.id)}
                   detail={detail}
                   task={t}
-                  copiedTaskId={copiedTaskId}
-                  onCopyTask={onCopyTask}
                 />
               ))
             )}

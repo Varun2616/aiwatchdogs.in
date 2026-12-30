@@ -1,5 +1,5 @@
 /* ============================================================================
-   PROJECTS VISUALS, LEADERBOARD, DISCLOSURES & TASK PICKER
+   PROJECTS VISUALS & DISCLOSURES
    Editorial Broadsheet tokens harmonised with tokens.css & global.css
    ============================================================================ */
 
@@ -22,54 +22,6 @@
   --pv-unassess: var(--x-b8b2a6);
   --pv-tooltip-bg: var(--x-1b1a17);
   --pv-tooltip-fg: var(--x-ffffff);
-}
-
-/* ============================================================================
-   1. PROJECT LEADERBOARD (Reusable on /projects and /projects/:slug)
-   ============================================================================ */
-
-.leaderboard.project-leaderboard {
-  padding-top: 36px;
-  padding-bottom: 40px;
-}
-
-/* Inside a .container (project detail page) or compact mode, sit flush as a white broadsheet card */
-.container .leaderboard.project-leaderboard,
-.leaderboard.project-leaderboard--compact {
-  padding: 24px 24px;
-  border: 1px solid var(--x-e5e2dc);
-  border-radius: var(--r-8);
-  background: var(--paper);
-}
-
-.leaderboard.project-leaderboard--compact .lb-head {
-  margin-bottom: 14px;
-  gap: 6px;
-}
-
-.leaderboard.project-leaderboard--compact .lb-head h2 {
-  font-size: clamp(22px, 2.2vw, 28px);
-}
-
-.leaderboard.project-leaderboard--compact .lb-sub {
-  font-size: 16px;
-}
-
-.leaderboard.project-leaderboard--compact .lb-rows {
-  margin-top: 16px;
-}
-
-.leaderboard.project-leaderboard--compact .lb-row {
-  min-height: 54px;
-  padding: 9px 16px;
-}
-
-.leaderboard.project-leaderboard .lb-row:not(.yours):not(.lb-empty) {
-  grid-template-columns: 24px 36px minmax(0, 1fr) auto;
-}
-
-.leaderboard.project-leaderboard .lb-meta-via {
-  display: inline;
 }
 
 /* ============================================================================
@@ -1988,7 +1940,6 @@
   font-style: italic;
 }
 
-
 .pv-p6-overview {
   display: flex;
   flex-direction: column;
@@ -2227,7 +2178,6 @@
 /* FindingDrawer 3-part Parliamentary Assurance Record card */
 
 /* ---------- P7 Only One Bid: procurement cohorts, signals, 10-year trend, authorities, clusters & dossier ---------- */
-
 
 /* P7 Visualiser (OnlyOneBidVisualiser) */
 .pv-p7-overview {
@@ -2512,7 +2462,6 @@
 
 /* ---------- P8 Sovereign Lies: Promise vs. Walk-Back Explorer, SGB Anchor & Documentary Dossier ---------- */
 
-
 /* P8 Visualiser (SovereignLiesVisualiser) */
 .pv-p8-overview {
   display: flex;
@@ -2772,7 +2721,6 @@
 }
 
 /* ---------- P9 Auditing Government Exams: 3-Year Reliability Scorecard, Anchor Cases & Exam Audit Dossier ---------- */
-
 
 /* P9 Scorecard Hero */
 .pv-p9-scorecard {
@@ -3737,57 +3685,6 @@
   flex-shrink: 0;
 }
 
-/* Compact Task Picker Bar (Pick any task to run) */
-.project-task-picker {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px 12px;
-  padding: 12px 14px;
-  border-radius: var(--r-8);
-  background: var(--sunk);
-  border: 1px solid var(--rule);
-  margin-bottom: 14px;
-}
-
-.project-task-picker-label {
-  font-size: 15px;
-  font-weight: 500;
-  color: var(--ink);
-  white-space: nowrap;
-}
-
-.project-task-picker-select {
-  flex: 1 1 260px;
-  min-width: 0;
-  max-width: 100%;
-  padding: 7px 10px;
-  border-radius: var(--r-6);
-  border: 1px solid var(--control-border);
-  background: var(--paper);
-  font-size: 15px;
-  color: var(--ink);
-}
-
-.project-task-picker-select:focus {
-  border-color: var(--ink);
-}
-
-.project-task-picker-filter {
-  flex: 0 1 200px;
-  min-width: 140px;
-  max-width: 100%;
-  font-size: 14.5px;
-}
-
-.project-task-picker-hint {
-  flex-basis: 100%;
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.45;
-  color: var(--ink-4);
-}
-
 .task-pagination-bar {
   display: flex;
   align-items: center;
@@ -3882,23 +3779,9 @@
   color: var(--ink-4);
 }
 
-.project-task-picker-cmd {
-  flex-basis: 100%;
-  font-size: 13.5px;
-  color: var(--ink-3);
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  min-width: 0;
-}
-
 .project-task-cell {
   min-width: 220px;
   overflow-wrap: anywhere;
-}
-
-.project-task-run {
-  text-align: right;
-  white-space: nowrap;
 }
 
 .project-task-links {
@@ -4049,15 +3932,13 @@ span.pv-group-foot {
     padding-bottom: 36px;
   }
 
-  .project-dash .lb-sub,
-  .project-leaderboard .lb-sub {
+  .project-dash .lb-sub {
     flex: 1 1 100%;
     font-size: 16px;
     line-height: 1.5;
   }
 
-  .project-dash .lb-all,
-  .project-leaderboard .lb-all {
+  .project-dash .lb-all {
     display: inline-flex;
     align-items: center;
     min-height: 40px;
@@ -4301,10 +4182,7 @@ span.pv-group-foot {
   }
 
   /* Full-width, touch-safe, safely-wrapping Join CTA on Missions pages */
-  .project-index-actions .join-cta,
-  .project-leaderboard .join-cta,
-  .project-task-picker .join-cta,
-  .project-task-run .join-cta {
+  .project-index-actions .join-cta {
     width: 100%;
     justify-content: space-between;
     min-height: 44px;
@@ -4313,10 +4191,7 @@ span.pv-group-foot {
     font-size: 14.5px;
   }
 
-  .project-index-actions .join-cta-label,
-  .project-leaderboard .join-cta-label,
-  .project-task-picker .join-cta-label,
-  .project-task-run .join-cta-label {
+  .project-index-actions .join-cta-label {
     white-space: normal;
     line-height: 1.25;
     flex: 1 1 auto;
@@ -4431,103 +4306,6 @@ span.pv-group-foot {
     text-overflow: unset;
     overflow-wrap: anywhere;
     line-height: 1.32;
-  }
-
-  /* Project Leaderboard on phones */
-  .container .leaderboard.project-leaderboard,
-  .leaderboard.project-leaderboard--compact {
-    padding: 15px 12px;
-  }
-
-  .leaderboard.project-leaderboard .seg.big {
-    display: flex;
-    width: 100%;
-  }
-
-  .leaderboard.project-leaderboard .seg.big .seg-btn {
-    flex: 1 1 0;
-    min-height: 44px;
-    padding: 10px 12px;
-    font-size: 15.5px;
-    text-align: center;
-  }
-
-  .leaderboard.project-leaderboard .lb-rows {
-    margin-top: 14px;
-  }
-
-  .leaderboard.project-leaderboard .lb-row:not(.yours):not(.lb-empty) {
-    grid-template-columns: 18px 34px minmax(0, 1fr) auto;
-    gap: 8px;
-    padding: 10px;
-    align-items: center;
-  }
-
-  .leaderboard.project-leaderboard .lb-row.yours {
-    grid-template-columns: 18px minmax(0, 1fr);
-    gap: 8px 10px;
-    padding: 12px 10px;
-  }
-
-  .leaderboard.project-leaderboard .lb-row.yours .join-cta {
-    grid-column: 1 / -1;
-    justify-self: stretch;
-  }
-
-  .leaderboard.project-leaderboard .lb-row.lb-empty {
-    grid-template-columns: minmax(0, 1fr);
-    padding: 12px 10px;
-  }
-
-  .leaderboard.project-leaderboard .lb-row.lb-empty .lb-empty-spacer {
-    display: none;
-  }
-
-  .leaderboard.project-leaderboard .lb-handle {
-    font-size: 16px;
-    line-height: 1.25;
-    white-space: normal;
-    overflow-wrap: break-word;
-    word-break: normal;
-  }
-
-  .leaderboard.project-leaderboard .lb-meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px 4px;
-    font-size: 13.5px;
-    line-height: 1.4;
-    overflow: visible;
-    text-overflow: unset;
-    white-space: normal;
-  }
-
-  .leaderboard.project-leaderboard .lb-meta-via {
-    display: inline-flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 4px;
-    max-width: 100%;
-  }
-
-  .leaderboard.project-leaderboard .lb-score-wrap {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 1px;
-    text-align: right;
-    flex-shrink: 0;
-  }
-
-  .leaderboard.project-leaderboard .lb-score {
-    font-size: 20px;
-    line-height: 1.05;
-  }
-
-  .leaderboard.project-leaderboard .lb-score-lbl {
-    font-size: 12.5px;
-    white-space: nowrap;
   }
 
   /* Results Cards & Conformity Overview */
@@ -5074,36 +4852,6 @@ span.pv-group-foot {
     padding: 12px 14px 14px;
   }
 
-  /* Task Picker Bar: clean stacked full-width controls on phone */
-  .project-task-picker {
-    padding: 12px;
-    gap: 10px;
-  }
-
-  .project-task-picker-label {
-    white-space: normal;
-    flex-basis: 100%;
-  }
-
-  .project-task-picker-filter,
-  .project-task-picker-select {
-    flex: 1 1 100%;
-    width: 100%;
-    min-width: 0;
-    min-height: 44px;
-    padding: 10px 12px;
-    font-size: 16.5px;
-  }
-
-  .project-task-picker-cmd {
-    padding: 8px 10px;
-    border-radius: var(--r-4);
-    border: 1px solid var(--rule);
-    background: var(--paper);
-    font-size: 13px;
-    line-height: 1.45;
-  }
-
   /* Tasks Table -> Clean Stacked Broadsheet Cards on Phone (zero horizontal hunting!) */
   .project-tasks-table-wrap {
     margin-top: 12px;
@@ -5206,21 +4954,6 @@ span.pv-group-foot {
     margin-bottom: 2px;
   }
 
-  .project-tasks-table .project-task-run {
-    grid-column: 1 / -1;
-    text-align: left;
-    white-space: normal;
-  }
-
-  .project-tasks-table .project-task-run--action {
-    padding-top: 8px;
-    border-top: 1px solid var(--rule-soft);
-  }
-
-  .project-tasks-table .project-task-run--static {
-    display: none;
-  }
-
   .project-task-links a {
     display: inline-flex;
     align-items: center;
@@ -5269,27 +5002,6 @@ span.pv-group-foot {
 }
 
 @media (max-width: 480px) {
-  .container .leaderboard.project-leaderboard,
-  .leaderboard.project-leaderboard--compact {
-    padding: 14px 12px;
-  }
-
-  .leaderboard.project-leaderboard .lb-row:not(.yours):not(.lb-empty) {
-    grid-template-columns: 18px 32px minmax(0, 1fr) auto;
-    gap: 8px;
-    padding: 10px;
-  }
-
-  .leaderboard.project-leaderboard .lb-row .lsv-avatar {
-    width: 32px !important;
-    height: 32px !important;
-  }
-
-  .leaderboard.project-leaderboard .lb-row .lsv-avatar-identicon,
-  .leaderboard.project-leaderboard .lb-row .lsv-avatar-img {
-    width: 100%;
-    height: 100%;
-  }
 
   .task-pagination-status {
     order: -1;
@@ -5322,11 +5034,6 @@ span.pv-group-foot {
 
   .pv-overview-num {
     font-size: 22px;
-  }
-
-  .leaderboard.project-leaderboard .lb-row:not(.yours):not(.lb-empty) {
-    gap: 7px;
-    padding: 9px 8px;
   }
 }
 

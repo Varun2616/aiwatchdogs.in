@@ -36,7 +36,6 @@ const mods = await loadWebModules([
   'src/components/Toast.tsx',
   'src/components/ErrorBoundary.tsx',
   'src/components/AgentLogos.tsx',
-  'src/components/SupportedAgentPills.tsx',
   'src/components/GitHubAvatar.tsx',
   'src/components/visuals/shared.ts',
   'src/components/visuals/ProjectProgressWidget.tsx',
@@ -57,7 +56,6 @@ const webmcp = mods['src/lib/webmcp.ts'];
 const { ToastProvider } = mods['src/components/Toast.tsx'];
 const { ErrorBoundary } = mods['src/components/ErrorBoundary.tsx'];
 const { AgentBadge, ProviderModelBadge } = mods['src/components/AgentLogos.tsx'];
-const { SupportedAgentPills } = mods['src/components/SupportedAgentPills.tsx'];
 const { GitHubAvatar } = mods['src/components/GitHubAvatar.tsx'];
 const shared = mods['src/components/visuals/shared.ts'];
 const { ProjectProgressWidget } = mods['src/components/visuals/ProjectProgressWidget.tsx'];
@@ -468,7 +466,7 @@ test('VF-H07 & VF-H08: Dark-mode asset fixes, ProjectProgressWidget role="group"
   );
   assert.equal(svgRoleImgsWithButtons.length, 0, 'Interactive SVG must use role="group", never role="img"');
 
-  // AgentLogos & SupportedAgentPills pass strict assertRenderedA11y with zero generic span aria-label
+  // AgentLogos pass strict assertRenderedA11y with zero generic span aria-label
   assertRenderedA11y(
     renderHtml(React.createElement(AgentBadge, { agent: 'claude-code', model: 'claude-sonnet-4-6' })),
     'AgentBadge strict',
@@ -477,7 +475,6 @@ test('VF-H07 & VF-H08: Dark-mode asset fixes, ProjectProgressWidget role="group"
     renderHtml(React.createElement(ProviderModelBadge, { codingAgent: 'codex', codingAgentModel: 'gpt-5' })),
     'ProviderModelBadge strict',
   );
-  assertRenderedA11y(renderHtml(React.createElement(SupportedAgentPills)), 'SupportedAgentPills strict');
 
   // Zero interactive :focus-visible { outline: none } across all stylesheets
   const stylesDir = path.join(webDir, 'src/styles');

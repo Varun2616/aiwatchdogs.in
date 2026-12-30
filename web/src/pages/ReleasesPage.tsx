@@ -62,7 +62,7 @@ export function resolveReleaseAuditStage(
     return {
       label: 'Being audited',
       badgeClass: 'badge badge-progress',
-      title: `A volunteer agent is actively auditing this release in ${projectLabel}`,
+      title: `An agent is actively auditing this release in ${projectLabel}`,
     };
   }
   if (st === 'completed' || st === 'settled' || st === 'done') {
@@ -97,7 +97,7 @@ export function resolveReleaseAuditStage(
     return {
       label: 'Queued for audit',
       badgeClass: 'badge badge-open',
-      title: `Audit task queued in ${projectLabel} for the next volunteer agent`,
+      title: `Audit task queued in ${projectLabel} for the next agent`,
     };
   }
   return {

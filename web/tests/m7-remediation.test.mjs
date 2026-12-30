@@ -20,34 +20,28 @@ const mods = await loadWebModules([
   'src/components/Toast.tsx',
   'src/components/FindingCard.tsx',
   'src/components/FindingDrawer.tsx',
-  'src/components/LiveSwarmViewer.tsx',
-  'src/components/ProjectLeaderboard.tsx',
   'src/components/SystemStatus.tsx',
   'src/components/visuals/BudgetAuditVisualizer.tsx',
   'src/components/visuals/WebsiteAuditVisualizer.tsx',
   'src/components/visuals/UnionBudgetVisualizer.tsx',
   'src/pages/HomePage.tsx',
-  'src/pages/TreasurySponsorsPage.tsx',
   'src/pages/BriefPage.tsx',
   'src/pages/FindingsPage.tsx',
 ]);
 
 const { api, deriveLiveSwarmSnapshot } = mods['src/api/client.ts'];
 const { RouterProvider, Link } = mods['src/router.tsx'];
-const { backfillRecentJoinsFromHead, resolveRouteTitle, App } = mods['src/App.tsx'];
+const { resolveRouteTitle, App } = mods['src/App.tsx'];
 const { routeToMarkdownPath } = mods['src/lib/webmcp.ts'];
 const { AgentViewProvider } = mods['src/components/AgentView.tsx'];
 const { ToastProvider } = mods['src/components/Toast.tsx'];
 const { FindingCard } = mods['src/components/FindingCard.tsx'];
 const { FindingDrawer } = mods['src/components/FindingDrawer.tsx'];
-const { LiveSwarmViewer } = mods['src/components/LiveSwarmViewer.tsx'];
-const { ProjectLeaderboard } = mods['src/components/ProjectLeaderboard.tsx'];
 const { SystemStatus } = mods['src/components/SystemStatus.tsx'];
 const { BudgetAuditVisualizer } = mods['src/components/visuals/BudgetAuditVisualizer.tsx'];
 const { WebsiteAuditVisualizer } = mods['src/components/visuals/WebsiteAuditVisualizer.tsx'];
 const { UnionBudgetVisualizer } = mods['src/components/visuals/UnionBudgetVisualizer.tsx'];
-const { HomePage, mergeHomeContributors } = mods['src/pages/HomePage.tsx'];
-const { TreasurySponsorsPage } = mods['src/pages/TreasurySponsorsPage.tsx'];
+const { HomePage } = mods['src/pages/HomePage.tsx'];
 const { BriefPage } = mods['src/pages/BriefPage.tsx'];
 const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
 
@@ -345,158 +339,7 @@ test('F082 & F083: UnionBudgetVisualizer passes plain fiscal year on year click 
   }
 });
 
-test('F084 & F086: TreasurySponsorsPage uses Promise.allSettled to isolate partial API failures and preserves F086 pagination lock', async () => {
-  const origGetTreasury = api.getTreasury;
-  const origGetSponsors = api.getSponsors;
-  api.getTreasury = async () => ({
-    summary: {
-      committed_compute_inr: 0,
-      fulfilled_compute_inr: 0,
-      committed_compute_usd: 0,
-      fulfilled_compute_usd: 0,
-      received_cash_inr: 50000,
-      pledged_inr: 50000,
-      in_kind_compute_inr: 0,
-      total_outflow_inr: 12000,
-      net_cash_balance_inr: 38000,
-      sponsors_count: 0,
-      active_sponsors_count: 0,
-      pledges_count: 0,
-    },
-    total: 1,
-    entries: [
-      {
-        id: 'led-1',
-        kind: 'donation',
-        created_at: '2026-04-01T00:00:00Z',
-        title: 'Public grant',
-        amount_inr: 50000,
-      },
-    ],
-  });
-  api.getSponsors = async () => {
-    throw new Error('Sponsors endpoint 503');
-  };
-
-  const mounted = await mountDom(() =>
-    wrapProviders(React.createElement(TreasurySponsorsPage, { mode: 'back' })),
-  );
-  try {
-    await mounted.act(async () => {
-      await flushMicrotasks(8);
-    });
-    const text = mounted.container.textContent || '';
-    // Treasury summary succeeded and is preserved!
-    assert.match(text, /₹50,000/);
-    // Sponsors failed and shows explicit error instead of "No public sponsor entries"
-    assert.match(text, /Sponsors endpoint 503|Could not load sponsor/i);
-    assert.doesNotMatch(text, /No public sponsor entries/);
-
-    // F086 invariant: ledgerLoading + AbortController + ledgerSeqRef pagination lock remains intact
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const tspSrc = fs.readFileSync(
-      path.join(webDir, 'src/pages/TreasurySponsorsPage.tsx'),
-      'utf8',
-    );
-    assert.match(tspSrc, /ledgerSeqRef/);
-    assert.match(tspSrc, /disabled=\{ledgerPage <= 0 \|\| ledgerLoading\}/);
-    assert.match(tspSrc, /disabled=\{!hasNextLedgerPage \|\| ledgerLoading\}/);
-  } finally {
-    api.getTreasury = origGetTreasury;
-    api.getSponsors = origGetSponsors;
-    await mounted.cleanup();
-  }
-});
-
-test('F085 & F142: LiveSwarmViewer renders accurate role labels for all Hub roles and labels verifications_done as peer reviews instead of verified', () => {
-  const nowIso = new Date().toISOString();
-  const roles = ['auditor', 'verifier', 'adjudicator', 'discoverer', 'reader', 'synthesizer'];
-  const activeNodes = roles.map((role, idx) => ({
-    handle: `node_${role}_${idx}`,
-    role,
-    coding_agent: 'codex',
-    coding_agent_model: 'gpt-5',
-    status: role === 'verifier' ? 'verifying' : 'working',
-    last_seen_at: nowIso,
-    tasks_completed: 2,
-    verifications_done: 3,
-    verifications_confirmed: 1,
-    findings_submitted: 1,
-    score_1h: 25,
-    checks_1h: 3,
-    current_task_id: `task-${idx}`,
-    current_task_title: 'Checking records',
-    current_project_slug: 'police-finances',
-  }));
-
-  const html = renderHtml(
-    wrapProviders(
-      React.createElement(LiveSwarmViewer, {
-        snapshot: {
-          progress: {
-            tasks_total: 100,
-            tasks_done: 20,
-            tasks_in_progress: 6,
-            tasks_queued: 74,
-            peer_verify_open: 4,
-            findings_total: 10,
-            findings_verified: 2,
-            findings_peer_review: 5,
-            findings_cleared: 3,
-            active_agents_now: 6,
-            total_contributors: 6,
-          },
-          active_nodes: activeNodes,
-          recent_events: [],
-          recent_joins: [],
-        },
-        loading: false,
-        sseStatus: 'open',
-      }),
-    ),
-  );
-
-  for (const role of roles) {
-    assert.match(html, new RegExp(`node_${role}_`), `Expected node for role ${role}`);
-  }
-  assert.match(html, /Verifier/);
-  assert.match(html, /Adjudicator/);
-  assert.match(html, /Discoverer/);
-  assert.match(html, /Reader/);
-  assert.match(html, /Synthesizer/);
-  assert.match(html, /peer review/i);
-  assert.doesNotMatch(html, /3 verified/);
-});
-
-test('F087 & F088 & F133: HomePage merges /api/contributors?window=hour leaders, derives Hub-aligned primary tasks_queued, and backfills recent_joins from head.just_joined', async () => {
-  // F087 unit test: mergeHomeContributors preserves hourly leader outside top-12 and merges active_nodes score_1h
-  const merged = mergeHomeContributors(
-    [
-      { handle: 'top1', total_score: 500, total_tasks_done: 50, score_1h: 0 },
-    ],
-    [
-      { handle: 'hourly_hero', total_score: 20, total_tasks_done: 4, score_1h: 120, checks_1h: 8 },
-    ],
-    [
-      {
-        handle: 'top1',
-        role: 'auditor',
-        status: 'working',
-        last_seen: new Date().toISOString(),
-        tasks_completed: 2,
-        verifications_done: 1,
-        findings_submitted: 0,
-        score_1h: 65,
-        checks_1h: 3,
-      },
-    ],
-  );
-  const top1 = merged.find((a) => a.handle === 'top1');
-  const hero = merged.find((a) => a.handle === 'hourly_hero');
-  assert.equal(top1?.score_1h, 65);
-  assert.equal(hero?.score_1h, 120);
-
+test('F088: deriveLiveSwarmSnapshot derives Hub-aligned primary tasks_queued', () => {
   // F088 unit test: deriveLiveSwarmSnapshot derives primary tasks_queued from missions
   const snap = deriveLiveSwarmSnapshot({
     stats: {
@@ -519,77 +362,11 @@ test('F087 & F088 & F133: HomePage merges /api/contributors?window=hour leaders,
   });
   assert.equal(snap.progress.tasks_total, 100);
   assert.equal(snap.progress.tasks_queued, 55);
-
-  // F133 unit test: backfillRecentJoinsFromHead fills empty recent_joins from head.just_joined
-  const filled = backfillRecentJoinsFromHead(
-    { ...snap, recent_joins: [] },
-    {
-      just_joined: [
-        { handle: 'fresh_agent', joined_at: '2026-04-02T00:00:00Z', coding_agent: 'codex' },
-      ],
-    },
-  );
-  assert.equal(filled?.recent_joins?.length, 1);
-  assert.equal(filled?.recent_joins?.[0]?.handle, 'fresh_agent');
-
-  // F087 live mount check: HomePage requests api.getContributors('hour')
-  const origGetContributors = api.getContributors;
-  const calls = [];
-  api.getContributors = async (windowArg) => {
-    calls.push(windowArg);
-    return [{ handle: 'hourly_hero', total_score: 20, score_1h: 120, checks_1h: 8 }];
-  };
-  const mounted = await mountDom(() =>
-    wrapProviders(
-      React.createElement(HomePage, {
-        head: {
-          stats: snap.progress,
-          missions: [],
-          contributors: [],
-          findings: [],
-          just_joined: [{ handle: 'fresh_agent', joined_at: '2026-04-02T00:00:00Z' }],
-        },
-        swarmLive: snap,
-        sseStatus: 'open',
-        loading: false,
-        onOpenJoin: () => {},
-        onSelectFinding: () => {},
-      }),
-    ),
-  );
-  try {
-    await mounted.act(async () => {
-      await flushMicrotasks(6);
-    });
-    assert.ok(calls.includes('hour'), 'HomePage should fetch /api/contributors?window=hour');
-  } finally {
-    api.getContributors = origGetContributors;
-    await mounted.cleanup();
-  }
-});
-
-test('F132: ProjectLeaderboard prefers totalContributors over truncated array length', () => {
-  const html = renderHtml(
-    wrapProviders(
-      React.createElement(ProjectLeaderboard, {
-        allTimeAgents: Array.from({ length: 5 }, (_, i) => ({
-          handle: `agent_${i}`,
-          total_score: 100 - i,
-          total_tasks_done: 10,
-        })),
-        hourAgents: [],
-        totalContributors: 42,
-        joinPrompt: 'join prompt',
-      }),
-    ),
-  );
-  assert.match(html, /42\s+contributor/i);
-  assert.doesNotMatch(html, /5 contributor/i);
 });
 
 test('F134: resolveRouteTitle maps routes accurately and App moves focus to #main-content and updates document.title on navigation', async () => {
   assert.match(resolveRouteTitle('/findings', '', []), /Findings/);
-  assert.match(resolveRouteTitle('/live', '', []), /Live/);
+  assert.match(resolveRouteTitle('/graveyard', '', []), /Withdrawn and disputed findings/);
   assert.match(
     resolveRouteTitle('/projects/police-finances', '', [
       { slug: 'police-finances', title: 'Police Finances' },

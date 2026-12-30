@@ -218,7 +218,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
         if (reqId !== requestSeqRef.current || (err instanceof Error && err.name === 'AbortError')) {
           return;
         }
-        const msg = err instanceof Error ? err.message : 'Failed to load the graveyard';
+        const msg = err instanceof Error ? err.message : 'Failed to load withdrawn findings';
         if (append) {
           setLoadMoreError(msg);
         } else if (!preserveLoaded) {
@@ -251,7 +251,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
   return (
     <div className="container pulse-page">
       <header className="pulse-header">
-        <h1 className="pulse-title">Graveyard</h1>
+        <h1 className="pulse-title">Withdrawn and disputed findings</h1>
         <p className="pulse-tagline">
           See why reviewers set each lead aside and follow the evidence behind their decision.
         </p>
@@ -264,7 +264,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
               setProject(nextProject);
               syncGraveyardUrl(cause, nextProject);
             }}
-            aria-label="Filter the graveyard by project"
+            aria-label="Filter withdrawn findings by project"
           >
             <option value="">All projects</option>
             {project && !projects.some((p) => p.slug === project) && (
@@ -284,7 +284,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
               setCause(nextCause);
               syncGraveyardUrl(nextCause, project);
             }}
-            aria-label="Filter the graveyard by cause"
+            aria-label="Filter withdrawn findings by cause"
           >
             {CAUSE_OPTIONS.map((opt) => (
               <option key={opt.key || 'all'} value={opt.key}>
@@ -322,7 +322,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
             className="state-banner-row"
             style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}
           >
-            <span>Failed to load the graveyard: {error}</span>
+            <span>Failed to load withdrawn findings: {error}</span>
             <button
               type="button"
               className="btn btn-secondary btn-xs"
@@ -372,7 +372,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
         </div>
       )}
 
-      <nav className="pagination-bar" aria-label="Graveyard pages">
+      <nav className="pagination-bar" aria-label="Withdrawn findings pages">
         {hasMore && !loading && !error ? (
           <button
             type="button"
@@ -384,7 +384,7 @@ export function GraveyardPage({ onSelectFinding, refreshTick }: GraveyardPagePro
           </button>
         ) : null}
         <a href="/graveyard.atom" className="inline-link">
-          Follow the graveyard
+          Follow withdrawn findings
         </a>
       </nav>
     </div>

@@ -257,7 +257,7 @@ test('MissionsPage segmented toggle filters All / Manually listed / Auto-listed 
     assert.ok(autoSampleCard.querySelector('.project-index-title a'));
     assert.ok(autoSampleCard.querySelector('.project-index-meta'));
     assert.ok(autoSampleCard.querySelector('.project-index-progress .pv-compact'));
-    assert.ok(autoSampleCard.querySelector('.project-index-actions .join-cta'));
+    assert.ok(autoSampleCard.querySelector('.project-index-actions a'));
     assert.match(autoSampleCard.textContent, /P32/);
     assert.match(autoSampleCard.textContent, /Tamil Nadu Government Orders/);
     assert.match(autoSampleCard.textContent, /Find sources/);
@@ -447,8 +447,8 @@ test('HomePage handles >29 projects (P1–P29 manual + P30–P34 auto-listed) cl
     );
     assert.deepEqual(
       sectionIndexes,
-      ['01', '02', '03', '04', '05'],
-      'Remaining homepage sections must be numbered sequentially 01–05',
+      ['01', '02'],
+      'Remaining homepage sections must be numbered sequentially 01–02',
     );
   } finally {
     api.getContributors = origGetContributors;

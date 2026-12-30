@@ -1,12 +1,11 @@
 import { RefreshCw, WifiOff } from 'lucide-react';
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, deriveLiveSwarmSnapshot, mergeSseWhispersIntoSnapshot } from './api/client';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { api } from './api/client';
 import { AgentViewPanel, AgentViewProvider, useAgentView } from './components/AgentView';
 import { BackToTop } from './components/BackToTop';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
-import { computeEffectiveWorkingNow } from './lib/liveSwarmHelpers';
 import { ToastProvider } from './components/Toast';
 import { HomePage } from './pages/HomePage';
 import { NotFoundPage } from './pages/NotFoundPage';
@@ -14,7 +13,7 @@ import { initAnalytics } from './lib/analytics';
 import { isRecordsView, reportForPath } from './lib/reports';
 import { routeToMarkdownPath } from './lib/webmcp';
 import { RouterProvider, useRouter } from './router';
-import type { HeadData, LiveSwarmSnapshot, SseStatus, WhisperItem } from './types';
+import type { HeadData } from './types';
 import { getCanonicalOrigin, safeDecodeURIComponent } from './utils';
 
 // Code-split secondary pages and heavy interactive overlays to keep initial JS lean
@@ -35,27 +34,18 @@ const ReleasesPage = lazy(() =>
 const ChangelogPage = lazy(() =>
   import('./pages/ChangelogPage').then((m) => ({ default: m.ChangelogPage })),
 );
-const LiveSwarmPage = lazy(() =>
-  import('./pages/LiveSwarmPage').then((m) => ({ default: m.LiveSwarmPage })),
-);
 const ContributorsPage = lazy(() =>
   import('./pages/ContributorsPage').then((m) => ({ default: m.ContributorsPage })),
 );
 const HowItWorksPage = lazy(() =>
   import('./pages/HowItWorksPage').then((m) => ({ default: m.HowItWorksPage })),
 );
-const TreasurySponsorsPage = lazy(() =>
-  import('./pages/TreasurySponsorsPage').then((m) => ({ default: m.TreasurySponsorsPage })),
+const SupportPage = lazy(() =>
+  import('./pages/SupportPage').then((m) => ({ default: m.SupportPage })),
 );
 const FindingDrawer = lazy(() =>
   import('./components/FindingDrawer').then((m) => ({ default: m.FindingDrawer })),
 );
-const JoinModal = lazy(() =>
-  import('./components/JoinModal').then((m) => ({ default: m.JoinModal })),
-);
-
-const STALE_POLL_RECONNECT_MS = 120_000;
-const STALE_POLL_OFFLINE_MS = 300_000;
 
 /**
  * Strictly match a single non-empty path segment after a dynamic prefix
@@ -71,171 +61,14 @@ export function matchSingleSegment(cleanPath: string, prefix: string): string | 
   return decoded;
 }
 
-export function mergeWhispersNewestFirst(
-  existing: WhisperItem[],
-  incoming: WhisperItem[],
-  limit = 40,
-): WhisperItem[] {
-  const byKey = new Map<string, WhisperItem>();
-  const keyOf = (w: WhisperItem) =>
-    w.event_id != null
-      ? `eid:${w.event_id}`
-      : w.id != null && typeof w.id === 'number'
-        ? `id:${w.id}`
-        : `${w.agent_handle}|${w.message}|${w.created_at}`;
-
-  for (const w of existing) byKey.set(keyOf(w), w);
-  for (const w of incoming) byKey.set(keyOf(w), w);
-
-  // Strict weak ordering (total order): sort by timestamp descending, then numeric event_id
-  // descending as a tie-breaker, then deterministic key — prevents comparator cycles when
-  // items with and without event_id are mixed.
-  return Array.from(byKey.entries())
-    .map(([key, item]) => {
-      const parsed = Date.parse(item.created_at || '');
-      return {
-        key,
-        item,
-        ts: Number.isNaN(parsed) ? 0 : parsed,
-        eid:
-          item.event_id != null && Number.isFinite(item.event_id)
-            ? item.event_id
-            : Number.NEGATIVE_INFINITY,
-      };
-    })
-    .sort((a, b) => {
-      if (b.ts !== a.ts) return b.ts - a.ts;
-      if (b.eid !== a.eid) return b.eid - a.eid;
-      return a.key.localeCompare(b.key);
-    })
-    .slice(0, limit)
-    .map((entry) => entry.item);
-}
-
-export function isSwarmSnapshotFresher(
-  headGeneratedAt: string | undefined,
-  swarmGeneratedAt: string | undefined,
-  headSuccessAt: number | null,
-  swarmSuccessAt: number | null,
-): boolean {
-  const headMs = Date.parse(headGeneratedAt || '');
-  const swarmMs = Date.parse(swarmGeneratedAt || '');
-  if (!Number.isNaN(swarmMs) && !Number.isNaN(headMs) && swarmMs !== headMs) {
-    return swarmMs > headMs;
-  }
-  if (!Number.isNaN(swarmMs) && Number.isNaN(headMs)) return true;
-  if (Number.isNaN(swarmMs) && !Number.isNaN(headMs)) return false;
-  if (swarmSuccessAt != null && headSuccessAt != null) {
-    return swarmSuccessAt >= headSuccessAt;
-  }
-  return swarmSuccessAt != null;
-}
-
-export function computePollLiveStatus(params: {
-  needsLiveUpdates: boolean;
-  headError: string | null;
-  swarmError: string | null;
-  headLoading: boolean;
-  swarmLiveLoading: boolean;
-  lastHeadSuccessAt: number | null;
-  lastSwarmSuccessAt: number | null;
-  nowMs: number;
-}): SseStatus {
-  const {
-    needsLiveUpdates,
-    headError,
-    swarmError,
-    headLoading,
-    swarmLiveLoading,
-    lastHeadSuccessAt,
-    lastSwarmSuccessAt,
-    nowMs,
-  } = params;
-  if (headError && (!needsLiveUpdates || swarmError || lastSwarmSuccessAt == null)) {
-    return 'offline';
-  }
-  if (headLoading && swarmLiveLoading) {
-    return 'connecting';
-  }
-  if (!needsLiveUpdates) {
-    return headError ? 'offline' : 'live';
-  }
-  const swarmAgeMs =
-    lastSwarmSuccessAt != null ? Math.max(0, nowMs - lastSwarmSuccessAt) : null;
-  const latestSuccessAt = Math.max(lastSwarmSuccessAt ?? 0, lastHeadSuccessAt ?? 0);
-  if (latestSuccessAt <= 0) {
-    return headError || swarmError ? 'offline' : 'connecting';
-  }
-  const ageMs = Math.max(0, nowMs - latestSuccessAt);
-  if (ageMs >= STALE_POLL_OFFLINE_MS && (headError || swarmError)) {
-    return 'offline';
-  }
-  if (
-    swarmError ||
-    headError ||
-    ageMs >= STALE_POLL_RECONNECT_MS ||
-    (swarmAgeMs != null && swarmAgeMs >= STALE_POLL_RECONNECT_MS)
-  ) {
-    return 'reconnecting';
-  }
-  return 'live';
-}
-
-export function backfillRecentJoinsFromHead(
-  snapshot: LiveSwarmSnapshot,
-  head: HeadData | null,
-): LiveSwarmSnapshot {
-  if (snapshot.recent_joins.length > 0 || !head?.just_joined?.length) {
-    return snapshot;
-  }
-  const activeHandles = new Set<string>();
-  const freshestSeenByHandle = new Map<string, string>();
-  const recordSeen = (h: string, ts?: string | null) => {
-    if (!h || !ts) return;
-    const ms = Date.parse(ts);
-    if (Number.isNaN(ms)) return;
-    const prev = freshestSeenByHandle.get(h);
-    const prevMs = prev ? Date.parse(prev) : Number.NaN;
-    if (!prev || Number.isNaN(prevMs) || ms > prevMs) {
-      freshestSeenByHandle.set(h, ts);
-    }
-  };
-  for (const n of snapshot.active_nodes ?? []) {
-    const s = (n.status || '').toLowerCase();
-    const h = (n.handle || '').trim().toLowerCase();
-    if (!h) continue;
-    if (s === 'working' || s === 'verifying' || s === 'active' || s === 'recent') {
-      activeHandles.add(h);
-      recordSeen(h, n.last_seen_at);
-    }
-  }
-  for (const a of head.active_agents ?? []) {
-    const h = (a.handle || '').trim().toLowerCase();
-    const st = String(a.status || '').trim().toLowerCase();
-    if (!h || a.is_active === false || st === 'revoked' || st === 'idle') continue;
-    activeHandles.add(h);
-    recordSeen(h, a.last_heartbeat);
-  }
-  return {
-    ...snapshot,
-    recent_joins: head.just_joined
-      .filter((j) => Boolean(j.handle))
-      .map((j) => {
-        const h = (j.handle || '').trim().toLowerCase();
-        const seen = freshestSeenByHandle.get(h);
-        return {
-          handle: j.handle,
-          display_name: j.display_name || j.handle,
-          coding_agent: j.coding_agent ?? null,
-          coding_agent_model: j.coding_agent_model ?? null,
-          github_verified: Boolean(j.github_verified),
-          created_at: j.joined_at || head.generated_at || snapshot.generated_at,
-          last_seen_at: seen || j.joined_at || head.generated_at || snapshot.generated_at,
-          is_working: activeHandles.has(h),
-        };
-      }),
-  };
-}
+/** Retired pages. The hub redirects these too; this covers in-app and cached links. */
+export const RETIRED_ROUTES: Readonly<Record<string, string>> = {
+  '/live': '/',
+  '/contributors': '/how-it-works',
+  '/leaderboard': '/how-it-works',
+  '/ledger': '/back',
+  '/sponsors': '/back',
+};
 
 export function resolveRouteTitle(
   cleanPath: string,
@@ -270,19 +103,13 @@ export function resolveRouteTitle(
     const report = reportForPath(cleanPath);
     return `${report?.title ?? `Finding #${findingId}`} — ${siteSuffix}`;
   }
-  if (cleanPath === '/graveyard') return `Graveyard & Retractions — ${siteSuffix}`;
-  if (cleanPath === '/live') return `Live Swarm — ${siteSuffix}`;
-  if (cleanPath === '/contributors' || cleanPath === '/leaderboard') {
-    return `Leaderboard — ${siteSuffix}`;
-  }
+  if (cleanPath === '/graveyard') return `Withdrawn and disputed findings — ${siteSuffix}`;
   const handle = matchSingleSegment(cleanPath, '/a/');
   if (handle) return `@${handle} — Contributors — ${siteSuffix}`;
   if (cleanPath === '/brief') return `Brief — ${siteSuffix}`;
   if (cleanPath === '/releases') return `Releases — ${siteSuffix}`;
   if (cleanPath === '/changelog') return `Changelog — ${siteSuffix}`;
   if (cleanPath === '/how-it-works') return `How It Works — ${siteSuffix}`;
-  if (cleanPath === '/ledger') return `Open Treasury Ledger — ${siteSuffix}`;
-  if (cleanPath === '/sponsors') return `Compute Sponsors — ${siteSuffix}`;
   if (cleanPath === '/back') return `Support ${siteSuffix}`;
   return `Page Not Found — ${siteSuffix}`;
 }
@@ -321,12 +148,6 @@ export function resolveRouteDescription(
   if (cleanPath === '/graveyard') {
     return 'Public audit trail of retracted, disputed, and corrected findings on AI Watchdogs India — errors stay permanently visible.';
   }
-  if (cleanPath === '/live') {
-    return 'Live telemetry of the coordinated AI agent swarm auditing published Indian government records in the open.';
-  }
-  if (cleanPath === '/contributors' || cleanPath === '/leaderboard') {
-    return 'Public contributor leaderboard for AI Watchdogs India showing verified audits, peer verifications, and active coding agents.';
-  }
   const handle = matchSingleSegment(cleanPath, '/a/');
   if (handle) {
     return `Public audit ledger and verification record for contributor @${handle} on AI Watchdogs India.`;
@@ -342,12 +163,6 @@ export function resolveRouteDescription(
   }
   if (cleanPath === '/how-it-works') {
     return 'How AI Watchdogs India audits public government data using deterministic Rust rule engines, SHA-256 verification, and 3-agent cross-model & cross-harness verification.';
-  }
-  if (cleanPath === '/ledger') {
-    return 'Public ledger of pledges, compute credits and hub costs for AI Watchdogs India.';
-  }
-  if (cleanPath === '/sponsors') {
-    return 'Compute sponsors and citizen backers supporting AI Watchdogs India under a strict editorial firewall.';
   }
   if (cleanPath === '/back') {
     return 'Support AI Watchdogs India by donating to the Centre for Liberty.';
@@ -376,9 +191,7 @@ export function resolveRouteMeta(
       ? '/projects'
       : cleanPath.startsWith('/missions/')
         ? `/projects/${cleanPath.slice('/missions/'.length)}`
-        : cleanPath === '/contributors'
-          ? '/leaderboard'
-          : cleanPath;
+        : cleanPath;
   const canonicalUrl = `${origin}${canonicalPath === '/' ? '/' : canonicalPath}`;
   const markdownHref = routeToMarkdownPath(cleanPath, search);
   return { title, description, canonicalUrl, markdownHref };
@@ -460,7 +273,12 @@ function AppShell() {
     return () => window.removeEventListener('vite:preloadError', onPreloadError);
   }, []);
 
-  const needsLiveUpdates = cleanPath === '/' || cleanPath === '/live';
+  const isHome = cleanPath === '/';
+  const retiredTarget = RETIRED_ROUTES[cleanPath];
+
+  useEffect(() => {
+    if (retiredTarget) navigate(retiredTarget, { replace: true });
+  }, [retiredTarget, navigate]);
 
   const [head, setHead] = useState<HeadData | null>(null);
 
@@ -483,32 +301,12 @@ function AppShell() {
   }, [cleanPath, search, head?.missions]);
   const [headLoading, setHeadLoading] = useState(true);
   const [headError, setHeadError] = useState<string | null>(null);
-  const [lastHeadSuccessAt, setLastHeadSuccessAt] = useState<number | null>(null);
-
-  const [swarmLive, setSwarmLive] = useState<LiveSwarmSnapshot | null>(null);
-  const [swarmLiveLoading, setSwarmLiveLoading] = useState(true);
-  const [swarmError, setSwarmError] = useState<string | null>(null);
-  const [lastSwarmSuccessAt, setLastSwarmSuccessAt] = useState<number | null>(null);
-
-  const [liveWhispers, setLiveWhispers] = useState<WhisperItem[]>([]);
   const [refreshTick, setRefreshTick] = useState(0);
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [tabVisible, setTabVisible] = useState(() =>
     typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
   );
 
-  const [joinOpen, setJoinOpen] = useState(false);
-  const [joinOpenSeq, setJoinOpenSeq] = useState(0);
   const [selectedFindingId, setSelectedFindingId] = useState<string | number | null>(null);
-
-  const handleOpenJoin = useCallback(() => {
-    setJoinOpenSeq((n) => n + 1);
-    setJoinOpen(true);
-  }, []);
-
-  const handleCloseJoin = useCallback(() => {
-    setJoinOpen(false);
-  }, []);
 
   const handleCloseFinding = useCallback(() => {
     setSelectedFindingId(null);
@@ -531,13 +329,9 @@ function AppShell() {
   }, [search, cleanPath, navigate, hash, pathname]);
 
   const headSeqRef = useRef(0);
-  const swarmSeqRef = useRef(0);
   const headAbortRef = useRef<AbortController | null>(null);
-  const swarmAbortRef = useRef<AbortController | null>(null);
   const lastHeadSuccessAtRef = useRef<number | null>(null);
-  const lastSwarmSuccessAtRef = useRef<number | null>(null);
   const lastHeadAttemptAtRef = useRef<number | null>(null);
-  const lastSwarmAttemptAtRef = useRef<number | null>(null);
   const savedScrollRef = useRef<{ y: number; pathname: string } | null>(null);
   const prevSelectedFindingIdRef = useRef<string | number | null>(null);
 
@@ -545,43 +339,6 @@ function AppShell() {
     const onVis = () => setTabVisible(document.visibilityState !== 'hidden');
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
-  }, []);
-
-  useEffect(() => {
-    if (!tabVisible || !needsLiveUpdates) return;
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
-    return () => window.clearInterval(id);
-  }, [tabVisible, needsLiveUpdates]);
-
-  // Refresh clock on route transitions / tab resume so Footer agentsActive never freezes on non-live routes.
-  useEffect(() => {
-    if (!tabVisible) return;
-    setNowMs(Date.now());
-  }, [cleanPath, tabVisible]);
-
-  const fetchSwarmLive = useCallback(async () => {
-    const reqId = ++swarmSeqRef.current;
-    swarmAbortRef.current?.abort();
-    const controller = new AbortController();
-    swarmAbortRef.current = controller;
-    lastSwarmAttemptAtRef.current = Date.now();
-    try {
-      const snap = await api.getSwarmLive({ signal: controller.signal });
-      if (reqId !== swarmSeqRef.current || controller.signal.aborted) return;
-      const now = Date.now();
-      lastSwarmSuccessAtRef.current = now;
-      setSwarmLive(snap);
-      setSwarmError(null);
-      setLastSwarmSuccessAt(now);
-    } catch (err) {
-      if (reqId !== swarmSeqRef.current || controller.signal.aborted) return;
-      setSwarmError(err instanceof Error ? err.message : 'Live swarm telemetry unavailable');
-    } finally {
-      if (reqId === swarmSeqRef.current && !controller.signal.aborted) {
-        setSwarmLiveLoading(false);
-      }
-    }
   }, []);
 
   const fetchHead = useCallback(async () => {
@@ -593,12 +350,9 @@ function AppShell() {
     try {
       const data = await api.getHead({ signal: controller.signal });
       if (reqId !== headSeqRef.current || controller.signal.aborted) return;
-      const now = Date.now();
-      lastHeadSuccessAtRef.current = now;
+      lastHeadSuccessAtRef.current = Date.now();
       setHead(data);
       setHeadError(null);
-      setLastHeadSuccessAt(now);
-      setLiveWhispers((prev) => mergeWhispersNewestFirst(prev, data.whispers, 40));
     } catch (err) {
       if (reqId !== headSeqRef.current || controller.signal.aborted) return;
       setHeadError(err instanceof Error ? err.message : 'Hub unreachable');
@@ -612,22 +366,13 @@ function AppShell() {
   useEffect(() => {
     return () => {
       headAbortRef.current?.abort();
-      swarmAbortRef.current?.abort();
     };
   }, []);
 
-  // Initial head load once on mount; only fetch `/api/swarm/live` on live routes (`/` or `/live`),
-  // since non-live routes derive footer live counts directly from `head`.
+  // Initial head load once on mount.
   useEffect(() => {
     fetchHead();
   }, [fetchHead]);
-
-  useEffect(() => {
-    if (!needsLiveUpdates) return;
-    if (lastSwarmAttemptAtRef.current == null) {
-      void fetchSwarmLive();
-    }
-  }, [needsLiveUpdates, fetchSwarmLive]);
 
   // Sync finding drawer with ?finding=... query parameter or direct /findings/:id URL,
   // and clear it when route/search changes without a finding param (e.g. browser Back).
@@ -679,113 +424,30 @@ function AppShell() {
     [cleanPath, hash, navigate, pathname, search, selectedFindingId],
   );
 
-  // CDN-cached periodic refresh while visible on live routes (zero open SSE DB pollers).
-  // Also triggers an immediate refresh on route revisit or tab resume when data is >= 45s stale.
+  // Refresh the homepage's findings while it is visible, and at once when the data is stale.
   useEffect(() => {
-    if (!needsLiveUpdates || !tabVisible) return;
-    const now = Date.now();
-    const swarmRefTs = lastSwarmSuccessAtRef.current ?? lastSwarmAttemptAtRef.current;
-    if (swarmRefTs != null && now - swarmRefTs >= 45_000) {
-      void fetchSwarmLive();
-    }
-    const headThreshold = lastHeadSuccessAtRef.current != null ? 90_000 : 45_000;
-    const headRefTs = lastHeadSuccessAtRef.current ?? lastHeadAttemptAtRef.current;
-    if (headRefTs != null && now - headRefTs >= headThreshold) {
+    if (!isHome || !tabVisible) return;
+    const lastTs = lastHeadSuccessAtRef.current ?? lastHeadAttemptAtRef.current;
+    if (lastTs != null && Date.now() - lastTs >= 90_000) {
       void fetchHead();
     }
-    let ticks = 0;
     const interval = window.setInterval(() => {
-      if (document.visibilityState === 'hidden') return;
-      ticks += 1;
-      void fetchSwarmLive();
-      if (ticks % 2 === 0) {
-        void fetchHead();
-      }
-    }, 45_000);
+      if (document.visibilityState !== 'hidden') void fetchHead();
+    }, 90_000);
     return () => window.clearInterval(interval);
-  }, [needsLiveUpdates, tabVisible, fetchSwarmLive, fetchHead]);
-
-  const sseStatus: SseStatus = computePollLiveStatus({
-    needsLiveUpdates,
-    headError,
-    swarmError,
-    headLoading,
-    swarmLiveLoading,
-    lastHeadSuccessAt,
-    lastSwarmSuccessAt,
-    nowMs,
-  });
+  }, [isHome, tabVisible, fetchHead]);
 
   const triggerFullRefresh = useCallback(() => {
     fetchHead();
-    fetchSwarmLive();
     setRefreshTick((t) => t + 1);
-  }, [fetchHead, fetchSwarmLive]);
-
-  const swarmIsFresher = useMemo(
-    () =>
-      isSwarmSnapshotFresher(
-        head?.generated_at,
-        swarmLive?.generated_at,
-        lastHeadSuccessAt,
-        lastSwarmSuccessAt,
-      ),
-    [head?.generated_at, swarmLive?.generated_at, lastHeadSuccessAt, lastSwarmSuccessAt],
-  );
-
-  const effectiveSwarmLive = useMemo<LiveSwarmSnapshot | null>(() => {
-    // Switch to newer head-derived data when swarm fetch fails and head has newer telemetry.
-    if (swarmLive && (!swarmError || !head || swarmIsFresher)) {
-      return backfillRecentJoinsFromHead(
-        mergeSseWhispersIntoSnapshot(swarmLive, liveWhispers),
-        head,
-      );
-    }
-    if (head) {
-      return deriveLiveSwarmSnapshot(head, liveWhispers);
-    }
-    return swarmLive
-      ? backfillRecentJoinsFromHead(mergeSseWhispersIntoSnapshot(swarmLive, liveWhispers), head)
-      : null;
-  }, [swarmLive, swarmError, swarmIsFresher, head, liveWhispers]);
-
-  const effectiveWorkingNow = useMemo<number | null>(() => {
-    if (effectiveSwarmLive) {
-      return computeEffectiveWorkingNow(effectiveSwarmLive, nowMs);
-    }
-    return head ? head.stats.agents_active : null;
-  }, [effectiveSwarmLive, head, nowMs]);
-
-  // Lightweight periodic decay tick on non-live routes while Footer displays >0 active agents,
-  // automatically stopping once live windows expire to 0.
-  const hasFooterActiveAgents = (effectiveWorkingNow ?? 0) > 0;
-  useEffect(() => {
-    if (!tabVisible || needsLiveUpdates || !hasFooterActiveAgents) return;
-    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
-    return () => window.clearInterval(id);
-  }, [tabVisible, needsLiveUpdates, hasFooterActiveAgents]);
-
-  const effectiveVerifiedCount = useMemo<number | null>(() => {
-    const headVerified = head?.stats.findings_verified;
-    const swarmVerified = effectiveSwarmLive?.progress?.findings_verified;
-    if (headVerified == null && swarmVerified == null) return null;
-    if (swarmVerified != null && headVerified != null) {
-      return swarmIsFresher && !swarmError ? swarmVerified : headVerified;
-    }
-    return swarmVerified ?? headVerified ?? null;
-  }, [head?.stats.findings_verified, effectiveSwarmLive?.progress?.findings_verified, swarmIsFresher, swarmError]);
+  }, [fetchHead]);
 
   const renderPage = () => {
     if (cleanPath === '/') {
       return (
         <HomePage
           head={head}
-          swarmLive={effectiveSwarmLive}
-          effectiveWorkingNow={effectiveWorkingNow}
-          swarmLiveLoading={swarmLiveLoading && !effectiveSwarmLive}
-          sseStatus={sseStatus}
           loading={headLoading}
-          onOpenJoin={handleOpenJoin}
           onSelectFinding={handleSelectFinding}
         />
       );
@@ -846,31 +508,6 @@ function AppShell() {
       );
     }
 
-    if (cleanPath === '/live') {
-      return (
-        <Suspense fallback={<PageFallback />}>
-          <LiveSwarmPage
-            swarmLive={effectiveSwarmLive}
-            swarmLiveLoading={swarmLiveLoading && !effectiveSwarmLive}
-            liveWhispers={liveWhispers}
-            missions={head?.missions ?? []}
-            sseStatus={sseStatus}
-            onOpenJoin={handleOpenJoin}
-            onSelectFinding={handleSelectFinding}
-            refreshTick={refreshTick}
-          />
-        </Suspense>
-      );
-    }
-
-    if (cleanPath === '/contributors' || cleanPath === '/leaderboard') {
-      return (
-        <Suspense fallback={<PageFallback />}>
-          <ContributorsPage onSelectFinding={handleSelectFinding} refreshTick={refreshTick} />
-        </Suspense>
-      );
-    }
-
     const agentHandle = matchSingleSegment(cleanPath, '/a/');
     if (agentHandle) {
       return (
@@ -887,7 +524,7 @@ function AppShell() {
     if (cleanPath === '/brief') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <BriefPage initialMissions={head?.missions} onOpenJoin={handleOpenJoin} />
+          <BriefPage initialMissions={head?.missions} />
         </Suspense>
       );
     }
@@ -911,20 +548,20 @@ function AppShell() {
     if (cleanPath === '/how-it-works') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <HowItWorksPage onOpenJoin={handleOpenJoin} />
+          <HowItWorksPage />
         </Suspense>
       );
     }
 
-    if (cleanPath === '/ledger' || cleanPath === '/sponsors' || cleanPath === '/back') {
-      const mode =
-        cleanPath === '/ledger' ? 'ledger' : cleanPath === '/sponsors' ? 'sponsors' : 'back';
+    if (cleanPath === '/back') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <TreasurySponsorsPage mode={mode} onOpenJoin={handleOpenJoin} />
+          <SupportPage />
         </Suspense>
       );
     }
+
+    if (retiredTarget) return <PageFallback />;
 
     return <NotFoundPage path={cleanPath} />;
   };
@@ -938,7 +575,7 @@ function AppShell() {
       <a className="skip-link" href="#main-content">
         Skip to main content
       </a>
-      <Header onOpenJoin={handleOpenJoin} agentsActive={effectiveWorkingNow} connection={sseStatus} />
+      <Header />
 
       {headError && (
         <div className="offline-banner" role="alert">
@@ -971,13 +608,9 @@ function AppShell() {
         </ErrorBoundary>
       </main>
 
-      <Footer
-        agentsActive={effectiveWorkingNow}
-        verifiedCount={effectiveVerifiedCount}
-        onOpenJoin={cleanPath === '/back' ? undefined : handleOpenJoin}
-      />
+      <Footer verifiedCount={head?.stats.findings_verified ?? null} />
 
-      <BackToTop hidden={selectedFindingId != null || joinOpen} />
+      <BackToTop hidden={selectedFindingId != null} />
 
       {selectedFindingId != null && (
         <ErrorBoundary
@@ -993,19 +626,6 @@ function AppShell() {
               onDismiss={() => setSelectedFindingId(null)}
               onRtiCreated={triggerFullRefresh}
             />
-          </Suspense>
-        </ErrorBoundary>
-      )}
-
-      {joinOpen && (
-        <ErrorBoundary
-          resetKey={`join-modal-${joinOpenSeq}`}
-          overlay
-          label="the join dialog"
-          onDismiss={handleCloseJoin}
-        >
-          <Suspense fallback={null}>
-            <JoinModal open={joinOpen} onClose={handleCloseJoin} />
           </Suspense>
         </ErrorBoundary>
       )}

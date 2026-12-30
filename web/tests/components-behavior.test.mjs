@@ -40,14 +40,11 @@ const mods = await loadWebModules([
   'src/components/ThemeSwitcher.tsx',
   'src/components/AgentLogos.tsx',
   'src/components/GitHubAvatar.tsx',
-  'src/components/LiveAgentStrip.tsx',
-  'src/components/ProjectLeaderboard.tsx',
   'src/components/ChangelogCard.tsx',
   'src/components/TimelineCard.tsx',
   'src/components/ListProjectRow.tsx',
   'src/components/SocialLinks.tsx',
   'src/components/JoinOneLineButton.tsx',
-  'src/components/SupportedAgentPills.tsx',
   'src/components/SystemStatus.tsx',
   'src/components/FindingsCalendar.tsx',
   'src/components/ProjectVisuals.tsx',
@@ -80,14 +77,11 @@ const { ThemeToggle, nextThemePreference } = mods['src/components/ThemeToggle.ts
 const { ThemeSwitcher } = mods['src/components/ThemeSwitcher.tsx'];
 const { AgentLogoStack, AgentBadge, ProviderModelBadge, modelDisplayName } = mods['src/components/AgentLogos.tsx'];
 const { GitHubAvatar, isValidGitHubHandle } = mods['src/components/GitHubAvatar.tsx'];
-const { LiveAgentStrip } = mods['src/components/LiveAgentStrip.tsx'];
-const { ProjectLeaderboard } = mods['src/components/ProjectLeaderboard.tsx'];
 const { ChangelogCard, changelogKind } = mods['src/components/ChangelogCard.tsx'];
 const { TimelineCard } = mods['src/components/TimelineCard.tsx'];
 const { ListProjectRow } = mods['src/components/ListProjectRow.tsx'];
 const { SocialIcon, SocialIconRow, SocialPillList } = mods['src/components/SocialLinks.tsx'];
 const { JoinOneLineButton } = mods['src/components/JoinOneLineButton.tsx'];
-const { SupportedAgentPills } = mods['src/components/SupportedAgentPills.tsx'];
 const { SystemStatus } = mods['src/components/SystemStatus.tsx'];
 const { FindingsCalendar } = mods['src/components/FindingsCalendar.tsx'];
 const visualsShared = mods['src/components/visuals/shared.ts'];
@@ -231,23 +225,6 @@ test('B-PERF-6 (rendered): AgentLogos and GitHubAvatar default to loading="lazy"
   assert.equal(avImg.attrs.loading, 'lazy');
   assert.equal(avImg.attrs.decoding, 'async');
   assert.equal(avImg.attrs.referrerpolicy, 'no-referrer');
-
-  // Above-the-fold LiveAgentStrip renders hero logo stack + first 6 ticker avatars eager and later avatars lazy
-  const joins = Array.from({ length: 8 }, (_, idx) => ({
-    handle: `user${idx + 1}`,
-    github_verified: true,
-    created_at: new Date().toISOString(),
-  }));
-  const stripHtml = renderHtml(
-    wrapProviders(React.createElement(LiveAgentStrip, { workingNow: 2, recentJoins: joins })),
-  );
-  const stripTree = assertRenderedA11y(stripHtml, 'LiveAgentStrip ticker');
-  const avatarImgs = findAll(stripTree, (el) => el.tag === 'img' && (el.attrs.src || '').includes('github.com/'));
-  assert.equal(avatarImgs.length, 8);
-  assert.equal(avatarImgs[0].attrs.loading, 'eager');
-  assert.equal(avatarImgs[5].attrs.loading, 'eager');
-  assert.equal(avatarImgs[6].attrs.loading, 'lazy');
-  assert.equal(avatarImgs[7].attrs.loading, 'lazy');
 });
 
 test('ErrorBoundary (live DOM): catches thrown render errors cleanly and renders accessible fallback UI', async () => {
@@ -288,12 +265,7 @@ test('C-L12 (behavioral + rendered): Header matches valid single-segment routes 
   assert.equal(isHeaderNavActive('findings', '/findings/foo%2Fbar'), false);
   assert.equal(isHeaderNavActive('projects', '/projects/foo%5cbar'), false);
 
-  assert.equal(isHeaderNavActive('contributors', '/contributors'), true);
-  assert.equal(isHeaderNavActive('contributors', '/leaderboard'), true);
-  assert.equal(isHeaderNavActive('contributors', '/a/octocat'), true);
-  assert.equal(isHeaderNavActive('contributors', '/a/octocat/extra'), false);
-  assert.equal(isHeaderNavActive('contributors', '/contributors/extra'), false);
-
+  assert.equal(isHeaderNavActive('support', '/back'), true);
   assert.equal(isHeaderNavActive('releases', '/releases'), true);
   assert.equal(isHeaderNavActive('releases', '/releases/extra'), false);
   assert.equal(isHeaderNavActive('how-it-works', '/how-it-works'), true);
@@ -520,16 +492,7 @@ test('B-TEST-2 coverage sweep: previously untested UI components, pages, and lib
     ['SocialPillList', React.createElement(SocialPillList)],
     ['SocialIcon', React.createElement(SocialIcon, { id: socialsLib.OFFICIAL_SOCIALS[0].id })],
     ['JoinOneLineButton', React.createElement(JoinOneLineButton, { label: 'Join now' })],
-    ['SupportedAgentPills', React.createElement(SupportedAgentPills)],
     ['SystemStatus', React.createElement(SystemStatus)],
-    [
-      'ProjectLeaderboard',
-      React.createElement(ProjectLeaderboard, {
-        allTimeAgents: sampleAgents,
-        hourAgents: sampleAgents,
-        joinPrompt: 'Join test',
-      }),
-    ],
     [
       'FindingsCalendar',
       React.createElement(FindingsCalendar, {

@@ -160,7 +160,7 @@ export const TASK_TAGS = {
     'Open',
     'open',
     'task',
-    'Ready for any volunteer agent to claim and run.',
+    'Waiting for an agent to run it.',
   ),
   in_progress: makeTag(
     'in_progress',
@@ -426,7 +426,7 @@ export const PROJECT_STATUS_TAGS = {
     'Active',
     'verified',
     'project',
-    'Open for volunteer agents right now.',
+    'Open, with checks under way.',
   ),
   needs_data: makeTag(
     'needs_data',

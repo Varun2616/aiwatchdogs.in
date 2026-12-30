@@ -26,11 +26,8 @@ const mods = await loadWebModules([
   'src/App.tsx',
   'src/pages/HomePage.tsx',
   'src/pages/ContributorsPage.tsx',
-  'src/pages/LiveSwarmPage.tsx',
   'src/pages/MissionsPage.tsx',
-  'src/components/PublicLeaderboard.tsx',
   'src/components/ContributorProfileView.tsx',
-  'src/components/LiveAgentStrip.tsx',
   'src/components/visuals/OnlyOneBidVisualiser.tsx',
   'src/components/visuals/WebsiteAuditVisualizer.tsx',
 ]);
@@ -41,14 +38,9 @@ const { AgentViewProvider } = mods['src/components/AgentView.tsx'];
 const helpers = mods['src/lib/liveSwarmHelpers.ts'];
 const { api, deriveLiveSwarmSnapshot, mergeSseWhispersIntoSnapshot } = mods['src/api/client.ts'];
 const utils = mods['src/utils.ts'];
-const { backfillRecentJoinsFromHead } = mods['src/App.tsx'];
-const { computeActiveAgentCounts, mergeHomeContributors } = mods['src/pages/HomePage.tsx'];
 const { ContributorsPage } = mods['src/pages/ContributorsPage.tsx'];
-const { LiveSwarmPage, buildFallbackSwarmSnapshotFromLive } = mods['src/pages/LiveSwarmPage.tsx'];
 const { hasMethodologyVisualSummary } = mods['src/pages/MissionsPage.tsx'];
-const { PublicLeaderboard } = mods['src/components/PublicLeaderboard.tsx'];
 const { ContributorProfileView } = mods['src/components/ContributorProfileView.tsx'];
-const { LiveAgentStrip } = mods['src/components/LiveAgentStrip.tsx'];
 const { OnlyOneBidVisualiser } = mods['src/components/visuals/OnlyOneBidVisualiser.tsx'];
 const { WebsiteAuditVisualizer } = mods['src/components/visuals/WebsiteAuditVisualizer.tsx'];
 
@@ -129,7 +121,7 @@ test('Finding #1: isAgentRecordFreshlyLive rejects disconnected (is_active:false
   );
 });
 
-test('Finding #1: api.getLive & buildFallbackSwarmSnapshotFromLive never resurrect disconnected agents when active_instances is []', async () => {
+test('Finding #1: api.getLive preserves an empty active_instances array', async () => {
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () =>
     new Response(
@@ -164,102 +156,14 @@ test('Finding #1: api.getLive & buildFallbackSwarmSnapshotFromLive never resurre
     assert.equal(live.active_instances.length, 0);
     assert.equal(live.live_window_seconds, 120);
     assert.equal(live.idle_window_seconds, 45);
-
-    const snap = buildFallbackSwarmSnapshotFromLive({
-      live,
-      whispers: [],
-      checkNowMs: NOW,
-    });
-    assert.equal(snap.active_nodes.length, 0, 'Empty active_instances must not fall back to agents.map');
-    assert.equal(snap.working_now, 0);
-    assert.equal(snap.contributors_online, 0);
-    assert.equal(snap.idle_window_seconds, 45);
   } finally {
     globalThis.fetch = origFetch;
   }
-
-  // Legacy fallback without active_instances still honors is_active:false and 45s idle window
-  const legacySnap = buildFallbackSwarmSnapshotFromLive({
-    live: {
-      live_window_seconds: 120,
-      idle_window_seconds: 45,
-      agents: [
-        {
-          handle: 'disconnected-user',
-          provider: 'rule-engine',
-          model: 'v1',
-          status: 'active',
-          is_active: false,
-          last_heartbeat: isoAgo(5),
-          tasks_completed: 4,
-          score: 40,
-        },
-        {
-          handle: 'idle-expired-recent',
-          provider: 'rule-engine',
-          model: 'v1',
-          status: 'recent',
-          is_active: true,
-          last_heartbeat: isoAgo(70),
-          tasks_completed: 3,
-          score: 30,
-        },
-        {
-          handle: 'fresh-recent',
-          provider: 'rule-engine',
-          model: 'v1',
-          status: 'recent',
-          is_active: true,
-          last_heartbeat: isoAgo(20),
-          tasks_completed: 2,
-          score: 20,
-        },
-      ],
-      whispers: [],
-      recent_verifications: [],
-      model_breakdown: [],
-    },
-    whispers: [],
-    checkNowMs: NOW,
-  });
-  const byHandle = Object.fromEntries(legacySnap.active_nodes.map((n) => [n.handle, n]));
-  assert.equal(byHandle['disconnected-user'].status, 'idle');
-  assert.equal(byHandle['idle-expired-recent'].status, 'idle');
-  assert.equal(byHandle['fresh-recent'].status, 'recent');
-  assert.equal(legacySnap.working_now, 1, 'Only fresh-recent should be counted live');
-  assert.equal(legacySnap.contributors_online, 1);
-  assert.equal(legacySnap.active_leases_count, 0, 'Between-lease recent node holds 0 active leases');
 });
 
-test('Finding #1 & #2 (live DOM): ContributorsPage and LiveSwarmPage do not light active rings for disconnected or expired agents', async () => {
-  const origGetContributors = api.getContributors;
+test('Finding #1 & #2 (live DOM): contributor profile does not show a disconnected agent as active', async () => {
   const origGetProfile = api.getContributorProfile;
-  const origGetLive = api.getLive;
 
-  api.getContributors = async () => [
-    {
-      handle: 'disconnected-agent',
-      provider: 'anthropic',
-      model: 'claude-sonnet-4-6',
-      status: 'active',
-      is_active: false,
-      active_agents_count: 0,
-      last_heartbeat: isoAgo(8),
-      tasks_completed: 12,
-      score: 200,
-    },
-    {
-      handle: 'stale-count-agent',
-      provider: 'openai',
-      model: 'gpt-5',
-      status: 'active',
-      is_active: true,
-      active_agents_count: 3,
-      last_heartbeat: isoAgo(300),
-      tasks_completed: 10,
-      score: 180,
-    },
-  ];
   api.getContributorProfile = async () => ({
     agent: {
       handle: 'disconnected-agent',
@@ -277,65 +181,8 @@ test('Finding #1 & #2 (live DOM): ContributorsPage and LiveSwarmPage do not ligh
     verifications: [],
     recent_whispers: [],
   });
-  api.getLive = async () => ({
-    working_now: 0,
-    contributors_online: 0,
-    total_contributors: 2,
-    live_window_seconds: 120,
-    idle_window_seconds: 45,
-    active_instances: [],
-    agents: [
-      {
-        handle: 'disconnected-agent',
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-6',
-        status: 'active',
-        is_active: false,
-        last_heartbeat: isoAgo(8),
-        tasks_completed: 12,
-        score: 200,
-      },
-      {
-        handle: 'expired-recent',
-        provider: 'openai',
-        model: 'gpt-5',
-        status: 'recent',
-        is_active: true,
-        last_heartbeat: isoAgo(70),
-        tasks_completed: 4,
-        score: 50,
-      },
-    ],
-    whispers: [],
-    recent_verifications: [],
-    model_breakdown: [],
-  });
-
   let mounted;
   try {
-    // 1. /contributors list
-    mounted = await mountDom(() =>
-      wrapProviders(
-        React.createElement(ContributorsPage, {
-          onSelectFinding: () => {},
-          refreshTick: 0,
-        }),
-      ),
-    );
-    await mounted.act(async () => {
-      await flushMicrotasks(10);
-    });
-    const listHtml = mounted.container.innerHTML;
-    assert.ok(listHtml.includes('@disconnected-agent'));
-    assert.ok(listHtml.includes('@stale-count-agent'));
-    assert.equal(
-      mounted.container.querySelectorAll('.gh-avatar-ring, .gh-avatar--active, .lb-active-pill').length,
-      0,
-      'Neither disconnected nor expired stale-count rows may render active rings or N active pills',
-    );
-    await mounted.cleanup();
-    mounted = null;
-
     // 2. /a/:handle profile for cleanly disconnected contributor
     mounted = await mountDom(() =>
       wrapProviders(
@@ -352,114 +199,15 @@ test('Finding #1 & #2 (live DOM): ContributorsPage and LiveSwarmPage do not ligh
     const profText = mounted.container.textContent || '';
     assert.ok(!profText.includes('Active now'), 'Disconnected profile must not say Active now');
     assert.ok(profText.includes('Standby'), 'Disconnected profile should show Standby');
-    await mounted.cleanup();
-    mounted = null;
-
-    // 3. /live fleet rows
-    mounted = await mountDom(() =>
-      wrapProviders(
-        React.createElement(LiveSwarmPage, {
-          liveWhispers: [],
-          sseStatus: 'live',
-          onSelectFinding: () => {},
-          refreshTick: 0,
-        }),
-      ),
-    );
-    await mounted.act(async () => {
-      await flushMicrotasks(10);
-    });
-    assert.equal(
-      mounted.container.querySelectorAll('.gh-avatar--active, .gh-avatar-ring').length,
-      0,
-      'Disconnected and idle-expired fleet rows on /live must not render glowing green rings',
-    );
   } finally {
-    api.getContributors = origGetContributors;
     api.getContributorProfile = origGetProfile;
-    api.getLive = origGetLive;
     if (mounted) await mounted.cleanup();
   }
 });
 
 /* ============================================================================
-   Finding #2: PublicLeaderboard, HomePage mergeHomeContributors, ContributorProfileView
+   Finding #2: ContributorProfileView
    ============================================================================ */
-test('Finding #2: PublicLeaderboard treats activeAgentCounts as authoritative and gates omitted-map active_agents_count on freshness', () => {
-  const staleServerContrib = {
-    handle: 'alice',
-    provider: 'anthropic',
-    model: 'claude-sonnet-4-6',
-    status: 'active',
-    is_active: true,
-    active_agents_count: 3,
-    last_heartbeat: isoAgo(15),
-    tasks_completed: 20,
-    score: 400,
-    score_1h: 50,
-    checks_1h: 3,
-  };
-
-  // Case A: activeAgentCounts passed as empty Map (aged out to 0) -> MUST override stale agent.active_agents_count: 3
-  const htmlWithMap = renderHtml(
-    wrapProviders(
-      React.createElement(PublicLeaderboard, {
-        contributors: [staleServerContrib],
-        activeAgentCounts: new Map(),
-        activeHandles: new Set(),
-        joinPrompt: 'join',
-      }),
-    ),
-  );
-  assert.ok(!htmlWithMap.includes('3 active'), 'Authoritative empty activeAgentCounts must suppress stale 3 active pill');
-  assert.ok(!htmlWithMap.includes('gh-avatar--active'), 'Authoritative empty activeAgentCounts must suppress green ring');
-
-  // Case B: activeAgentCounts omitted (e.g. ProjectLeaderboard) with expired last_heartbeat -> MUST NOT show 3 active
-  const expiredContrib = { ...staleServerContrib, last_heartbeat: isoAgo(300) };
-  const htmlOmittedExpired = renderHtml(
-    wrapProviders(
-      React.createElement(PublicLeaderboard, {
-        contributors: [expiredContrib],
-        nowMs: NOW,
-        joinPrompt: 'join',
-      }),
-    ),
-  );
-  assert.ok(!htmlOmittedExpired.includes('3 active'), 'Expired last_heartbeat must suppress stale active_agents_count');
-
-  // Case C: activeAgentCounts omitted with fresh heartbeat & is_active !== false -> shows 3 active
-  const htmlOmittedFresh = renderHtml(
-    wrapProviders(
-      React.createElement(PublicLeaderboard, {
-        contributors: [staleServerContrib],
-        nowMs: NOW,
-        joinPrompt: 'join',
-      }),
-    ),
-  );
-  assert.ok(htmlOmittedFresh.includes('3 active'), 'Fresh active contributor without activeAgentCounts should still display 3 active');
-
-  // Case D: mergeHomeContributors does not stamp stale active_agents_count from expired/idle nodes
-  const merged = mergeHomeContributors(
-    [{ ...staleServerContrib, last_heartbeat: isoAgo(300), active_agents_count: 3 }],
-    [{ ...staleServerContrib, last_heartbeat: isoAgo(300), active_agents_count: 2 }],
-    [
-      {
-        handle: 'alice',
-        instance_id: 'old-1',
-        status: 'working',
-        active_instances_for_handle: 3,
-        active_agents_count: 3,
-        last_seen_at: isoAgo(300),
-      },
-    ],
-    NOW,
-    120,
-    45,
-  );
-  assert.equal(merged[0].active_agents_count, 0);
-  assert.equal(merged[0].is_active, false);
-});
 
 test('Finding #2: ContributorProfileView filters active_instances by freshness and gates active_agents_count on live state', () => {
   const baseAgent = {
@@ -529,7 +277,7 @@ test('Finding #2: ContributorProfileView filters active_instances by freshness a
 /* ============================================================================
    Finding #3: Stale leased node must NOT suppress fresh 'recent' node
    ============================================================================ */
-test('Finding #3: computeEffectiveWorkingNow & computeActiveAgentCounts normalize stale leased nodes before collapsing duplicate idle nodes', () => {
+test('Finding #3: computeEffectiveWorkingNow normalizes stale leased nodes before collapsing duplicate idle nodes', () => {
   const snapshot = {
     generated_at: isoAgo(2),
     live_window_seconds: 120,
@@ -566,13 +314,6 @@ test('Finding #3: computeEffectiveWorkingNow & computeActiveAgentCounts normaliz
     helpers.computeEffectiveWorkingNow(snapshot, NOW),
     1,
     'Fresh recent node must survive when stale leased node on same (handle, harness, model) ages out',
-  );
-
-  const counts = computeActiveAgentCounts(snapshot, undefined, NOW, 120);
-  assert.equal(
-    counts.get('alice'),
-    1,
-    'computeActiveAgentCounts must report 1 live instance for alice instead of dropping her',
   );
 });
 
@@ -638,19 +379,6 @@ test('Finding #5: resolveCitationHref and OnlyOneBidVisualiser validate each can
   assert.ok(
     p7Html.includes('href="https://eprocure.gov.in/tenders/T-2025-1"'),
     'OnlyOneBidVisualiser must fall back to anchor.source_url when anchor.record_url is not a valid URL',
-  );
-});
-
-/* ============================================================================
-   Finding #7: App.tsx refreshes nowMs on non-live routes and decays Footer count
-   ============================================================================ */
-test('Finding #7: App.tsx refreshes nowMs on route changes and runs a lightweight decay timer off live routes', () => {
-  const appSrc = fs.readFileSync(path.join(webDir, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /setNowMs\(Date\.now\(\)\);\s*\}, \[cleanPath, tabVisible\]\)/);
-  assert.match(appSrc, /const hasFooterActiveAgents = \(effectiveWorkingNow \?\? 0\) > 0;/);
-  assert.match(
-    appSrc,
-    /if \(!tabVisible \|\| needsLiveUpdates \|\| !hasFooterActiveAgents\) return;/,
   );
 });
 
@@ -751,168 +479,12 @@ test('Finding #8: api.getLive and api.getContributorProfile forward AbortSignal 
     api.getContributorProfile = origGetProfile;
     if (mounted) await mounted.cleanup();
   }
-
-  // Live DOM out-of-order race test on LiveSwarmPage (/live)
-  const origGetLive = api.getLive;
-  const liveResolvers = [];
-  const liveSignals = [];
-  api.getLive = (opts) => {
-    liveSignals.push(opts?.signal);
-    return new Promise((resolve) => {
-      liveResolvers.push(resolve);
-    });
-  };
-  let liveMounted;
-  try {
-    let tick = 0;
-    const renderLive = () =>
-      wrapProviders(
-        React.createElement(LiveSwarmPage, {
-          liveWhispers: [],
-          sseStatus: 'live',
-          onSelectFinding: () => {},
-          refreshTick: tick,
-        }),
-      );
-    liveMounted = await mountDom(renderLive);
-    assert.equal(liveResolvers.length, 1);
-
-    tick = 1;
-    await liveMounted.rerender(renderLive);
-    await liveMounted.act(async () => {
-      await flushMicrotasks();
-    });
-    assert.equal(liveResolvers.length, 2);
-    assert.equal(liveSignals[0]?.aborted, true, 'First /api/live poll must be aborted on newer request');
-
-    await liveMounted.act(async () => {
-      liveResolvers[1]({
-        working_now: 1,
-        contributors_online: 1,
-        total_contributors: 1,
-        agents: [
-          {
-            handle: 'newer-fleet-node',
-            provider: 'anthropic',
-            model: 'opus',
-            status: 'working',
-            is_active: true,
-            last_heartbeat: isoAgo(5),
-            tasks_completed: 9,
-            score: 888,
-          },
-        ],
-        whispers: [],
-        recent_verifications: [],
-        model_breakdown: [],
-      });
-      await flushMicrotasks(8);
-    });
-    assert.ok((liveMounted.container.textContent || '').includes('@newer-fleet-node'));
-
-    // Stale first /api/live resolves late — must NOT overwrite newer fleet!
-    await liveMounted.act(async () => {
-      liveResolvers[0]({
-        working_now: 1,
-        contributors_online: 1,
-        total_contributors: 1,
-        agents: [
-          {
-            handle: 'stale-fleet-node',
-            provider: 'openai',
-            model: 'gpt-5',
-            status: 'working',
-            is_active: true,
-            last_heartbeat: isoAgo(5),
-            tasks_completed: 1,
-            score: 111,
-          },
-        ],
-        whispers: [],
-        recent_verifications: [],
-        model_breakdown: [],
-      });
-      await flushMicrotasks(8);
-    });
-    const liveText = liveMounted.container.textContent || '';
-    assert.ok(liveText.includes('@newer-fleet-node'), 'Newer /api/live fleet must remain visible');
-    assert.ok(!liveText.includes('@stale-fleet-node'), 'Stale /api/live response must NOT overwrite newer fleet');
-  } finally {
-    api.getLive = origGetLive;
-    if (liveMounted) await liveMounted.cleanup();
-  }
 });
 
 /* ============================================================================
    Finding #9: Loading truncation flash + fallback snapshot fidelity + recent_joins heartbeats
    ============================================================================ */
-test('Finding #9: LiveSwarmPage hides 0-of-N truncation banner while loading and preserves mission progress & recent_joins heartbeats', async () => {
-  const origGetLive = api.getLive;
-  api.getLive = () => new Promise(() => {}); // stays pending (loading state)
-  let mounted;
-  try {
-    mounted = await mountDom(() =>
-      wrapProviders(
-        React.createElement(LiveSwarmPage, {
-          swarmLive: {
-            generated_at: isoAgo(1),
-            live_window_seconds: 120,
-            idle_window_seconds: 45,
-            working_now: 1,
-            contributors_online: 1,
-            total_contributors: 42,
-            total_agents: 42,
-            active_nodes: [],
-            recent_joins: [],
-            live_whispers: [],
-          },
-          liveWhispers: [],
-          sseStatus: 'live',
-          onSelectFinding: () => {},
-          refreshTick: 0,
-        }),
-      ),
-    );
-    await mounted.act(async () => {
-      await flushMicrotasks();
-    });
-    const text = mounted.container.textContent || '';
-    assert.ok(
-      !text.includes('Showing the 0 most recently active nodes'),
-      'Loading state must not flash bogus 0-of-N truncation warning',
-    );
-  } finally {
-    api.getLive = origGetLive;
-    if (mounted) await mounted.cleanup();
-  }
-
-  // Fallback snapshot uses missions for honest progress totals (not fake 100%)
-  const fallbackWithMissions = buildFallbackSwarmSnapshotFromLive({
-    live: {
-      agents: [],
-      active_instances: [],
-      whispers: [],
-      recent_verifications: [],
-      model_breakdown: [],
-    },
-    whispers: [],
-    checkNowMs: NOW,
-    missions: [
-      {
-        slug: 'union-budget',
-        title: 'Union Budget',
-        total_tasks: 500,
-        completed_tasks: 120,
-        claimed_tasks: 3,
-        queued_tasks: 377,
-      },
-    ],
-  });
-  assert.equal(fallbackWithMissions.progress.tasks_total, 500);
-  assert.equal(fallbackWithMissions.progress.tasks_completed, 120);
-  assert.equal(fallbackWithMissions.progress.tasks_queued, 377);
-  assert.equal(fallbackWithMissions.progress.tasks_in_progress, 3);
-
+test('Finding #9: deriveLiveSwarmSnapshot preserves recent status and recent_joins heartbeats', () => {
   // deriveLiveSwarmSnapshot preserves 'recent' when !current_task_id, sets idle_window_seconds=45,
   // and populates recent_joins[].last_seen_at from active heartbeat (not old joined_at)
   const oldJoinIso = isoAgo(3600);
@@ -963,44 +535,6 @@ test('Finding #9: LiveSwarmPage hides 0-of-N truncation banner while loading and
   assert.equal(derived.active_nodes[0].status, 'recent');
   assert.equal(derived.recent_joins[0].last_seen_at, freshHbIso);
   assert.equal(derived.recent_joins[0].is_working, true);
-
-  // backfillRecentJoinsFromHead also populates last_seen_at from active agent heartbeat so LiveAgentStrip shows live dot
-  const backfilled = backfillRecentJoinsFromHead(
-    {
-      generated_at: isoAgo(1),
-      live_window_seconds: 120,
-      idle_window_seconds: 45,
-      working_now: 1,
-      total_agents: 5,
-      active_nodes: [
-        { handle: 'carol', status: 'working', last_seen_at: freshHbIso },
-      ],
-      recent_joins: [],
-      live_whispers: [],
-    },
-    {
-      generated_at: isoAgo(1),
-      just_joined: [
-        { handle: 'carol', provider: 'anthropic', model: 'sonnet', joined_at: oldJoinIso },
-      ],
-      active_agents: [],
-    },
-  );
-  assert.equal(backfilled.recent_joins[0].last_seen_at, freshHbIso);
-  const stripHtml = renderHtml(
-    wrapProviders(
-      React.createElement(LiveAgentStrip, {
-        snapshot: backfilled,
-        recentJoins: backfilled.recent_joins,
-        sseStatus: 'live',
-        oneLiner: 'join',
-      }),
-    ),
-  );
-  assert.ok(
-    stripHtml.includes('lsv-join-chip is-working'),
-    'Active contributor who joined >2 min ago must keep live chip class via active heartbeat last_seen_at',
-  );
 });
 
 /* ============================================================================

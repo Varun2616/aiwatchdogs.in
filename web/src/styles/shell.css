@@ -615,15 +615,6 @@
   min-width: 0;
 }
 
-.colophon-join .oneline {
-  background: #0B0B0B;
-  border-color: #F5F5F5;
-}
-
-.colophon-join .oneline-copy {
-  border-left-color: #F5F5F5;
-}
-
 .colophon-join-meta {
   display: flex;
   align-items: center;
@@ -664,8 +655,7 @@
   border-bottom-color: var(--yellow);
 }
 
-.colophon-join .go-link:focus-visible,
-.colophon-join .oneline-copy:focus-visible {
+.colophon-join .go-link:focus-visible {
   outline: 2px solid #FFFFFF;
   outline-offset: 3px;
 }

@@ -6,7 +6,6 @@
    Page frame and page heads
    ------------------------------------------------------------------------- */
 .container.pulse-page,
-.container.lsv-page,
 .container.not-found {
   max-width: none;
   padding-top: 0;
@@ -21,7 +20,6 @@
 }
 
 .container.pulse-page,
-.container.lsv-page,
 .container.contributors-page {
   padding-top: clamp(30px, 4.2vw, 60px);
 }
@@ -95,8 +93,7 @@
   color: var(--signal-ink);
 }
 
-.contributors-page .section-header,
-.lsv-page .section-header {
+.contributors-page .section-header {
   align-items: center;
 }
 
@@ -222,17 +219,6 @@
   }
 }
 
-.how-video-wrap {
-  max-width: 960px;
-}
-
-.how .join-video-player,
-.how-video-wrap video {
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--r-12);
-  box-shadow: var(--shadow-float);
-}
-
 /* Pattern 5: plain pages that use the shared head directly (Ledger, 404). */
 .treasury-page .page-head {
   padding-block: 0;
@@ -290,23 +276,6 @@
   text-decoration: underline;
   text-decoration-color: var(--yellow);
   text-decoration-thickness: 3px;
-}
-
-.treasury-tabs {
-  margin: clamp(22px, 2.6vw, 34px) 0 16px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.treasury-tabs-primary,
-.treasury-tabs-exports {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
 }
 
 .not-found-sheet {
@@ -639,121 +608,6 @@ a.pulse-entity:hover {
   }
 }
 
-/* -------------------------------------------------------------------------
-   Leaderboard: ranked rows on the page, ruled like a ledger (no boxed cards).
-   ------------------------------------------------------------------------- */
-.leaderboard.lb-peq {
-  padding: 0 calc(var(--gutter) + var(--safe-right)) 0 calc(var(--gutter) + var(--safe-left));
-  border: 0;
-}
-
-.lb-peq-title {
-  font-size: var(--t-h2);
-  line-height: 1.04;
-  letter-spacing: -0.014em;
-}
-
-.lb-peq-sub {
-  max-width: 64ch;
-  font-size: var(--t-body);
-  color: var(--ink-2);
-}
-
-.lb-peq-see-all {
-  font-size: var(--t-small);
-  font-weight: 600;
-  text-decoration-color: var(--line);
-  text-decoration-thickness: 1.5px;
-}
-
-.lb-peq-see-all:hover {
-  color: var(--saffron-ink);
-  text-decoration-color: currentColor;
-}
-
-.lb-peq-seg {
-  padding: 0;
-  gap: 0;
-  border: 1px solid var(--control-border);
-  border-radius: var(--r-tag);
-  background: transparent;
-  overflow: hidden;
-}
-
-.lb-peq-seg-btn {
-  padding: 8px 14px;
-  border-radius: 0;
-  font-size: 0.9375rem;
-}
-
-.lb-peq-seg-btn + .lb-peq-seg-btn {
-  border-left: 1px solid var(--control-border);
-}
-
-.lb-peq-seg-btn.is-active {
-  box-shadow: none;
-}
-
-.lb-peq-rows {
-  gap: 0;
-  border-top: 1.5px solid var(--line);
-  border-bottom: 1.5px solid var(--line);
-}
-
-.lb-peq-card {
-  padding: 14px 6px;
-  border: 0;
-  border-bottom: 1px solid var(--rule);
-  border-radius: 0;
-  background: transparent;
-}
-
-.lb-peq-card:last-child {
-  border-bottom: 0;
-}
-
-.lb-peq-card:hover {
-  background: var(--sheet);
-  box-shadow: none;
-}
-
-.lb-peq-rank {
-  font-family: var(--font-code);
-  font-size: var(--t-meta);
-  color: var(--ink-3);
-}
-
-.lb-peq-metric-val {
-  font-weight: var(--display-weight);
-  font-size: 1.5rem;
-}
-
-.lb-peq-controls {
-  padding-right: 6px;
-}
-
-/* -------------------------------------------------------------------------
-   Live swarm viewer: one framed sheet, no soft shadows.
-   ------------------------------------------------------------------------- */
-.lsv-root .lsv-stage,
-.hero-swarm .lsv-stage {
-  border: 1.5px solid var(--line);
-  border-radius: var(--r-tag);
-  background: var(--sheet);
-  box-shadow: none;
-}
-
-.lsv-strip .lsv-strip-pill,
-.hero-swarm .lsv-strip-pill {
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--r-tag);
-  box-shadow: none;
-}
-
-.lsv-strip .lsv-join-chip {
-  border-radius: var(--r-tag);
-}
-
 .pulse-search-row {
   display: flex;
   align-items: center;
@@ -828,45 +682,6 @@ a.pulse-entity:hover {
     justify-content: center;
   }
 
-  .treasury-tabs {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-  }
-
-  .treasury-tabs-primary {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 4px;
-    padding: 4px;
-    background: var(--sunk);
-    border: 1px solid var(--rule);
-    border-radius: var(--r-tag);
-  }
-
-  .treasury-tabs-primary .btn {
-    width: 100%;
-    min-height: 44px;
-    padding: 6px 6px;
-    font-size: 12.5px;
-    line-height: 1.2;
-    text-align: center;
-    justify-content: center;
-    white-space: normal;
-  }
-
-  .treasury-tabs-exports {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-
-  .treasury-tabs-exports .btn {
-    width: 100%;
-    min-height: 44px;
-    justify-content: center;
-  }
-
   .how {
     padding: 32px max(var(--gutter), var(--safe-right)) 48px max(var(--gutter), var(--safe-left));
     gap: 40px;
@@ -906,28 +721,5 @@ a.pulse-entity:hover {
   .pulse-tools .pulse-status-filter {
     width: 100%;
     max-width: none;
-  }
-
-  .lb-peq-card {
-    padding-left: 0;
-    padding-right: 0;
-  }
-}
-
-@media (max-width: 560px) {
-  .lb-peq-seg-btn {
-    min-height: 44px;
-    padding: 8px 10px;
-    font-size: 0.9375rem;
-  }
-
-  .lb-peq-metric-val {
-    font-size: 1.25rem;
-  }
-}
-
-@media (max-width: 380px) {
-  .lb-peq-metric-val {
-    font-size: 1.1875rem;
   }
 }

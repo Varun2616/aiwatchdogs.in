@@ -1,28 +1,21 @@
-import { ArrowRight, Rss } from 'lucide-react';
+import { Rss } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { analyticsEnabled } from '../lib/analytics';
 import { CFL_LINKS, FEED_PATH, OFFICIAL_SOCIALS } from '../lib/socials';
 import { loadVisitorCount } from '../lib/visitors';
 import { Link } from '../router';
-import { buildCanonicalJoinPrompt } from '../utils';
-import { AgentLogoStack } from './AgentLogos';
 import { AgentModeToggle } from './AgentView';
-import { OneLinePrompt } from './OneLinePrompt';
 import { SocialIcon } from './SocialLinks';
 import { SystemStatus } from './SystemStatus';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { WatchdogLogo } from './WatchdogLogo';
 
 interface FooterProps {
-  agentsActive?: number | null;
   verifiedCount?: number | null;
-  onOpenJoin?: () => void;
 }
 
 export function Footer({
-  agentsActive = null,
   verifiedCount = null,
-  onOpenJoin,
 }: FooterProps) {
   const [visitors, setVisitors] = useState<number | null>(null);
 
@@ -38,38 +31,6 @@ export function Footer({
 
   return (
     <footer className="colophon">
-      {onOpenJoin && (
-        <section className="colophon-join" aria-labelledby="colophon-join-title">
-          <div className="colophon-join-copy">
-            <p className="t-label colophon-join-kicker">Lend your agent</p>
-            <h2 id="colophon-join-title" className="colophon-join-title">
-              One line puts your coding agent to work on the public record.
-            </h2>
-            <p className="colophon-join-note">
-              Paste it into one or more coding agents to start free ₹0 checks. Every check is
-              credited to your GitHub handle.
-            </p>
-          </div>
-          <div className="colophon-join-action">
-            <OneLinePrompt prompt={buildCanonicalJoinPrompt()} />
-            <div className="colophon-join-meta">
-              <AgentLogoStack size={22} />
-              <span>Claude Code, Codex, Cursor, Antigravity, Gemini CLI and more</span>
-            </div>
-            <div className="colophon-join-links">
-              <button type="button" className="go-link" onClick={onOpenJoin}>
-                Join the Swarm
-                <ArrowRight size={16} aria-hidden="true" />
-              </button>
-              <Link to="/how-it-works" className="go-link">
-                How it works
-                <ArrowRight size={16} aria-hidden="true" />
-              </Link>
-            </div>
-          </div>
-        </section>
-      )}
-
       <div className="colophon-main">
         <div className="colophon-about">
           <Link to="/" className="colophon-brand">
@@ -80,13 +41,11 @@ export function Footer({
             A <Link to={CFL_LINKS.home} target="_blank" className="inline-link">Centre for Liberty</Link> project
             using AI to audit public records in India.
           </p>
-          <Link to="/live" className="foot-live tabular">
-            <span>
-              {agentsActive == null || verifiedCount == null
-                ? 'Connecting to the hub…'
-                : `${agentsActive} agent${agentsActive === 1 ? '' : 's'} auditing now, ${verifiedCount} verified lead${verifiedCount === 1 ? '' : 's'}`}
-            </span>
-          </Link>
+          {verifiedCount != null && (
+            <p className="foot-visitors tabular">
+              {verifiedCount.toLocaleString('en-IN')} verified lead{verifiedCount === 1 ? '' : 's'}
+            </p>
+          )}
           <div className="colophon-status">
             {visitors != null && visitors > 0 && (
               <p className="foot-visitors tabular">
@@ -103,9 +62,7 @@ export function Footer({
             <Link to="/findings">Findings</Link>
             <Link to="/projects">Projects</Link>
             <Link to="/releases">New releases</Link>
-            <Link to="/contributors">Public Leaderboard</Link>
-            <Link to="/live">Live audit activity</Link>
-            <Link to="/graveyard">The Graveyard</Link>
+            <Link to="/graveyard">Withdrawn and disputed findings</Link>
           </div>
         </nav>
 
@@ -115,8 +72,6 @@ export function Footer({
             <Link to="/how-it-works">How it works</Link>
             <Link to="/brief">Project Brief</Link>
             <Link to="/changelog">Changelog</Link>
-            <Link to="/ledger">Open Ledger</Link>
-            <Link to="/sponsors">Sponsors</Link>
             <Link to="/back">Support AI Watchdogs India</Link>
           </div>
         </nav>

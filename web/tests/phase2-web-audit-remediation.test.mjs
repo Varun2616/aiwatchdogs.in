@@ -23,9 +23,6 @@ const mods = await loadWebModules([
   'src/components/Toast.tsx',
   'src/components/AgentView.tsx',
   'src/components/Header.tsx',
-  'src/components/ProjectLeaderboard.tsx',
-  'src/components/PublicLeaderboard.tsx',
-  'src/components/LiveSwarmViewer.tsx',
   'src/components/ErrorBoundary.tsx',
   'src/components/FindingsCalendar.tsx',
   'src/components/AgentLogos.tsx',
@@ -41,7 +38,6 @@ const mods = await loadWebModules([
   'src/pages/FindingsPage.tsx',
   'src/pages/GraveyardPage.tsx',
   'src/pages/ReleasesPage.tsx',
-  'src/pages/TreasurySponsorsPage.tsx',
   'src/pages/ContributorsPage.tsx',
 ]);
 
@@ -52,9 +48,6 @@ const { getVoterId, getMyVote, setMyVote } = mods['src/lib/votes.ts'];
 const { ToastProvider } = mods['src/components/Toast.tsx'];
 const { AgentViewProvider } = mods['src/components/AgentView.tsx'];
 const { Header } = mods['src/components/Header.tsx'];
-const { ProjectLeaderboard } = mods['src/components/ProjectLeaderboard.tsx'];
-const { PublicLeaderboard } = mods['src/components/PublicLeaderboard.tsx'];
-const { LiveSwarmViewer } = mods['src/components/LiveSwarmViewer.tsx'];
 const { ErrorBoundary } = mods['src/components/ErrorBoundary.tsx'];
 const { FindingsCalendar } = mods['src/components/FindingsCalendar.tsx'];
 const { resolveUniqueHarnessModels } = mods['src/components/AgentLogos.tsx'];
@@ -64,13 +57,12 @@ const { FindingDrawer } = mods['src/components/FindingDrawer.tsx'];
 const { isExcludedEditorialFinding } = mods['src/components/visuals/shared.ts'];
 const { SourceDiscoveryVisualizer } = mods['src/components/visuals/SourceDiscoveryVisualizer.tsx'];
 const { BudgetAuditVisualizer } = mods['src/components/visuals/BudgetAuditVisualizer.tsx'];
-const { HomePage, mergeHomeContributors } = mods['src/pages/HomePage.tsx'];
+const { HomePage } = mods['src/pages/HomePage.tsx'];
 const { ChangelogPage } = mods['src/pages/ChangelogPage.tsx'];
 const { MissionsPage } = mods['src/pages/MissionsPage.tsx'];
 const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
 const { GraveyardPage } = mods['src/pages/GraveyardPage.tsx'];
 const { ReleasesPage } = mods['src/pages/ReleasesPage.tsx'];
-const { TreasurySponsorsPage } = mods['src/pages/TreasurySponsorsPage.tsx'];
 const { ContributorsPage } = mods['src/pages/ContributorsPage.tsx'];
 
 function wrapProviders(child) {
@@ -145,111 +137,9 @@ test('WEB-02: Header mobile navigation dialog includes a Close button inside #mo
 });
 
 /* ============================================================================
-   WEB-03 & WEB-20: ProjectLeaderboard & PublicLeaderboard
-   ============================================================================ */
-test('WEB-03 & WEB-20: ProjectLeaderboard keeps windowed-only rank #26+ rows out of All-Time totals and PublicLeaderboard syncs defaultMetric', async () => {
-  const allTimeAgents = [
-    { handle: 'top1', score: 500, tasks_completed: 50, checks_total: 50, score_1h: 0, checks_1h: 0 },
-  ];
-  const hourAgents = [
-    { handle: 'rank26', score: 10, window_score: 10, tasks_completed: 1, score_1h: 10, checks_1h: 1 },
-  ];
-
-  // 1h window shows rank26; switching to All time excludes windowed-only rank26 and preserves totalTasks=50
-  const mounted = await mountDom(() =>
-    wrapProviders(
-      React.createElement(ProjectLeaderboard, {
-        title: 'Project leaderboard',
-        allTimeAgents,
-        hourAgents,
-        totalContributors: 26,
-        joinPrompt: 'join',
-      }),
-    ),
-  );
-  try {
-    assert.match(mounted.container.textContent, /@rank26/, 'Hourly window shows rank26');
-    const allTimeBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) =>
-      /All time/i.test(b.textContent || ''),
-    );
-    assert.ok(allTimeBtn, 'All time tab exists');
-    await mounted.act(async () => {
-      allTimeBtn.click();
-    });
-    assert.match(mounted.container.textContent, /@top1/, 'All time view shows top1');
-    assert.doesNotMatch(
-      mounted.container.textContent,
-      /@rank26/,
-      'All time view must NOT display windowed-only rank26 with fabricated 1h totals',
-    );
-    assert.doesNotMatch(
-      mounted.container.textContent,
-      /51 checks/,
-      'totalTasks must NOT add windowed-only rank26 check count into all-time sum',
-    );
-  } finally {
-    await mounted.cleanup();
-  }
-
-  // WEB-20: PublicLeaderboard updates metric when defaultMetric switches on quiet projects
-  const quietContributors = [
-    { handle: 'quiet_user', score: 100, tasks_completed: 12, checks_total: 12, score_1h: 0, checks_1h: 0 },
-  ];
-  const lbMounted = await mountDom(() =>
-    wrapProviders(
-      React.createElement(PublicLeaderboard, {
-        title: 'Quiet leaderboard',
-        contributors: quietContributors,
-        defaultMetric: 'points',
-        joinPrompt: 'join',
-      }),
-    ),
-  );
-  try {
-    const checksBtnBefore = Array.from(lbMounted.container.querySelectorAll('button')).find((b) =>
-      b.textContent?.trim() === 'Checks',
-    );
-    assert.equal(checksBtnBefore?.getAttribute('aria-pressed'), 'false');
-    await lbMounted.rerender(() =>
-      wrapProviders(
-        React.createElement(PublicLeaderboard, {
-          title: 'Quiet leaderboard',
-          contributors: quietContributors,
-          defaultMetric: 'checks',
-          joinPrompt: 'join',
-        }),
-      ),
-    );
-    const checksBtnAfter = Array.from(lbMounted.container.querySelectorAll('button')).find((b) =>
-      b.textContent?.trim() === 'Checks',
-    );
-    assert.equal(
-      checksBtnAfter?.getAttribute('aria-pressed'),
-      'true',
-      'PublicLeaderboard must sync metric to checks when defaultMetric changes while quiet on All time',
-    );
-  } finally {
-    await lbMounted.cleanup();
-  }
-});
-
-/* ============================================================================
    WEB-04 & WEB-07: HomePage hourly refresh decay + Disputed count alignment
    ============================================================================ */
-test('WEB-04 & WEB-07: mergeHomeContributors respects snapshot freshness, HomePage clears expired idle hourContribs, and Disputed includes under_editorial_review', async () => {
-  // WEB-04 unit: fresher head decaying to 0 must NOT be overwritten by stale hourContribs
-  const decayed = mergeHomeContributors(
-    [{ handle: 'alice', score: 500, tasks_completed: 10, score_1h: 0, checks_1h: 0 }],
-    [{ handle: 'alice', score: 500, tasks_completed: 10, score_1h: 100, checks_1h: 10 }],
-    [],
-    Date.now(),
-    120,
-    45,
-    false,
-  );
-  assert.equal(decayed[0].score_1h, 0, 'Fresher head score_1h=0 must not be clobbered by stale hourContribs');
-  assert.equal(decayed[0].checks_1h, 0, 'Fresher head checks_1h=0 must not be clobbered by stale hourContribs');
-
+test('WEB-04 & WEB-07: HomePage renders with disputed and under-review counts', async () => {
   // Homepage renders cleanly after #466 simplified layout (totals strip & status panel removed).
   const html = renderHtml(
     wrapProviders(
@@ -515,58 +405,6 @@ test('WEB-08, WEB-21, WEB-22: FindingDrawer renders secondary/evidence_urls, ali
 });
 
 /* ============================================================================
-   WEB-09: LiveSwarmViewer roster close button stays usable when overflowCount -> 0
-   ============================================================================ */
-test('WEB-09: LiveSwarmViewer roster drawer has explicit close button and Escape dismissal even when overflowCount drops to 0', async () => {
-  const nowIso = new Date().toISOString();
-  const makeSnap = (liveCount) => ({
-    generated_at: nowIso,
-    live_window_seconds: 120,
-    working_now: liveCount,
-    contributors_online: liveCount,
-    total_contributors: 5,
-    total_agents: 5,
-    active_nodes: liveCount > 0
-      ? [{ handle: 'live_one', status: 'working', role: 'auditor', last_seen_at: nowIso }]
-      : [
-          { handle: 'u1', status: 'idle', last_seen_at: '2026-01-01T00:00:00Z' },
-          { handle: 'u2', status: 'idle', last_seen_at: '2026-01-01T00:00:00Z' },
-          { handle: 'u3', status: 'idle', last_seen_at: '2026-01-01T00:00:00Z' },
-          { handle: 'u4', status: 'idle', last_seen_at: '2026-01-01T00:00:00Z' },
-          { handle: 'u5', status: 'idle', last_seen_at: '2026-01-01T00:00:00Z' },
-        ],
-    recent_joins: [],
-    live_whispers: [],
-  });
-
-  const mounted = await mountDom(() =>
-    wrapProviders(React.createElement(LiveSwarmViewer, { snapshot: makeSnap(1) })),
-  );
-  try {
-    const morePill = mounted.container.querySelector('.lsv-more-pill');
-    assert.ok(morePill, 'overflow pill visible while 1 live + 4 standby');
-    await mounted.act(async () => {
-      morePill.click();
-    });
-    assert.ok(mounted.container.querySelector('.lsv-roster'), 'roster opens');
-
-    // Now live agent drops offline -> overflowCount becomes 0 and .lsv-more-pill unmounts
-    await mounted.rerender(() =>
-      wrapProviders(React.createElement(LiveSwarmViewer, { snapshot: makeSnap(0) })),
-    );
-    assert.equal(mounted.container.querySelector('.lsv-more-pill'), null);
-    const closeBtn = mounted.container.querySelector('button[aria-label="Close agent roster"]');
-    assert.ok(closeBtn, 'Close button inside .lsv-roster must remain available when overflowCount=0');
-    await mounted.act(async () => {
-      closeBtn.click();
-    });
-    assert.equal(mounted.container.querySelector('.lsv-roster'), null, 'Roster closes cleanly');
-  } finally {
-    await mounted.cleanup();
-  }
-});
-
-/* ============================================================================
    WEB-10: ErrorBoundary overlay alertdialog focus entry + Escape dismissal
    ============================================================================ */
 test('WEB-10: ErrorBoundary overlay alertdialog traps focus and dismisses on Escape', async () => {
@@ -772,7 +610,7 @@ test('WEB-13: ChangelogPage scrolls once per hash and does not re-scroll on Show
 /* ============================================================================
    WEB-14, WEB-15, WEB-19, WEB-23: MissionsPage ServerPagedTasks + redirects + jump bar
    ============================================================================ */
-test('WEB-14, WEB-15, WEB-19, WEB-23: MissionsPage clamps out-of-range task pages, avoids mount picker double-fetch, preserves redirect query/hash, and hides dead #project-tasks', async () => {
+test('WEB-14, WEB-15, WEB-19, WEB-23: MissionsPage clamps out-of-range task pages, loads tasks without a picker fetch, preserves redirect query/hash, and hides dead #project-tasks', async () => {
   const origDetail = api.getMissionDetail;
   const origTasks = api.getProjectTasks;
   let openPickerCalls = 0;
@@ -856,8 +694,7 @@ test('WEB-14, WEB-15, WEB-19, WEB-23: MissionsPage clamps out-of-range task page
       '/projects/police-finances?finding=f-99#project-tasks',
       'Canonical slug redirect must preserve ?finding= and #hash',
     );
-    // WEB-15: picker must NOT abort and double-fetch status=open when peer_checks_open > 0
-    assert.equal(openPickerCalls, 1, 'ServerPagedTasks must fetch status=open once on mount (no double-fetch)');
+    assert.equal(openPickerCalls, 0, 'The task picker is gone, so nothing should fetch its list');
     assert.ok(tableCalls >= 1);
 
     // WEB-14: Clicking Next into an empty shrunk page clamps back to Page 1 cleanly
@@ -993,7 +830,7 @@ test('WEB-17 & WEB-23: GraveyardPage and ReleasesPage guard error counts, preser
       /Results unavailable/,
       'GraveyardPage must show Results unavailable on error instead of 0 retired leads',
     );
-    const projSelect = gMounted.container.querySelector('select[aria-label="Filter the graveyard by project"]');
+    const projSelect = gMounted.container.querySelector('select[aria-label="Filter withdrawn findings by project"]');
     assert.ok(
       projSelect?.querySelector('option[value="police-finances"]'),
       'Unmatched ?project= must render a matching fallback option',
@@ -1051,71 +888,6 @@ test('WEB-17 & WEB-23: GraveyardPage and ReleasesPage guard error counts, preser
   } finally {
     api.getReleases = origReleases;
     if (rMounted) await rMounted.cleanup();
-  }
-});
-
-/* ============================================================================
-   WEB-18: TreasurySponsorsPage shows error instead of Page 1 rows on Page 2 failure
-   ============================================================================ */
-test('WEB-18: TreasurySponsorsPage hides stale Page 1 ledger rows when Page 2 pagination fails', async () => {
-  const origTreasury = api.getTreasury;
-  const origSponsors = api.getSponsors;
-  api.getSponsors = async () => ({ sponsors: [], total: 0, total_inr: 0, total_pledged_inr: 0 });
-  api.getTreasury = async ({ offset }) => {
-    if (offset > 0) throw new Error('503 Temporary Error');
-    return {
-      total: 60,
-      offset: 0,
-      limit: 25,
-      has_more: true,
-      summary: {
-        pledged_inr: 0,
-        received_cash_inr: 1000,
-        in_kind_compute_inr: 0,
-        total_outflow_inr: 0,
-        net_cash_balance_inr: 1000,
-      },
-      entries: [
-        {
-          id: 'tx-page1',
-          entry_date: '2026-12-01',
-          counterparty: 'Page One Donor',
-          description: 'Page one entry',
-          entry_type: 'cash_donation',
-          settlement_status: 'received',
-          signed_amount_inr: 1000,
-        },
-      ],
-    };
-  };
-
-  const mounted = await mountDom(
-    () => wrapProviders(React.createElement(TreasurySponsorsPage, { mode: 'ledger' })),
-    { url: 'https://aiwatchdogs.in/ledger' },
-  );
-  try {
-    await mounted.act(async () => {
-      await flushMicrotasks(12);
-    });
-    assert.match(mounted.container.textContent, /Page One Donor/);
-    const nextBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) =>
-      /Next/i.test(b.textContent || ''),
-    );
-    assert.ok(nextBtn);
-    await mounted.act(async () => {
-      nextBtn.click();
-      await flushMicrotasks(12);
-    });
-    assert.doesNotMatch(
-      mounted.container.textContent,
-      /Page One Donor/,
-      'Page 1 rows must NOT remain displayed under Page 2 of 3 when Page 2 fails',
-    );
-    assert.match(mounted.container.textContent, /Could not load treasury ledger transactions/);
-  } finally {
-    api.getTreasury = origTreasury;
-    api.getSponsors = origSponsors;
-    await mounted.cleanup();
   }
 });
 
@@ -1305,95 +1077,6 @@ test('REV-W01: BudgetAuditVisualizer keeps rti_filed/official_response_logged as
     'Live top_divergences row enriched with quorum_stale=true must render pv-div-bar--review',
   );
   assert.match(html, /Recheck pending/, 'Enriched stale-quorum row must carry Recheck pending label');
-});
-
-/* ============================================================================
-   REV-W02: HomePage compares client-clock headReceivedAtMs vs hourFetchedAtMs
-            so skewed browser UTC clocks never drop fresh hourly scores
-   ============================================================================ */
-test('REV-W02: HomePage uses client-clock headReceivedAtMs vs hourFetchedAtMs (immune to browser/server UTC skew)', async () => {
-  const origGetContributors = api.getContributors;
-  api.getContributors = async () => [
-    { handle: 'alice', score: 500, tasks_completed: 20, score_1h: 120, checks_1h: 6 },
-  ];
-
-  // Server head.generated_at is 10 minutes in the future relative to browser Date.now()
-  const futureServerIso = new Date(Date.now() + 10 * 60_000).toISOString();
-  const makeHead = (generatedAt, aliceScore1h) => ({
-    generated_at: generatedAt,
-    stats: {
-      tasks_completed: 20,
-      tasks_queued: 5,
-      findings_verified: 1,
-      findings_peer_review: 0,
-      findings_cleared: 0,
-      findings_disputed: 0,
-      findings_under_review: 0,
-      findings_corrected: 0,
-      findings_retracted: 0,
-      agents_total: 1,
-      agents_active: 1,
-    },
-    missions: [],
-    top_contributors: [
-      { handle: 'alice', score: 500, tasks_completed: 20, score_1h: aliceScore1h, checks_1h: aliceScore1h > 0 ? 6 : 0 },
-    ],
-    active_agents: [],
-    recent_findings: [],
-    whispers: [],
-  });
-
-  let mounted;
-  try {
-    mounted = await mountDom(() =>
-      wrapProviders(
-        React.createElement(HomePage, {
-          head: makeHead(futureServerIso, 0),
-          swarmLive: null,
-          effectiveWorkingNow: 1,
-          sseStatus: 'live',
-          loading: false,
-          onOpenJoin: () => {},
-          onSelectFinding: () => {},
-        }),
-      ),
-    );
-    await mounted.act(async () => {
-      await flushMicrotasks(12);
-    });
-    assert.match(
-      mounted.container.textContent,
-      /\+120/,
-      'Fresh hourContribs resolved after head must win even when server head.generated_at is 10m ahead of browser clock',
-    );
-
-    // Later a newer head arrives (with server timestamp 10m BEHIND browser clock) showing decayed 0
-    const pastServerIso = new Date(Date.now() - 10 * 60_000).toISOString();
-    await mounted.rerender(() =>
-      wrapProviders(
-        React.createElement(HomePage, {
-          head: makeHead(pastServerIso, 0),
-          swarmLive: null,
-          effectiveWorkingNow: 1,
-          sseStatus: 'live',
-          loading: false,
-          onOpenJoin: () => {},
-          onSelectFinding: () => {},
-        }),
-      ),
-    );
-    await mounted.act(async () => {
-      await flushMicrotasks(8);
-    });
-    assert.doesNotMatch(
-      mounted.container.textContent,
-      /\+120/,
-      'Newer head received after hourContribs must win even when server head.generated_at is behind browser clock',
-    );
-  } finally {
-    api.getContributors = origGetContributors;
-    if (mounted) await mounted.cleanup();
-  }
 });
 
 /* ============================================================================

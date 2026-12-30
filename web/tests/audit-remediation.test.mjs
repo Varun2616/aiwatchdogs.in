@@ -236,14 +236,6 @@ test('M20: client.getHead and deriveLiveSwarmSnapshot preserve github_verified a
     globalThis.fetch = origFetch;
   }
 
-  const homeSrc = readSrc('pages/HomePage.tsx');
-  assert.match(homeSrc, /github_verified:\s*Boolean\(node\.github_verified\)/);
-  assert.match(homeSrc, /coding_agent:\s*node\.coding_agent/);
-  assert.match(homeSrc, /coding_agent_model:\s*node\.coding_agent_model/);
-
-  const liveSrc = readSrc('pages/LiveSwarmPage.tsx');
-  assert.match(liveSrc, /github_verified:\s*Boolean\(a\.github_verified\)/);
-  assert.match(liveSrc, /github_verified:\s*Boolean\(n\.github_verified\)/);
 });
 
 // ---------------------------------------------------------------------------
@@ -372,8 +364,8 @@ test('L8: visitors.loadVisitorCount resets pending on failure so subsequent call
 test('H19: ContributorsPage, MissionsPage, App, and FindingDrawer clear stale state & protect navigation history', () => {
   const contributorsSrc = readSrc('pages/ContributorsPage.tsx');
   assert.match(contributorsSrc, /setProfile\(null\)/);
-  assert.match(contributorsSrc, /if \(error\)[\s\S]{0,260}Could not find contributor/);
-  assert.match(contributorsSrc, /profileMatchesHandle/);
+  assert.match(contributorsSrc, /error\s*\? `Could not find contributor/);
+  assert.match(contributorsSrc, /normalize\(profile\.agent\.handle\) === target/);
 
   const missionsSrc = readSrc('pages/MissionsPage.tsx');
   assert.match(missionsSrc, /setDetail\(null\)/);
@@ -466,10 +458,9 @@ test('L8: safeInternalPath href wrapping, AgentView hash preservation, dialog st
 
   const headerSrc = readSrc('components/Header.tsx');
   assert.match(headerSrc, /cleanPath === '\/missions'/);
-  assert.match(headerSrc, /cleanPath === '\/leaderboard'/);
 
   const appSrc = readSrc('App.tsx');
-  assert.match(appSrc, /if \(!tabVisible \|\| !needsLiveUpdates\) return;/);
+  assert.match(appSrc, /if \(!isHome \|\| !tabVisible\) return;/);
 
   // C-L5: dead unwired SSE hook removed cleanly
   assert.equal(fs.existsSync(path.join(webDir, 'src/hooks/useSwarmStream.ts')), false);

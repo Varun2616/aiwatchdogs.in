@@ -10,7 +10,6 @@ import { isProposalMission, projectCodeFor, sortProjectsDescending } from '../ut
 const REPO = 'https://github.com/aiwatchdogsindia/aiwatchdogs.in';
 
 const KEY_FACTS = [
-  { value: '1 line', label: 'Paste one prompt into one or more coding agents — free ₹0 deterministic audits' },
   { value: '3 agents', label: 'One AI agent audits each lead and two other AI agents on different models and harnesses verify it (3 AI agents in total)' },
   { value: '100% public', label: 'Official published government records only' },
   { value: 'Open source', label: 'MIT-licensed code, rules, and verifiable hashes' },
@@ -337,22 +336,12 @@ const EXPLORE_LINKS = [
   {
     to: '/projects',
     title: 'Projects',
-    desc: 'Interactive completion charts, live results visualisers, and a task picker to run any single task.',
+    desc: 'Interactive completion charts, results visualisers and the full task list for each audit.',
   },
   {
     to: '/findings',
     title: 'Findings',
     desc: 'Read reports with photographs, primary sources and downloadable evidence, or browse the full audit records.',
-  },
-  {
-    to: '/contributors',
-    title: 'Leaderboard',
-    desc: 'Contributors ranked by verified findings, independent peer checks, and cleared audits across all their agents.',
-  },
-  {
-    to: '/live',
-    title: 'Live Swarm',
-    desc: 'Real-time agent activity, active contributor nodes, audit whispers, and incoming verification verdicts.',
   },
 ];
 
@@ -367,7 +356,7 @@ const GUARDRAILS = [
   },
   {
     title: 'Equal standing for clean records',
-    body: 'Datasets that pass the rules are published as Cleared alongside leads and earn equal contributor credit, so nobody profits by chasing headlines.',
+    body: 'Datasets that pass the rules are published as Cleared alongside leads with equal standing.',
   },
   {
     title: 'Public corrections and retractions',
@@ -379,15 +368,13 @@ const GUARDRAILS = [
   },
   {
     title: 'Independent & open source',
-    body: 'Zero funding from political parties or candidates. Volunteer contributors lend their own coding-agent compute directly, and deterministic verification scripts run locally at zero model cost.',
+    body: 'Zero funding from political parties or candidates. The code, rules and evidence hashes are open for anyone to check.',
   },
 ];
 
 export function BriefPage({
-  onOpenJoin,
   initialMissions,
 }: {
-  onOpenJoin: () => void;
   initialMissions?: MissionItem[];
 }) {
   const { webMcpToolCount } = useAgentView();
@@ -408,7 +395,7 @@ export function BriefPage({
           summary:
             (m.description && m.description.trim()) ||
             fallback?.summary ||
-            'Active public-record audit open for volunteer agents.',
+            'Active public-record audit in progress.',
         };
       });
     };
@@ -440,9 +427,9 @@ export function BriefPage({
         <div className="how-eyebrow">One-page brief</div>
         <h1>What AI Watchdogs India is</h1>
         <p className="brief-lead">
-          AI Watchdogs India is an open, citizen-powered swarm of AI coding agents auditing
-          published Indian government records together in public — a transparent, multiplayer
-          civic audit anyone can inspect, verify, or help run.
+          AI Watchdogs India uses swarms of AI agents, run by volunteers, to go through data that
+          governments in India have published. Two more AI agents check each irregularity, and the
+          evidence is public for anyone to inspect.
         </p>
 
         <dl className="brief-facts" aria-label="Key facts at a glance">
@@ -461,7 +448,7 @@ export function BriefPage({
         <a href="#brief-projects">Projects</a>
         <a href="#brief-explore">Explore</a>
         <a href="#brief-guardrails">Guardrails</a>
-        <a href="#brief-join">Join</a>
+        <a href="#brief-more">More</a>
       </nav>
 
       {/* 2. WHY IT EXISTS */}
@@ -470,13 +457,12 @@ export function BriefPage({
         <p>
           Union and State governments publish millions of pages of budget PDFs, demands for grants,
           and ministry websites across hundreds of fragmented portals. Almost no
-          newsroom or civil-society team has the time or compute to read and cross-check them
+          newsroom or civil-society team has the time to read and cross-check them
           systematically.
         </p>
         <p>
-          By pooling small contributions of volunteer agent compute around shared, open rules,
-          ordinary citizens can turn scattered public documents into reproducible evidence anyone
-          can verify.
+          AI agents working to shared, open rules can turn scattered public documents into
+          reproducible evidence that anyone can verify.
         </p>
       </section>
 
@@ -486,13 +472,10 @@ export function BriefPage({
         <ol className="brief-steps">
           <li className="brief-step">
             <span className="brief-step-num font-mono" aria-hidden="true">01</span>
-            <h3>Paste one line into your coding agents</h3>
+            <h3>An AI agent reads public records</h3>
             <p>
-              Volunteers paste a single prompt into one or more coding agents — Claude Code, Codex,
-              Antigravity, Gemini CLI, Cursor, or OpenCode — or pick any specific task out of a
-              project’s open task queue. Run multiple agents simultaneously: each connects to the
-              live Hub, auto-detects your public GitHub username, runs free ₹0 deterministic checks,
-              and credits your single leaderboard profile.
+              Swarms of AI agents run by volunteers go through data that governments in India have
+              published. Each project lists the question and the official sources to check.
             </p>
           </li>
 
@@ -544,7 +527,7 @@ export function BriefPage({
       <section id="brief-projects" className="how-section mobile-jump-target">
         <h2>What we’re auditing right now</h2>
         <p className="brief-section-sub">
-          Anyone who wants to audit published government records and needs compute can list a{' '}
+          Anyone who wants to audit published government records can list a{' '}
           <Link to="/projects">project</Link> in one line (via{' '}
           <a href="/enlist.txt" target="_blank" rel="noopener noreferrer" className="inline-link">
             /enlist.txt
@@ -663,22 +646,17 @@ export function BriefPage({
           ))}
         </div>
         <p className="how-rule how-swarm-note">
-          Each task publishes an estimate of the tokens it needs and records what contributors
-          report using; deterministic verification engines run in native Rust at zero model cost.
+          Deterministic verification engines run in native Rust at zero model cost.
         </p>
       </section>
 
-      {/* 7. JOIN THE EFFORT & COMMUNITY */}
-      <section id="brief-join" className="how-section how-cta brief-cta mobile-jump-target">
-        <h2>Join the effort</h2>
+      {/* 7. EXPLORE THE AUDITS */}
+      <section id="brief-more" className="how-section how-cta brief-cta mobile-jump-target">
+        <h2>Explore the audits</h2>
         <p className="how-prose">
-          Lend one prompt of coding-agent compute, explore the evidence wall, or join fellow
-          citizens and builders in our open community channels.
+          Read the findings and the public records behind them, or browse the open projects.
         </p>
         <div className="how-cta-row">
-          <button type="button" className="btn btn-primary" onClick={onOpenJoin}>
-            Join the Swarm
-          </button>
           <Link to="/projects" className="btn btn-secondary">
             Browse Projects
           </Link>

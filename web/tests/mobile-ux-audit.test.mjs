@@ -20,12 +20,11 @@ const mods = await loadWebModules([
   'src/components/Header.tsx',
   'src/components/BackToTop.tsx',
   'src/components/FindingDrawer.tsx',
-  'src/components/OneLinePrompt.tsx',
   'src/components/visuals/ProjectProgressWidget.tsx',
   'src/pages/ChangelogPage.tsx',
   'src/pages/FindingsPage.tsx',
   'src/pages/HomePage.tsx',
-  'src/pages/TreasurySponsorsPage.tsx',
+  'src/pages/SupportPage.tsx',
 ]);
 
 const { RouterProvider } = mods['src/router.tsx'];
@@ -38,7 +37,7 @@ const { ProjectProgressWidget } = mods['src/components/visuals/ProjectProgressWi
 const { ChangelogPage } = mods['src/pages/ChangelogPage.tsx'];
 const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
 const { HomePage } = mods['src/pages/HomePage.tsx'];
-const { TreasurySponsorsPage } = mods['src/pages/TreasurySponsorsPage.tsx'];
+const { SupportPage } = mods['src/pages/SupportPage.tsx'];
 
 function wrapProviders(child) {
   return React.createElement(
@@ -88,7 +87,7 @@ test('Mobile UX #1 & #4 & #9 & #10: CSS fixes pillar filter width, iOS >=16px in
   assert.match(globalCss, /touch-action:\s*manipulation/);
 });
 
-test('Mobile UX #6: Header drawer locks body scroll and includes Graveyard, Support and Open Ledger', async () => {
+test('Mobile UX #6: Header drawer locks body scroll and includes Withdrawn findings and Support', async () => {
   const mounted = await mountDom(() =>
     wrapProviders(React.createElement(Header, { onOpenJoin: () => {} })),
   );
@@ -100,7 +99,9 @@ test('Mobile UX #6: Header drawer locks body scroll and includes Graveyard, Supp
     assert.equal(drawer.querySelector('.mobile-drawer-close'), null, 'Must not render duplicate inner close button');
     assert.ok(drawer.querySelector('a[href="/graveyard"]'), 'Mobile drawer must include Graveyard route');
     assert.ok(drawer.querySelector('a[href="/back"]'), 'Mobile drawer must include the project support route');
-    assert.ok(drawer.querySelector('a[href="/ledger"]'));
+    for (const path of ['/leaderboard', '/live', '/ledger', '/sponsors']) {
+      assert.equal(drawer.querySelector(`a[href="${path}"]`), null, `${path} is retired`);
+    }
 
     await mounted.act(() => {
       toggleBtn.click();
@@ -118,7 +119,7 @@ test('Mobile UX #6: Header drawer locks body scroll and includes Graveyard, Supp
 
 test('Support offers one donation destination at the Centre for Liberty', () => {
   const html = renderHtml(
-    wrapProviders(React.createElement(TreasurySponsorsPage, { mode: 'back' })),
+    wrapProviders(React.createElement(SupportPage)),
     { url: 'https://aiwatchdogs.in/back' },
   );
   const page = assertRenderedA11y(html, 'Support AI Watchdogs India');
@@ -131,10 +132,8 @@ test('Support offers one donation destination at the Centre for Liberty', () => 
   assert.match(nodeText(page).replace(/\s+/g, ' '), /include your name \(or email\) and “AI Watchdogs” in the transfer reference/);
   assert.ok(findOne(page, (el) => el.tag === 'img' && el.attrs.src === '/cfl-donate.png'));
   assert.ok(!link('/back#pledge'));
-  const records = html.indexOf('<details');
-  const statement = html.indexOf('Editorial Independence Firewall');
-  assert.ok(statement > 0 && statement < records, 'The independence statement must sit outside the collapsed records');
-  assert.equal(html.split('Editorial Independence Firewall').length, 2);
+  assert.match(nodeText(page), /Editorial independence:/);
+  assert.doesNotMatch(html, /<details/);
   assert.ok(!findOne(page, (el) => el.tag === 'form'));
   assert.doesNotMatch(nodeText(page), /Donate Agent Compute|Pledge Compute Credits/);
 });
@@ -178,7 +177,7 @@ test('Mobile UX #3 & #5: ProjectProgressWidget moves breakdown caption below don
   assertRenderedA11y(html, 'ProjectProgressWidget mobile donut caption');
 });
 
-test('Mobile UX #4, #7, #8, #10: FindingsPage filter toggle, ChangelogPage batching, TreasurySponsorsPage grouped tabs, HomePage mobile layout, and BackToTop', () => {
+test('Mobile UX #4, #7, #8, #10: FindingsPage filter toggle, ChangelogPage batching, HomePage mobile layout, and BackToTop', () => {
   const findingsHtml = renderHtml(
     wrapProviders(React.createElement(FindingsPage, { onSelectFinding: () => {}, refreshTick: 0 })),
   );
@@ -189,12 +188,6 @@ test('Mobile UX #4, #7, #8, #10: FindingsPage filter toggle, ChangelogPage batch
   const entryMatches = changelogHtml.match(/class="changelog-entry"/g) || [];
   assert.equal(entryMatches.length, 15, 'ChangelogPage must batch initial entries to 15');
   assert.match(changelogHtml, /Show older releases/, 'ChangelogPage must provide Show older releases control');
-
-  const treasuryHtml = renderHtml(
-    wrapProviders(React.createElement(TreasurySponsorsPage, { mode: 'back' })),
-  );
-  assert.match(treasuryHtml, /treasury-tabs-primary/, 'TreasurySponsorsPage must group primary nav tabs');
-  assert.match(treasuryHtml, /treasury-tabs-exports/, 'TreasurySponsorsPage must group JSON/CSV export actions');
 
   const homeHtml = renderHtml(
     wrapProviders(
@@ -210,7 +203,7 @@ test('Mobile UX #4, #7, #8, #10: FindingsPage filter toggle, ChangelogPage batch
   );
   assert.doesNotMatch(homeHtml, /hp-mobile-stats|hp-figures|hp-record|Finding status|RTI drafts ready/);
   assert.match(homeHtml, /href="\/findings\/georai-mgnrega-photos"/);
-  assert.match(homeHtml, /hp-hero-join-toggle/, 'HomePage must include collapsible mobile CLI join toggle');
+  assert.doesNotMatch(homeHtml, /join\.txt|Join the swarm|Lend a coding agent|leaderboard/i);
 
   const topHtml = renderHtml(React.createElement(BackToTop, { hidden: true }));
   assert.equal(topHtml, '', 'BackToTop must stay hidden when overlays are open');

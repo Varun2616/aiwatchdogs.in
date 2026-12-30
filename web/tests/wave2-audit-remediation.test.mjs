@@ -42,7 +42,6 @@ const mods = await loadWebModules([
   'src/pages/ReleasesPage.tsx',
   'src/pages/FindingsPage.tsx',
   'src/pages/HomePage.tsx',
-  'src/pages/TreasurySponsorsPage.tsx',
 ]);
 
 const utils = mods['src/utils.ts'];
@@ -75,7 +74,6 @@ const {
 } = mods['src/pages/ReleasesPage.tsx'];
 const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
 const { HomePage } = mods['src/pages/HomePage.tsx'];
-const { TreasurySponsorsPage } = mods['src/pages/TreasurySponsorsPage.tsx'];
 
 const wrapProviders = (el) =>
   React.createElement(RouterProvider, null, React.createElement(ToastProvider, null, el));
@@ -188,9 +186,7 @@ test('VF-W2-H01 (live DOM): ServerPagedTasks blocks 1-char q requests, shows hin
       await flushTicks(80);
     });
     const searchInput = mounted.container.querySelector('.task-search');
-    const pickerInput = mounted.container.querySelector('.project-task-picker-filter');
     assert.ok(searchInput, 'Server-paged task table search input must render');
-    assert.ok(pickerInput, 'Server-paged task picker search input must render');
 
     // 1. Type 1 char in main task table search & submit form
     await setInputValue(mounted, searchInput, 'a');
@@ -213,23 +209,7 @@ test('VF-W2-H01 (live DOM): ServerPagedTasks blocks 1-char q requests, shows hin
     );
     assert.doesNotMatch(mounted.container.textContent, /Could not load tasks/, 'No 422 error banner allowed');
 
-    // 2. Type 1 char in picker search
-    await setInputValue(mounted, pickerInput, 'z');
-    await mounted.act(async () => {
-      await flushTicks(360);
-    });
-    assert.match(
-      mounted.container.textContent,
-      /Type at least 2 characters to search open tasks/i,
-      '1-character picker search must show inline 2-char hint',
-    );
-    assert.equal(
-      seenTaskUrls.some((u) => new URL(u, 'https://aiwatchdogs.in').searchParams.get('q') === 'z'),
-      false,
-      'Must never fire picker GET /tasks?q=z (1 character)',
-    );
-
-    // 3. Type 2 chars in main task table search & submit -> MUST fire cleanly
+    // 2. Type 2 chars in main task table search & submit -> MUST fire cleanly
     await setInputValue(mounted, searchInput, 'ab');
     await mounted.act(async () => {
       searchForm.dispatchEvent(new mounted.window.Event('submit', { bubbles: true, cancelable: true }));
@@ -531,9 +511,9 @@ function extractTopLevelCssProps(text) {
   return map;
 }
 
-test('VF-W2-M01: zero eager-vs-lazy CSS cascade inversions across projects, finding-badges, and live-swarm-viewer', () => {
+test('VF-W2-M01: zero eager-vs-lazy CSS cascade inversions across projects and finding-badges', () => {
   const eagerFiles = ['tokens.css', 'global.css', 'tags-home.css', 'agent-view.css', 'system.css', 'shell.css', 'pages.css'];
-  const lazyFiles = ['avatar-strip.css', 'finding-badges.css', 'live-swarm-viewer.css', 'profile.css', 'projects.css'];
+  const lazyFiles = ['avatar-strip.css', 'finding-badges.css', 'profile.css', 'projects.css'];
   const eagerProps = new Map();
   for (const f of eagerFiles) {
     for (const [sel, props] of extractTopLevelCssProps(readWeb(`src/styles/${f}`))) {
@@ -563,9 +543,6 @@ test('VF-W2-M01: zero eager-vs-lazy CSS cascade inversions across projects, find
 
   const badgesProps = extractTopLevelCssProps(readWeb('src/styles/finding-badges.css'));
   assert.equal(badgesProps.get('.drawer-p7-value-num')?.['font-weight'], 'var(--display-weight)');
-
-  const lsvProps = extractTopLevelCssProps(readWeb('src/styles/live-swarm-viewer.css'));
-  assert.equal(lsvProps.get('.container.lsv-page')?.['padding-bottom'], '0');
 });
 
 test('VF-W2-M02: .lsv-instance-badge base styles live in avatar-strip.css so direct /a/:handle loads them', () => {
@@ -576,13 +553,6 @@ test('VF-W2-M02: .lsv-instance-badge base styles live in avatar-strip.css so dir
   assert.equal(badgeRule.background, 'var(--sunk)');
   assert.equal(badgeRule.border, '1px solid var(--rule-strong)');
   assert.equal(badgeRule['font-size'], '11.5px');
-
-  const lsvProps = extractTopLevelCssProps(readWeb('src/styles/live-swarm-viewer.css'));
-  assert.equal(
-    lsvProps.get('.lsv-instance-badge'),
-    undefined,
-    'live-swarm-viewer.css should not duplicate unscoped .lsv-instance-badge',
-  );
   assert.match(readWeb('src/components/GitHubAvatar.tsx'), /avatar-strip\.css/);
   assert.match(readWeb('src/components/ContributorProfileView.tsx'), /GitHubAvatar/);
 });
@@ -800,12 +770,10 @@ test('VF-W2-M06: ErrorBoundary eliminates "this This view", renders dismissible 
       await overlayMounted.cleanup();
     }
 
-    // 3. App.tsx wires overlay + onDismiss + dynamic resetKey on JoinModal & FindingDrawer
+    // 3. App.tsx wires overlay + onDismiss + dynamic resetKey on FindingDrawer
     const appSrc = readWeb('src/App.tsx');
-    assert.doesNotMatch(appSrc, /resetKey="join-modal"/, 'JoinModal ErrorBoundary must not use static resetKey');
     assert.match(appSrc, /label="this view"/);
     assert.match(appSrc, /label="the finding dossier"[\s\S]*?onDismiss=\{handleCloseFinding\}/);
-    assert.match(appSrc, /label="the join dialog"[\s\S]*?onDismiss=\{handleCloseJoin\}/);
   } finally {
     console.error = origErr;
   }
@@ -964,31 +932,11 @@ test('VF-W2-M07: is_demo_sample findings and is_demo_entry ledger rows render vi
     assert.match(homeHtml, /badge-demo-sample/);
     assert.match(homeHtml, /Demo \/ sample/);
 
-    // 5. TreasurySponsorsPage demo ledger entry
-    const treasuryMounted = await mountDom(
-      () =>
-        wrapProviders(
-          React.createElement(TreasurySponsorsPage, {
-            mode: 'ledger',
-            onOpenJoin: () => {},
-          }),
-        ),
-      { url: 'https://aiwatchdogs.in/ledger' },
-    );
-    try {
-      await treasuryMounted.act(async () => {
-        await flushTicks(60);
-      });
-      assert.match(treasuryMounted.container.innerHTML, /badge-demo-sample/);
-      assert.match(treasuryMounted.container.textContent, /Demo \/ sample/);
-    } finally {
-      await treasuryMounted.cleanup();
-    }
   } finally {
     globalThis.fetch = origFetch;
   }
 
-  // 6. WCAG AA contrast for .badge-demo-sample & .dossier-demo-notice in both themes
+  // 5. WCAG AA contrast for .badge-demo-sample & .dossier-demo-notice in both themes
   const themes = parseCssThemeVars(readWeb('src/styles/tokens.css'));
   assertWcagContrast(
     themes.light,

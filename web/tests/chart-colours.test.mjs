@@ -2,12 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { contrastRatio, loadWebModules, parseCssThemeVars, webDir } from './helpers/renderHarness.mjs';
+import { contrastRatio, parseCssThemeVars, webDir } from './helpers/renderHarness.mjs';
 
 const read = (file) => readFileSync(path.join(webDir, file), 'utf8');
-const mods = await loadWebModules(['src/components/LiveSwarmViewer.tsx', 'src/lib/theme.ts']);
-const { ROLE_VISUALS } = mods['src/components/LiveSwarmViewer.tsx'];
-const { themed } = mods['src/lib/theme.ts'];
 
 function oklab(hex) {
   const [r, g, b] = hex.match(/[0-9a-f]{2}/gi).map((part) => {
@@ -70,16 +67,6 @@ test('Categories within a project chart have distinct colours in both themes', (
     assertDistinct(
       { done: resolve('var(--pv-done)'), claimed: resolve('var(--pv-claimed)'), open: resolve('var(--pv-open)') },
       `${theme} project progress`,
-    );
-  }
-});
-
-test('Live viewer legend roles have distinct colours in both themes', () => {
-  for (const theme of ['light', 'dark']) {
-    const legend = ['auditor', 'peer_verifier', 'adjudicator', 'live_ready'];
-    assertDistinct(
-      Object.fromEntries(legend.map((role) => [role, themed(ROLE_VISUALS[role].color, theme)])),
-      `${theme} live viewer`,
     );
   }
 });

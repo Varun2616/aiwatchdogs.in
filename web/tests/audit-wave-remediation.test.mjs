@@ -73,120 +73,27 @@ test('G1-G2: vite.config.ts scopes /.well-known proxies (never shadows security.
 });
 
 /* ============================================================================
-   GROUP 3: App.tsx, HomePage.tsx, Footer.tsx, NotFoundPage, TreasurySponsorsPage
+   GROUP 3: App.tsx, HomePage.tsx, Footer.tsx, NotFoundPage
    ============================================================================ */
 
-test('G3: mergeWhispersNewestFirst satisfies strict weak ordering across mixed event_id / non-event_id items', () => {
-  const { mergeWhispersNewestFirst } = mods.App;
-  const a = { event_id: 10, agent_handle: 'a', created_at: '2026-04-01T10:00:00Z', message: 'A' };
-  const b = { agent_handle: 'b', created_at: '2026-04-01T10:00:00Z', message: 'B' }; // no event_id, same timestamp
-  const c = { event_id: 9, agent_handle: 'c', created_at: '2026-04-01T10:00:00Z', message: 'C' };
-  const d = { event_id: 2, agent_handle: 'd', created_at: '2026-04-01T12:00:00Z', message: 'D newer time' };
-
-  const p1 = mergeWhispersNewestFirst([a, b], [c, d]);
-  const p2 = mergeWhispersNewestFirst([c, d], [b, a]);
-  const p3 = mergeWhispersNewestFirst([], [b, c, a, d]);
-
-  const ids = (arr) => arr.map((x) => x.message);
-  assert.deepEqual(ids(p1), ids(p2));
-  assert.deepEqual(ids(p1), ids(p3));
-  // Newer timestamp must sort ahead of older timestamps regardless of event_id
-  assert.equal(p1[0].message, 'D newer time');
-  // Among identical timestamps, higher numeric event_id sorts ahead of lower, and items with event_id ahead of missing
-  assert.equal(p1[1].message, 'A');
-  assert.equal(p1[2].message, 'C');
-  assert.equal(p1[3].message, 'B');
-});
-
-test('G3: computePollLiveStatus & isSwarmSnapshotFresher enforce honest live status and newest-snapshot counts (no Math.max resurrection)', () => {
-  const { computePollLiveStatus, isSwarmSnapshotFresher } = mods.App;
-  const now = 1_750_000_000_000;
-
-  assert.equal(
-    computePollLiveStatus({
-      needsLiveUpdates: true,
-      headError: null,
-      swarmError: null,
-      headLoading: false,
-      swarmLiveLoading: false,
-      nowMs: now,
-      lastSwarmSuccessAt: now - 5_000,
-      lastHeadSuccessAt: now - 5_000,
-    }),
-    'live',
-  );
-  // Stale swarm snapshot (>120s) must NOT claim 'live'
-  assert.equal(
-    computePollLiveStatus({
-      needsLiveUpdates: true,
-      headError: null,
-      swarmError: null,
-      headLoading: false,
-      swarmLiveLoading: false,
-      nowMs: now,
-      lastSwarmSuccessAt: now - 130_000,
-      lastHeadSuccessAt: now - 5_000,
-    }),
-    'reconnecting',
-  );
-  // Both stale/failing -> offline
-  assert.equal(
-    computePollLiveStatus({
-      needsLiveUpdates: true,
-      headError: 'HTTP 503',
-      swarmError: 'HTTP 503',
-      headLoading: false,
-      swarmLiveLoading: false,
-      nowMs: now,
-      lastSwarmSuccessAt: now - 350_000,
-      lastHeadSuccessAt: now - 350_000,
-    }),
-    'offline',
-  );
-  // Swarm error while head is fresh -> reconnecting (degraded), NOT live
-  assert.equal(
-    computePollLiveStatus({
-      needsLiveUpdates: true,
-      headError: null,
-      swarmError: 'HTTP 502',
-      headLoading: false,
-      swarmLiveLoading: false,
-      nowMs: now,
-      lastSwarmSuccessAt: now - 10_000,
-      lastHeadSuccessAt: now - 5_000,
-    }),
-    'reconnecting',
-  );
-
-  assert.equal(
-    isSwarmSnapshotFresher('2026-04-02T12:00:00Z', '2026-04-02T12:00:10Z', 1000, 1000),
-    true,
-  );
-  assert.equal(
-    isSwarmSnapshotFresher('2026-04-02T12:00:00Z', '2026-04-02T11:59:00Z', 2000, 1000),
-    false,
-  );
-
+test('G3: App sequences head polls, renders NotFoundPage, and never resurrects retracted counts', () => {
   const appSrc = readWeb('src/App.tsx');
   const homeSrc = readWeb('src/pages/HomePage.tsx');
-  // Request-id sequencing on head and swarm polls
   assert.match(appSrc, /headSeqRef/);
-  assert.match(appSrc, /swarmSeqRef/);
-  // Unknown SPA paths render NotFoundPage, /ledger /sponsors /back render TreasurySponsorsPage
   assert.match(appSrc, /NotFoundPage/);
-  assert.match(appSrc, /TreasurySponsorsPage/);
-  assert.match(appSrc, /cleanPath === '\/ledger'/);
-  assert.match(appSrc, /cleanPath === '\/sponsors'/);
   assert.match(appSrc, /cleanPath === '\/back'/);
   // No Math.max resurrecting retracted verified counts
   assert.doesNotMatch(appSrc, /Math\.max\(\s*headVerified/);
   assert.doesNotMatch(homeSrc, /Math\.max\(\s*head\.verified_findings/);
+});
 
-  const treasurySrc = readWeb('src/pages/TreasurySponsorsPage.tsx');
-  assert.match(treasurySrc, /committed_compute_usd/);
-  assert.match(treasurySrc, /fulfilled_compute_usd/);
-  assert.match(treasurySrc, /api\.getTreasury/);
-  assert.match(treasurySrc, /api\.getSponsors/);
+test('Retired crowdsourcing pages lead to a live page', () => {
+  const { RETIRED_ROUTES, resolveRouteTitle } = mods.App;
+  assert.deepEqual(Object.keys(RETIRED_ROUTES).sort(), ['/contributors', '/leaderboard', '/ledger', '/live', '/sponsors']);
+  for (const target of Object.values(RETIRED_ROUTES)) {
+    assert.ok(!(target in RETIRED_ROUTES), `${target} must not redirect again`);
+    assert.doesNotMatch(resolveRouteTitle(target), /Page Not Found/);
+  }
 });
 
 /* ============================================================================
@@ -703,24 +610,7 @@ test('G7: routeToMarkdownPath resolves /findings?finding=ID and aliases, prompt 
    GROUP 8: Accessibility & WCAG Contrast (uses shared WCAG 2.1 0.04045 contrastRatio)
    ============================================================================ */
 
-test('G8: Accessibility fixes (LiveSwarmViewer, JoinModal, no nested interactive controls, FindingsCalendar, ProjectVisuals) and WCAG >= 4.5:1 .lsv-hub-count contrast', () => {
-  const lsvSrc = readWeb('src/components/LiveSwarmViewer.tsx');
-  // Must NOT have aria-live="polite" on ticking freshness span
-  assert.doesNotMatch(lsvSrc, /lsv-freshness[^>]*aria-live="polite"|aria-live="polite"[^>]*lsv-freshness/);
-  // Must pause 1s timer when !inView
-  assert.match(lsvSrc, /if \(!tabVisible \|\| !inView\) return;/);
-  // Legend must not be aria-hidden="true"
-  assert.doesNotMatch(lsvSrc, /className="lsv-legend"[^>]*aria-hidden="true"/);
-  // Arrow-key tab navigation
-  assert.match(lsvSrc, /ArrowRight/);
-
-  const joinSrc = readWeb('src/components/JoinModal.tsx');
-  assert.match(joinSrc, /aria-describedby="join-modal-desc"/);
-
-  const lbSrc = readWeb('src/components/PublicLeaderboard.tsx');
-  assert.doesNotMatch(lbSrc, /role="link"\s*\n?\s*tabIndex=\{0\}/);
-  assert.match(lbSrc, /coding_agent_model \|\| agent\.model/);
-
+test('G8: Accessibility fixes (no nested interactive controls, FindingsCalendar, ProjectVisuals) and WCAG >= 4.5:1 .lsv-hub-count contrast', () => {
   const contribSrc = readWeb('src/pages/ContributorsPage.tsx');
   assert.doesNotMatch(contribSrc, /role="link"\s*\n?\s*tabIndex=\{0\}/);
 
@@ -920,12 +810,6 @@ test('G9: theme-init.js handles stale chunk errors; useDialogFocus handles posit
 
   // Verify timer cleanup on unmount across UI components (EyebrowBar removed in VF-L15)
   for (const file of [
-    // The footer's copy timer lives in the shared one-line prompt it renders.
-    'src/components/OneLinePrompt.tsx',
-    'src/components/JoinModal.tsx',
-    'src/components/LiveAgentStrip.tsx',
-    'src/components/LiveSwarmViewer.tsx',
-    'src/pages/HowItWorksPage.tsx',
     'src/pages/MissionsPage.tsx',
   ]) {
     const src = readWeb(file);

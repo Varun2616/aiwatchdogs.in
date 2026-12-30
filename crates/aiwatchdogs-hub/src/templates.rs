@@ -989,8 +989,6 @@ pub fn render_sitemap_xml(
         "/",
         "/projects",
         "/findings",
-        "/live",
-        "/leaderboard",
         "/how-it-works",
         "/brief",
         "/changelog",

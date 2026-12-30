@@ -29,9 +29,7 @@ const mods = await loadWebModules([
   'src/components/AgentView.tsx',
   'src/components/VoteButtons.tsx',
   'src/components/FindingCard.tsx',
-  'src/components/LiveSwarmViewer.tsx',
   'src/pages/MissionsPage.tsx',
-  'src/pages/TreasurySponsorsPage.tsx',
   'src/pages/FindingsPage.tsx',
   'src/pages/GraveyardPage.tsx',
   'src/pages/ReleasesPage.tsx',
@@ -52,9 +50,7 @@ const { ToastProvider } = mods['src/components/Toast.tsx'];
 const { AgentViewProvider, AgentViewPanel } = mods['src/components/AgentView.tsx'];
 const { VoteButtons } = mods['src/components/VoteButtons.tsx'];
 const { FindingCard } = mods['src/components/FindingCard.tsx'];
-const { LiveSwarmViewer, ROLE_VISUALS } = mods['src/components/LiveSwarmViewer.tsx'];
 const { MissionsPage, hasMethodologyVisualSummary } = mods['src/pages/MissionsPage.tsx'];
-const { TreasurySponsorsPage } = mods['src/pages/TreasurySponsorsPage.tsx'];
 const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
 const { GraveyardPage } = mods['src/pages/GraveyardPage.tsx'];
 const { ReleasesPage } = mods['src/pages/ReleasesPage.tsx'];
@@ -169,7 +165,7 @@ test('WA-01: latestTally and VoteButtons preserve un-vote and vote-flip tallies 
 /* ============================================================================
    WA-02 & WV-01 & WV-06: MissionsPage TaskPicker, W1 0-batch, CSV/JSON URLs
    ============================================================================ */
-test('WA-02, WV-01, WV-06: MissionsPage decouples TaskPicker from search, renders W1 at 0 batches, and guards download URLs', async () => {
+test('WA-02, WV-01, WV-06: MissionsPage clears the task table on an empty search, renders W1 at 0 batches, and guards download URLs', async () => {
   // WV-06: W1 renders WebsiteAuditVisualizer even when has_summary_data === false / 0 batches
   assert.equal(hasMethodologyVisualSummary('W1', undefined), true);
   assert.equal(hasMethodologyVisualSummary('W1', { has_summary_data: false }), true);
@@ -283,13 +279,6 @@ test('WA-02, WV-01, WV-06: MissionsPage decouples TaskPicker from search, render
     assert.equal(csvLink.getAttribute('href'), '/api/missions/only-one-bid/documents.csv');
     assert.equal(jsonLink.getAttribute('href'), '/api/missions/only-one-bid/coverage.json');
 
-    // Verify TaskPicker rendered initially
-    const pickerBefore = mounted.container.querySelector('.task-picker-card, [aria-label="Pick a specific open task"]');
-    assert.ok(
-      pickerBefore || mounted.container.textContent.includes('Open Tender Audit #1'),
-      'TaskPicker should be visible before search',
-    );
-
     // WA-02: Type a non-matching query into the lower task table search input
     const tableSearch = mounted.container.querySelector('#project-task-search, input[type="search"]');
     assert.ok(tableSearch, 'Lower task table search input should exist');
@@ -305,125 +294,16 @@ test('WA-02, WV-01, WV-06: MissionsPage decouples TaskPicker from search, render
       await flushMicrotasks(12);
     });
 
-    // TaskPicker must STILL be visible with its open task despite lower-table counts.open === 0
-    assert.match(
+    assert.doesNotMatch(
       mounted.container.textContent,
       /Open Tender Audit #1/,
-      'TaskPicker must remain intact when lower task search matches zero open tasks',
+      'A search with no matches must clear the task table',
     );
   } finally {
     api.getMissionDetail = origGetMissionDetail;
     api.getProjectTasks = origGetProjectTasks;
     api.getContributors = origGetContributors;
     if (mounted) await mounted.cleanup();
-  }
-});
-
-/* ============================================================================
-   WA-03: LiveSwarmViewer role colours
-   ============================================================================ */
-test('WA-03: LiveSwarmViewer role labels meet AA contrast in both themes', async () => {
-  for (const [role, { color }] of Object.entries(ROLE_VISUALS)) {
-    for (const [theme, bg] of [['light', '#FFFFFF'], ['dark', '#0B0B0B'], ['dark', '#171717']]) {
-      const ratio = contrastRatio(themed(color, theme), bg);
-      assert.ok(ratio >= 4.5, `${role} on ${bg} has contrast ${ratio.toFixed(2)}:1`);
-    }
-  }
-
-  // Live DOM dark-mode render verifies discoverer/reader/synthesizer dots & vars do NOT leak raw light colors
-  const nowIso = new Date().toISOString();
-  const snap = {
-    generated_at: nowIso,
-    live_window_seconds: 120,
-    working_now: 3,
-    active_leases_count: 3,
-    total_agents: 3,
-    tasks_completed_total: 10,
-    tasks_last_hour: 3,
-    active_nodes: [
-      {
-        handle: 'scout_one',
-        display_name: 'scout_one',
-        status: 'working',
-        role: 'source_discoverer',
-        provider: 'anthropic',
-        model: 'claude',
-        current_task_id: 't1',
-        current_task_title: 'Discover portal PDFs',
-        current_project_slug: 'p1',
-        progress_pct: 40,
-        tasks_completed: 2,
-        verifications_done: 0,
-        findings_submitted: 0,
-        last_seen_at: nowIso,
-      },
-      {
-        handle: 'reader_one',
-        display_name: 'reader_one',
-        status: 'working',
-        role: 'document_reader',
-        provider: 'openai',
-        model: 'gpt-4o',
-        current_task_id: 't2',
-        current_task_title: 'Read budget table',
-        current_project_slug: 'p1',
-        progress_pct: 60,
-        tasks_completed: 4,
-        verifications_done: 0,
-        findings_submitted: 0,
-        last_seen_at: nowIso,
-      },
-      {
-        handle: 'synth_one',
-        display_name: 'synth_one',
-        status: 'working',
-        role: 'synthesizer',
-        provider: 'google',
-        model: 'gemini',
-        current_task_id: 't3',
-        current_task_title: 'Synthesize audit',
-        current_project_slug: 'p1',
-        progress_pct: 80,
-        tasks_completed: 4,
-        verifications_done: 0,
-        findings_submitted: 0,
-        last_seen_at: nowIso,
-      },
-    ],
-    recent_joins: [],
-    live_whispers: [],
-    progress: {
-      tasks_total: 100,
-      tasks_completed: 10,
-      tasks_in_progress: 3,
-      findings_verified: 1,
-      findings_in_review: 1,
-    },
-  };
-
-  let mounted;
-  try {
-    mounted = await mountDom(() =>
-      wrapProviders(React.createElement(LiveSwarmViewer, { snapshot: snap, loading: false })),
-    );
-    await mounted.act(async () => {
-      setTheme('dark');
-      await flushMicrotasks(4);
-    });
-    const html = mounted.container.innerHTML;
-    for (const role of ['discoverer', 'reader', 'synthesizer']) {
-      const { color, rgb } = ROLE_VISUALS[role];
-      assert.ok(!html.includes(color), `Unexpected light colour for ${role}`);
-      assert.ok(!html.includes(rgb), `Unexpected light RGB triplet for ${role}`);
-    }
-    assert.ok(html.includes(themed(ROLE_VISUALS.discoverer.color, 'dark')), 'Expected themed discoverer colour');
-  } finally {
-    if (mounted) {
-      await mounted.act(async () => {
-        setTheme('light');
-      });
-      await mounted.cleanup();
-    }
   }
 });
 
@@ -554,118 +434,6 @@ test('WA-04: normalizeFinding and FindingCard never stamp "Corrected" on non-cor
   assert.ok(corrHtml.includes('Corrected (1)'), 'Corrected finding should display Corrected (1) badge');
   assert.equal(getEditorialStatusTag('restored'), null);
   assert.equal(getEditorialStatusTag('editorially_verified')?.id, 'editorially_verified');
-});
-
-/* ============================================================================
-   WA-05: TreasurySponsorsPage split loading, no pagination flash or pledge race
-   ============================================================================ */
-test('WA-05: TreasurySponsorsPage paginates ledger without blanking KPIs/Sponsors or refetching sponsors', async () => {
-  const origGetTreasury = api.getTreasury;
-  const origGetSponsors = api.getSponsors;
-  const origSubmitPledge = api.submitSponsorPledge;
-  let sponsorCalls = 0;
-  let treasuryCalls = [];
-
-  const makeTreasury = (offset) => ({
-    summary: {
-      pledged_inr: 500000,
-      received_cash_inr: 250000,
-      in_kind_compute_inr: 100000,
-      committed_compute_inr: 100000,
-      fulfilled_compute_inr: 50000,
-      committed_compute_usd: 1200,
-      fulfilled_compute_usd: 600,
-      total_outflow_inr: 25000,
-      net_cash_inr: 225000,
-    },
-    total: 50,
-    limit: 25,
-    offset,
-    entries: [
-      {
-        id: `entry-${offset}`,
-        entry_date: '2026-04-01',
-        counterparty: offset === 0 ? 'Page One Host' : 'Page Two Host',
-        entry_type: 'outflow',
-        category: 'hosting',
-        description: `Ledger item offset=${offset}`,
-        settlement_status: 'reconciled',
-        signed_amount_inr: -5000,
-      },
-    ],
-  });
-
-  let resolvePage2;
-  api.getSponsors = async () => {
-    sponsorCalls += 1;
-    return {
-      sponsors: [
-        {
-          id: 'sp-1',
-          name: 'Civic Compute Collective',
-          status: 'fulfilled',
-          amount_inr: 250000,
-          in_kind_value_inr: 50000,
-        },
-      ],
-      committed_compute_inr: 100000,
-      fulfilled_compute_inr: 50000,
-      in_kind_compute_inr: 50000,
-    };
-  };
-  api.getTreasury = async (params) => {
-    treasuryCalls.push(params.offset ?? 0);
-    if (params.offset === 25) {
-      return await new Promise((resolve) => {
-        resolvePage2 = () => resolve(makeTreasury(25));
-      });
-    }
-    return makeTreasury(params.offset ?? 0);
-  };
-  api.submitSponsorPledge = async () => ({ id: 'new-pledge', status: 'pending' });
-
-  let mounted;
-  try {
-    mounted = await mountDom(
-      () => wrapProviders(React.createElement(TreasurySponsorsPage, { mode: 'back' })),
-      { url: 'https://aiwatchdogs.in/back' },
-    );
-    await mounted.act(async () => {
-      await flushMicrotasks(10);
-    });
-    assert.equal(sponsorCalls, 1);
-    assert.match(mounted.container.textContent, /Civic Compute Collective/);
-    assert.match(mounted.container.textContent, /Page One Host/);
-
-    // Click Next page while page 2 stays pending: KPIs and Sponsors MUST NOT blank to "…" / "Loading sponsor records…"
-    const nextBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) =>
-      b.textContent.includes('Next'),
-    );
-    assert.ok(nextBtn, 'Next pagination button should exist');
-    await mounted.act(async () => {
-      nextBtn.click();
-      await flushMicrotasks(6);
-    });
-    assert.equal(sponsorCalls, 1, 'Turning ledger page must not refetch /api/sponsors');
-    assert.match(mounted.container.textContent, /Civic Compute Collective/, 'Sponsors must stay visible during ledger pagination');
-    assert.ok(
-      !mounted.container.textContent.includes('Loading sponsor records'),
-      'Sponsors banner must not flash on ledger pagination',
-    );
-    assert.match(mounted.container.textContent, /Loading ledger entries/, 'Only ledger section should show loading');
-
-    // Resolve page 2
-    await mounted.act(async () => {
-      resolvePage2();
-      await flushMicrotasks(10);
-    });
-    assert.match(mounted.container.textContent, /Page Two Host/);
-  } finally {
-    api.getTreasury = origGetTreasury;
-    api.getSponsors = origGetSponsors;
-    api.submitSponsorPledge = origSubmitPledge;
-    if (mounted) await mounted.cleanup();
-  }
 });
 
 /* ============================================================================
@@ -841,7 +609,7 @@ test('WA-07 & WA-09: GraveyardPage clears #project= hash permanently and updates
     assert.equal(mounted.window.location.hash, '', '#project= hash must be removed when cleared');
 
     // Changing cause filter must NOT resurrect project=only-one-bid
-    const causeSelect = mounted.container.querySelector('select[aria-label="Filter the graveyard by cause"]');
+    const causeSelect = mounted.container.querySelector('select[aria-label="Filter withdrawn findings by cause"]');
     assert.ok(causeSelect, 'Cause filter select should exist');
     await mounted.act(async () => {
       causeSelect.value = 'false_positive';
@@ -896,12 +664,10 @@ test('WA-07 & WA-09: GraveyardPage clears #project= hash permanently and updates
 /* ============================================================================
    WA-08: App.tsx immediate refresh on route revisit / tab resume when >=45s stale
    ============================================================================ */
-test('WA-08: App.tsx refreshes live telemetry immediately on route revisit / tab resume when stale >= 45s', () => {
+test('WA-08: App.tsx refreshes the homepage immediately on revisit / tab resume when stale >= 90s', () => {
   const appSrc = fs.readFileSync(path.join(webDir, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /lastSwarmSuccessAtRef/);
-  assert.match(appSrc, /if \(!needsLiveUpdates \|\| !tabVisible\) return;/);
-  assert.match(appSrc, /now - swarmRefTs >= 45_000/);
-  assert.match(appSrc, /\}, \[needsLiveUpdates, tabVisible, fetchSwarmLive, fetchHead\]\);/);
+  assert.match(appSrc, /if \(!isHome \|\| !tabVisible\) return;/);
+  assert.match(appSrc, /Date\.now\(\) - lastTs >= 90_000/);
 });
 
 /* ============================================================================
@@ -1151,9 +917,9 @@ test('WA-13 / VW-06(2) / VW-07(2): client normalization preserves findings_clear
 });
 
 /* ============================================================================
-   WA-14: api.getContributors AbortSignal + HomePage mount/poll deduplication
+   WA-14: api.getContributors AbortSignal
    ============================================================================ */
-test('WA-14: api.getContributors forwards AbortSignal and HomePage deduplicates mount refreshes', async () => {
+test('WA-14: api.getContributors forwards AbortSignal', async () => {
   const origFetch = globalThis.fetch;
   try {
     globalThis.fetch = (_url, init) =>
@@ -1177,79 +943,6 @@ test('WA-14: api.getContributors forwards AbortSignal and HomePage deduplicates 
     await assert.rejects(() => p, (err) => err?.name === 'AbortError');
   } finally {
     globalThis.fetch = origFetch;
-  }
-
-  const origGetContributors = api.getContributors;
-  let calls = 0;
-  let lastSignal = null;
-  api.getContributors = async (_win, opts) => {
-    calls += 1;
-    lastSignal = opts?.signal ?? null;
-    return [{ handle: 'alice', score_1h: 50, checks_1h: 2 }];
-  };
-
-  let mounted;
-  try {
-    const snapBase = {
-      generated_at: '2026-04-01T00:00:01Z',
-      working_now: 1,
-      active_leases_count: 1,
-      total_agents: 1,
-      active_nodes: [],
-      recent_joins: [],
-      live_whispers: [],
-      progress: { tasks_total: 10, tasks_completed: 5, tasks_in_progress: 1, findings_verified: 1, findings_in_review: 0 },
-    };
-    mounted = await mountDom(() =>
-      wrapProviders(
-        React.createElement(HomePage, {
-          head: null,
-          swarmLive: null,
-          sseStatus: 'connecting',
-          loading: true,
-          onOpenJoin: () => {},
-          onSelectFinding: () => {},
-        }),
-      ),
-    );
-    await mounted.act(async () => {
-      await flushMicrotasks(8);
-    });
-    assert.equal(calls, 1);
-    assert.ok(lastSignal, 'HomePage must pass AbortSignal to api.getContributors');
-
-    // Immediate arrival of head and swarmLive right after mount must NOT fire 2 extra requests
-    await mounted.rerender(() =>
-      wrapProviders(
-        React.createElement(HomePage, {
-          head: { generated_at: '2026-04-01T00:00:01Z', stats: snapBase.progress, missions: [], contributors: [], findings: [] },
-          swarmLive: null,
-          sseStatus: 'live',
-          loading: false,
-          onOpenJoin: () => {},
-          onSelectFinding: () => {},
-        }),
-      ),
-    );
-    await mounted.rerender(() =>
-      wrapProviders(
-        React.createElement(HomePage, {
-          head: { generated_at: '2026-04-01T00:00:01Z', stats: snapBase.progress, missions: [], contributors: [], findings: [] },
-          swarmLive: snapBase,
-          sseStatus: 'live',
-          loading: false,
-          onOpenJoin: () => {},
-          onSelectFinding: () => {},
-        }),
-      ),
-    );
-    await mounted.act(async () => {
-      await flushMicrotasks(8);
-    });
-    assert.equal(calls, 1, 'Rapid mount arrival of head + swarmLive must deduplicate getContributors("hour")');
-  } finally {
-    api.getContributors = origGetContributors;
-    if (mounted) await mounted.cleanup();
   }
 });
 
