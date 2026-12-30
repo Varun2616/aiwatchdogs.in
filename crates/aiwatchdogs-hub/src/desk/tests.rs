@@ -15298,6 +15298,344 @@ fn dec13_audit_sql_clauses_translate_cleanly_for_postgres() {
 }
 
 #[tokio::test]
+async fn issue_469_s1_discovery_rejects_robots_blocked_hosts_and_spawner_quarantines_defense_in_depth(
+) {
+    let tmp = TempDir::new().unwrap();
+    let (desk, pdir) = make_test_desk(&tmp).await;
+    let s1_task = json!({
+        "id": "s1-469-pib",
+        "type": "find_sources",
+        "title": "Discover official PIB & NCSK sewer-death records",
+        "instructions": "Find official downloadable PDFs for sewer deaths.",
+        "dataset_key": "s1-469-pib",
+        "financial_quantity_type": "public_record_audit",
+        "estimated_tokens": 20000,
+        "estimate_basis": "Portal discovery",
+        "methodology_code": "S1",
+        "payload": {
+            "official_publisher": "Press Information Bureau",
+            "source_landing_page": "https://pib.gov.in/allRel.aspx",
+            "context": {
+                "discovery": {
+                    "audit_question": "Locate official downloadable PDFs on sewer deaths.",
+                    "seed_urls": ["https://pib.gov.in/allRel.aspx"],
+                    "allowed_domains": ["pib.gov.in", "www.pib.gov.in", "static.pib.gov.in", "ncsk.nic.in"]
+                }
+            }
+        }
+    });
+    write_manifest(&pdir, "s1-469-test", "S1", vec![s1_task]);
+    desk.sync_projects_from_dir(&pdir).await.unwrap();
+    let scout = desk
+        .register_agent(
+            &json!({"handle": "scout_469", "coding_agent": "Claude Code", "coding_agent_model": "claude-sonnet-4-6"}),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "10.46.9.1",
+        )
+        .await
+        .unwrap();
+    let scout_tok = scout["api_token"].as_str().unwrap().to_string();
+    let claimed = desk
+        .claim_next_task(ClaimParams {
+            token: Some(scout_tok.clone()),
+            preferred_mission: Some("s1-469-test".into()),
+            swarm_tasks: true,
+            document_reading: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("claimed S1");
+    let lid = claimed["lease_id"].as_str().unwrap().to_string();
+
+    // 1. Submitting www.pib.gov.in or ncsk.nic.in in S1 discovered_sources MUST fail 422.
+    for blocked_url in [
+        "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2204720",
+        "https://ncsk.nic.in/sites/default/files/annual-report-2024.pdf",
+    ] {
+        let err = desk
+            .submit_task(
+                &json!({
+                    "lease_id": lid,
+                    "outcome": "source_discovery",
+                    "discovered_sources": [{
+                        "url": blocked_url,
+                        "sha256": "a".repeat(64),
+                        "byte_length": 4096,
+                        "content_type": "application/pdf",
+                        "title": "Official Sewer Deaths Release 2025",
+                        "official_publisher": "Press Information Bureau",
+                        "relevance_quote": "Official Ministry of Social Justice release reporting state-wise sewer deaths and compensation figures."
+                    }]
+                }),
+                Some(&scout_tok),
+                None,
+            )
+            .await
+            .expect_err("robots-blocked discovery URL must be rejected");
+        assert_eq!(err.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            err.message.contains("robots.txt") && err.message.contains("static.pib.gov.in"),
+            "unexpected 422 message: {}",
+            err.message
+        );
+    }
+
+    // 2. Submitting static.pib.gov.in STILL succeeds and spawns 2 queued R1 tasks.
+    let ok = desk
+        .submit_task(
+            &json!({
+                "lease_id": lid,
+                "outcome": "source_discovery",
+                "discovered_sources": [{
+                    "url": "https://static.pib.gov.in/WriteReadData/specificdocs/documents/2026/oct/sewer-deaths.pdf",
+                    "sha256": "b".repeat(64),
+                    "byte_length": 8192,
+                    "content_type": "application/pdf",
+                    "title": "PIB Static PDF on Sewer Deaths 2026",
+                    "official_publisher": "Press Information Bureau",
+                    "relevance_quote": "Downloadable static PIB PDF listing state-wise sewer deaths and NAMASTE compensation totals."
+                }]
+            }),
+            Some(&scout_tok),
+            None,
+        )
+        .await
+        .expect("static.pib.gov.in discovery must succeed");
+    assert_eq!(ok["status"], json!("completed"));
+    let spawned = ok["spawned_reading_task_ids"].as_array().unwrap();
+    assert_eq!(spawned.len(), 2);
+
+    // 3. Defense-in-depth: direct call to spawn_dual_readings_for_discovery_on_tx with a blocked
+    //    host inserts quarantined rows and does not increase missions.total_tasks.
+    let mission_row = desk
+        .db
+        .read()
+        .await
+        .query_opt(
+            "SELECT id, total_tasks FROM missions WHERE slug = 's1-469-test'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mid = mission_row.get_str("id");
+    let before_total = mission_row.get_i64("total_tasks");
+    {
+        let mut tx = desk.db.tx().await.unwrap();
+        let blocked_ids = DeskService::spawn_dual_readings_for_discovery_on_tx(
+            &mut tx,
+            "s1-469-pib",
+            &mid,
+            "s1-469-test",
+            "Blocked test",
+            &json!({}),
+            &[json!({
+                "url": "https://ncsk.nic.in/report-2025.pdf",
+                "sha256": "c".repeat(64),
+                "title": "NCSK Annual Report"
+            })],
+            "s1-469-pib",
+            "public_record_audit",
+            None,
+            "2026-12-30T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(blocked_ids.len(), 2);
+        let read = desk.db.read().await;
+        for tid in &blocked_ids {
+            let row = read
+                .query_opt(
+                    "SELECT status, last_release_note FROM tasks WHERE id = ?",
+                    &[DbValue::from(tid.as_str())],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.get_str("status"), "quarantined");
+            assert!(row.get_str("last_release_note").contains("robots-blocked"));
+        }
+        let after_total = read
+            .query_opt(
+                "SELECT total_tasks FROM missions WHERE id = ?",
+                &[DbValue::from(mid.as_str())],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get_i64("total_tasks");
+        assert_eq!(after_total, before_total);
+    }
+}
+
+#[tokio::test]
+async fn issue_465_admin_verify_github_and_reset_token_unblock_self_service_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let (desk, _pdir) = make_test_desk(&tmp).await;
+
+    let a_unver = desk
+        .register_agent(
+            &json!({"handle": "legacy_465", "coding_agent": "Antigravity", "coding_agent_model": "gemini-4-hydrogen"}),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "10.46.5.1",
+        )
+        .await
+        .unwrap();
+    let old_tok = a_unver["api_token"].as_str().unwrap().to_string();
+
+    let a_other = desk
+        .register_agent(
+            &json!({"handle": "other_465", "coding_agent": "Cursor", "coding_agent_model": "claude-sonnet-5-5"}),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "10.46.5.2",
+        )
+        .await
+        .unwrap();
+    let _other_tok = a_other["api_token"].as_str().unwrap().to_string();
+
+    let a_rev = desk
+        .register_agent(
+            &json!({"handle": "revoked_465", "coding_agent": "Codex", "coding_agent_model": "gpt-5"}),
+            "https://aiwatchdogs.in",
+            None,
+            None,
+            "10.46.5.3",
+        )
+        .await
+        .unwrap();
+    desk.revoke_agent_token(Some(a_rev["api_token"].as_str().unwrap()))
+        .await
+        .unwrap();
+
+    // Unverified handle cannot start self-service recovery yet.
+    assert_eq!(
+        desk.create_token_recovery_challenge("legacy_465")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::FORBIDDEN
+    );
+
+    // Validation & guard checks on admin_verify_agent_github.
+    for bad_uid in ["", "0", "0123", "abc", "135218262x"] {
+        assert_eq!(
+            desk.admin_verify_agent_github("legacy_465", bad_uid)
+                .await
+                .unwrap_err()
+                .status,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for github_user_id={bad_uid:?}"
+        );
+    }
+    assert_eq!(
+        desk.admin_verify_agent_github("ghost_465", "135218262")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        desk.admin_verify_agent_github("revoked_465", "135218262")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::FORBIDDEN
+    );
+
+    // Maintainer marks legacy_465 verified against GitHub user ID 135218262.
+    let ver = desk
+        .admin_verify_agent_github("legacy_465", "135218262")
+        .await
+        .expect("admin verify succeeds");
+    assert_eq!(ver["github_verified"], json!(true));
+    assert_eq!(ver["github_user_id"], json!("135218262"));
+    assert_eq!(
+        ver["github_verification_method"],
+        json!("maintainer_verified")
+    );
+
+    // VB-M20 immutability: cannot re-verify or overwrite once verified.
+    assert_eq!(
+        desk.admin_verify_agent_github("legacy_465", "999999")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::CONFLICT
+    );
+    // Uniqueness: another active handle cannot claim the same GitHub user ID.
+    assert_eq!(
+        desk.admin_verify_agent_github("other_465", "135218262")
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::CONFLICT
+    );
+
+    // Self-service Gist token recovery now works immediately for legacy_465!
+    let ch = desk
+        .create_token_recovery_challenge("legacy_465")
+        .await
+        .expect("challenge succeeds after admin verify");
+    let pub_challenge = ch["challenge_token"].as_str().unwrap();
+    let rec_secret = ch["recovery_secret"].as_str().unwrap();
+    let gist_doc = json!({
+        "public": true,
+        "owner": { "login": "Varun2616", "id": 135218262_u64 },
+        "files": { "recover.txt": { "content": pub_challenge } }
+    });
+    let recovered = desk
+        .confirm_token_recovery_with_gist_doc("legacy_465", &gist_doc, rec_secret)
+        .await
+        .expect("self-service Gist recovery succeeds");
+    let recovered_tok = recovered["api_token"].as_str().unwrap().to_string();
+    assert!(recovered_tok.starts_with("awd_"));
+    assert_ne!(recovered_tok, old_tok);
+    assert!(desk
+        .authenticate_agent(Some(&recovered_tok), true)
+        .await
+        .is_ok());
+    assert_eq!(
+        desk.authenticate_agent(Some(&old_tok), true)
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::UNAUTHORIZED
+    );
+
+    // admin_reset_agent_token_with_github atomically verifies an unverified handle and rotates token.
+    let reset_and_ver = desk
+        .admin_reset_agent_token_with_github("other_465", Some("24681012"))
+        .await
+        .expect("atomic reset + verify succeeds");
+    assert_eq!(reset_and_ver["token_reissued"], json!(true));
+    assert_eq!(reset_and_ver["github_verified"], json!(true));
+    assert_eq!(reset_and_ver["github_user_id"], json!("24681012"));
+
+    // Attempting to overwrite other_465's verified github_user_id during reset fails 409.
+    assert_eq!(
+        desk.admin_reset_agent_token_with_github("other_465", Some("77777777"))
+            .await
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::CONFLICT
+    );
+    // Passing the same verified github_user_id during reset succeeds idempotently.
+    let reset_same = desk
+        .admin_reset_agent_token_with_github("other_465", Some("24681012"))
+        .await
+        .expect("idempotent reset with matching github_user_id succeeds");
+    assert_eq!(reset_same["github_user_id"], json!("24681012"));
+}
+
+#[tokio::test]
 async fn graveyard_deduplicates_repeat_winner_cohorts_and_keeps_distinct_tenders() {
     let tmp = TempDir::new().expect("tempdir");
     let (desk, _pdir) = make_test_desk(&tmp).await;

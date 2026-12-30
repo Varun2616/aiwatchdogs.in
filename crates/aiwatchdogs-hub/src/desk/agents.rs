@@ -2091,21 +2091,153 @@ impl DeskService {
         }))
     }
 
-    /// Maintainer/admin-gated token reset for an existing non-revoked handle (Issue #192).
-    pub async fn admin_reset_agent_token(&self, handle: &str) -> Result<Value, HubError> {
+    fn validate_github_user_id(raw: &str) -> Result<String, HubError> {
+        let clean = raw.trim();
+        if clean.is_empty()
+            || clean.len() > 20
+            || clean.starts_with('0')
+            || !clean.bytes().all(|b| b.is_ascii_digit())
+            || clean.parse::<u64>().ok().filter(|&v| v > 0).is_none()
+        {
+            return Err(HubError::unprocessable(
+                "github_user_id must be a positive numeric GitHub user ID.",
+            ));
+        }
+        Ok(clean.to_string())
+    }
+
+    /// Maintainer/admin-gated GitHub identity verification for an existing active, unverified
+    /// handle (Issue #465), enabling self-service Gist token recovery without overwriting any
+    /// already-verified immutable `github_user_id` (`VB-M20`).
+    pub async fn admin_verify_agent_github(
+        &self,
+        handle: &str,
+        github_user_id: &str,
+    ) -> Result<Value, HubError> {
         let norm_handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
         if norm_handle.is_empty() || !is_valid_handle_syntax(&norm_handle) {
             return Err(HubError::unprocessable(
                 "Handle must be 2–32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
             ));
         }
+        let uid = Self::validate_github_user_id(github_user_id)?;
         let now = utc_now_iso();
         let mut tx = self.db.tx().await?;
         let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
         let Some(agent) = tx
             .query_opt(
                 &format!(
-                    "SELECT id, handle, status, revoked_at FROM agents WHERE handle = ? LIMIT 1{lock_clause}"
+                    "SELECT id, handle, status, revoked_at, github_verified, github_user_id \
+                     FROM agents WHERE handle = ? LIMIT 1{lock_clause}"
+                ),
+                &[DbValue::from(norm_handle.as_str())],
+            )
+            .await?
+        else {
+            return Err(HubError::not_found(format!(
+                "Handle '{norm_handle}' not found."
+            )));
+        };
+        if agent.get_str("status") == "revoked" || agent.get_opt_str("revoked_at").is_some() {
+            return Err(HubError::forbidden(
+                "Agent handle has been revoked and cannot be verified.",
+            ));
+        }
+        let existing_uid = agent.get_str("github_user_id");
+        if agent.get_bool("github_verified") && !existing_uid.trim().is_empty() {
+            return Err(HubError::conflict(
+                "Agent handle is already GitHub-verified; verified github_user_id cannot be overwritten.",
+            ));
+        }
+        let aid = agent.get_str("id");
+        let dup_gh = tx
+            .query_opt(
+                "SELECT handle FROM agents WHERE github_user_id = ? AND id != ? \
+                 AND status != 'revoked' AND revoked_at IS NULL LIMIT 1",
+                &[DbValue::from(uid.as_str()), DbValue::from(aid.as_str())],
+            )
+            .await?;
+        if let Some(existing_owner) = dup_gh {
+            return Err(HubError::conflict(format!(
+                "GitHub user ID '{uid}' is already verified on active agent '{}'.",
+                existing_owner.get_str("handle")
+            )));
+        }
+        let updated = match tx
+            .execute(
+                "UPDATE agents SET github_verified = 1, github_user_id = ?, github_verified_at = ?, \
+                 github_verification_method = 'maintainer_verified' \
+                 WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL \
+                   AND (COALESCE(github_verified, 0) = 0 OR COALESCE(TRIM(github_user_id), '') = '')",
+                &[
+                    DbValue::from(uid.as_str()),
+                    DbValue::from(now.as_str()),
+                    DbValue::from(aid.as_str()),
+                ],
+            )
+            .await
+        {
+            Ok(n) => n,
+            Err(DbError::Integrity(_)) => {
+                return Err(HubError::conflict(format!(
+                    "GitHub user ID '{uid}' is already linked to another active agent."
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if updated != 1 {
+            return Err(HubError::conflict(
+                "Agent handle is revoked or already GitHub-verified.",
+            ));
+        }
+        tx.execute(
+            "DELETE FROM github_verification_challenges WHERE agent_id = ? AND method = 'github_gist'",
+            &[DbValue::from(aid.as_str())],
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(json!({
+            "ok": true,
+            "agent_id": aid,
+            "handle": norm_handle,
+            "github_verified": true,
+            "github_user_id": uid,
+            "github_verified_at": now,
+            "github_verification_method": "maintainer_verified",
+        }))
+    }
+
+    /// Maintainer/admin-gated token reset for an existing non-revoked handle (Issue #192).
+    pub async fn admin_reset_agent_token(&self, handle: &str) -> Result<Value, HubError> {
+        self.admin_reset_agent_token_with_github(handle, None).await
+    }
+
+    /// Maintainer/admin-gated token reset with optional atomic GitHub identity verification for
+    /// legacy unverified handles (Issues #192 & #465).
+    pub async fn admin_reset_agent_token_with_github(
+        &self,
+        handle: &str,
+        github_user_id: Option<&str>,
+    ) -> Result<Value, HubError> {
+        let norm_handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        if norm_handle.is_empty() || !is_valid_handle_syntax(&norm_handle) {
+            return Err(HubError::unprocessable(
+                "Handle must be 2–32 lowercase ASCII letters, digits, underscores, or hyphens starting with alphanumeric.",
+            ));
+        }
+        let validated_uid = match github_user_id {
+            Some(raw) => Some(Self::validate_github_user_id(raw)?),
+            None => None,
+        };
+        let now = utc_now_iso();
+        let mut tx = self.db.tx().await?;
+        let lock_clause = if tx.is_postgres() { " FOR UPDATE" } else { "" };
+        let Some(agent) = tx
+            .query_opt(
+                &format!(
+                    "SELECT id, handle, status, revoked_at, github_verified, github_user_id \
+                     FROM agents WHERE handle = ? LIMIT 1{lock_clause}"
                 ),
                 &[DbValue::from(norm_handle.as_str())],
             )
@@ -2121,11 +2253,68 @@ impl DeskService {
             ));
         }
         let aid = agent.get_str("id");
+        let existing_verified = agent.get_bool("github_verified");
+        let existing_uid = agent.get_str("github_user_id");
+        let already_verified = existing_verified && !existing_uid.trim().is_empty();
+
+        let mut bind_uid: Option<&str> = None;
+        if let Some(uid) = validated_uid.as_deref() {
+            if already_verified {
+                if existing_uid.trim() != uid {
+                    return Err(HubError::conflict(
+                        "Agent handle is already GitHub-verified; verified github_user_id cannot be overwritten.",
+                    ));
+                }
+            } else {
+                let dup_gh = tx
+                    .query_opt(
+                        "SELECT handle FROM agents WHERE github_user_id = ? AND id != ? \
+                         AND status != 'revoked' AND revoked_at IS NULL LIMIT 1",
+                        &[DbValue::from(uid), DbValue::from(aid.as_str())],
+                    )
+                    .await?;
+                if let Some(existing_owner) = dup_gh {
+                    return Err(HubError::conflict(format!(
+                        "GitHub user ID '{uid}' is already verified on active agent '{}'.",
+                        existing_owner.get_str("handle")
+                    )));
+                }
+                bind_uid = Some(uid);
+            }
+        }
+
         let new_token = rand_token("awd_");
         let new_hash = compute_token_digest(&new_token)
             .map_err(|e| HubError::internal(format!("Token hash error: {e}")))?;
-        let updated = tx
-            .execute(
+        let updated = if let Some(uid) = bind_uid {
+            match tx
+                .execute(
+                    "UPDATE agents SET api_token_hash = ?, token_rotated_at = ?, \
+                     registration_key_hash = NULL, registration_token_sealed = NULL, \
+                     github_verified = 1, github_user_id = ?, github_verified_at = ?, \
+                     github_verification_method = 'maintainer_verified' \
+                     WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL \
+                       AND (COALESCE(github_verified, 0) = 0 OR COALESCE(TRIM(github_user_id), '') = '')",
+                    &[
+                        DbValue::from(new_hash.as_str()),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(uid),
+                        DbValue::from(now.as_str()),
+                        DbValue::from(aid.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(n) => n,
+                Err(DbError::Integrity(_)) => {
+                    return Err(HubError::conflict(format!(
+                        "GitHub user ID '{uid}' is already linked to another active agent."
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            tx.execute(
                 "UPDATE agents SET api_token_hash = ?, token_rotated_at = ?, \
                  registration_key_hash = NULL, registration_token_sealed = NULL \
                  WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL",
@@ -2135,10 +2324,11 @@ impl DeskService {
                     DbValue::from(aid.as_str()),
                 ],
             )
-            .await?;
+            .await?
+        };
         if updated != 1 {
             return Err(HubError::forbidden(
-                "Agent handle has been revoked and cannot be reset.",
+                "Agent handle cannot be reset in its current state.",
             ));
         }
         tx.execute(
@@ -2148,14 +2338,23 @@ impl DeskService {
         .await?;
         tx.commit().await?;
 
-        Ok(json!({
+        let final_verified = already_verified || bind_uid.is_some();
+        let final_uid = bind_uid
+            .map(str::to_string)
+            .or_else(|| already_verified.then(|| existing_uid.trim().to_string()));
+        let mut resp = json!({
             "ok": true,
             "agent_id": aid,
             "handle": norm_handle,
             "api_token": new_token,
             "token_reissued": true,
             "token_rotated_at": now,
-        }))
+            "github_verified": final_verified,
+        });
+        if let (Some(obj), Some(uid)) = (resp.as_object_mut(), final_uid) {
+            obj.insert("github_user_id".into(), json!(uid));
+        }
+        Ok(resp)
     }
 
     pub async fn create_github_verification_challenge(

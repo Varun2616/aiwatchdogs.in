@@ -37,7 +37,7 @@ import sys
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
-MIN_SCHEMA_VERSION = 50
+MIN_SCHEMA_VERSION = 51
 
 # Strict topological FK order (parents before children).
 # Excludes `schema_migrations` so rollback never alters Neon's migration ledger.

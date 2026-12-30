@@ -2400,6 +2400,22 @@ impl DeskService {
                 }
                 let verified_sources = verify_out.sanitized.as_array().cloned().unwrap_or_default();
 
+                // Issue #469: Reject S1 discovered URLs on hosts whose /robots.txt makes the
+                // connector fail closed (`pib.gov.in`, `www.pib.gov.in`, `ncsk.nic.in`,
+                // `www.ncsk.nic.in`), so scouts cannot spawn unfetchable R1 reading queues.
+                for (idx, src) in verified_sources.iter().enumerate() {
+                    let src_url = src
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if let Some(reason) = crate::db::robots_blocked_reason(src_url) {
+                        return Err(HubError::unprocessable(format!(
+                            "Source discovery submission rejected: discovered_sources[{idx}].url ('{src_url}') cannot be queued for automated R1 reading because {reason}. Use a direct downloadable static document URL (for example on static.pib.gov.in or another robots-compliant official host) instead."
+                        )));
+                    }
+                }
+
                 // D-7: Schedule two independent Stage 2 R1 reading tasks per verified discovered source!
                 let spawned_r1_ids = Self::spawn_dual_readings_for_discovery_on_tx(
                     &mut tx,
@@ -3732,6 +3748,7 @@ impl DeskService {
         now: &str,
     ) -> Result<Vec<String>, DbError> {
         let mut spawned_ids = Vec::new();
+        let mut queued_count: i64 = 0;
         let publisher_fallback = s1_payload
             .get("official_publisher")
             .and_then(Value::as_str)
@@ -3747,6 +3764,15 @@ impl DeskService {
             if url.is_empty() {
                 continue;
             }
+            let blocked_reason = crate::db::robots_blocked_reason(url);
+            let task_status = if blocked_reason.is_some() {
+                "quarantined"
+            } else {
+                "queued"
+            };
+            let release_note = blocked_reason.map(|reason| {
+                format!("[robots-blocked: reversibly quarantined pending manual review ({reason})]")
+            });
             let sha = src
                 .get("sha256")
                 .and_then(Value::as_str)
@@ -3816,8 +3842,8 @@ impl DeskService {
                         "INSERT INTO tasks (\
                             id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
                             payload_json, source_release_task_id, dataset_key, financial_quantity_type, \
-                            status, work_type, estimated_tokens, estimate_basis, created_at, updated_at\
-                         ) VALUES (?, ?, ?, 'R1', 'ingest_parse', ?, ?, ?, ?, ?, ?, 'queued', 'extract_data', \
+                            status, last_release_note, work_type, estimated_tokens, estimate_basis, created_at, updated_at\
+                         ) VALUES (?, ?, ?, 'R1', 'ingest_parse', ?, ?, ?, ?, ?, ?, ?, ?, 'extract_data', \
                                    120000, 'Stage 2 independent document reading', ?, ?) \
                          ON CONFLICT(id) DO NOTHING",
                         &[
@@ -3832,6 +3858,8 @@ impl DeskService {
                             DbValue::from(source_release_task_id),
                             DbValue::from(dataset_key),
                             DbValue::from(financial_quantity_type),
+                            DbValue::from(task_status),
+                            DbValue::from(release_note.as_deref().unwrap_or("")),
                             DbValue::from(now),
                             DbValue::from(now),
                         ],
@@ -3839,17 +3867,17 @@ impl DeskService {
                     .await?;
                 if affected > 0 {
                     spawned_ids.push(tid.clone());
+                    if blocked_reason.is_none() {
+                        queued_count += 1;
+                    }
                 }
             }
         }
 
-        if !spawned_ids.is_empty() {
+        if queued_count > 0 {
             tx.execute(
                 "UPDATE missions SET total_tasks = total_tasks + ? WHERE id = ?",
-                &[
-                    DbValue::Int(spawned_ids.len() as i64),
-                    DbValue::from(mission_id),
-                ],
+                &[DbValue::Int(queued_count), DbValue::from(mission_id)],
             )
             .await?;
         }
@@ -4214,6 +4242,9 @@ impl DeskService {
 
         // Case 1: Standalone R1 in a dual-reading pipeline with no sibling yet -> spawn 2nd independent R1.
         let Some(sib_id) = sibling_id else {
+            if crate::db::payload_robots_blocked_reason(r1_payload).is_some() {
+                return Ok(ReadingPipelineAdvance::default());
+            }
             let r2_id = format!("{r1_task_id}-r2");
             let mut r2_payload = r1_payload.clone();
             if let Some(obj) = r2_payload.as_object_mut() {
@@ -4446,45 +4477,55 @@ impl DeskService {
                 }
             }
         }
-        let r3_affected = tx
-            .execute(
-                "INSERT INTO tasks (\
-                    id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
-                    payload_json, source_release_task_id, dataset_key, financial_quantity_type, \
-                    status, work_type, estimated_tokens, estimate_basis, created_at, updated_at\
-                 ) VALUES (?, ?, ?, 'R1', 'ingest_parse', ?, ?, ?, ?, ?, ?, 'queued', 'extract_data', \
-                           120000, 'Third independent tie-breaker reading after R1 disagreement', ?, ?) \
-                 ON CONFLICT(id) DO NOTHING",
-                &[
-                    DbValue::from(r3_id.as_str()),
-                    DbValue::from(mission_id),
-                    DbValue::from(mission_slug),
-                    DbValue::from(format!("Tie-breaker reading (3/3): {doc_title}")),
-                    DbValue::from(format!(
-                        "Independently re-read '{doc_title}' ({}) because initial Stage 2 readings disagreed.",
-                        pair_ids.join(", ")
-                    )),
-                    DbValue::from(dumps_json(&r3_payload)),
-                    DbValue::from(source_release_task_id),
-                    DbValue::from(dataset_key),
-                    DbValue::from(financial_quantity_type),
-                    DbValue::from(now),
-                    DbValue::from(now),
-                ],
-            )
-            .await?;
-        if r3_affected > 0 {
-            tx.execute(
-                "UPDATE missions SET total_tasks = total_tasks + 1 WHERE id = ?",
-                &[DbValue::from(mission_id)],
-            )
-            .await?;
-        }
+        let spawned_tiebreaker_r1 = if crate::db::payload_robots_blocked_reason(r1_payload)
+            .is_some()
+        {
+            None
+        } else {
+            let r3_affected = tx
+                .execute(
+                    "INSERT INTO tasks (\
+                        id, mission_id, mission_slug, methodology_code, task_type, title, instructions, \
+                        payload_json, source_release_task_id, dataset_key, financial_quantity_type, \
+                        status, work_type, estimated_tokens, estimate_basis, created_at, updated_at\
+                     ) VALUES (?, ?, ?, 'R1', 'ingest_parse', ?, ?, ?, ?, ?, ?, 'queued', 'extract_data', \
+                               120000, 'Third independent tie-breaker reading after R1 disagreement', ?, ?) \
+                     ON CONFLICT(id) DO NOTHING",
+                    &[
+                        DbValue::from(r3_id.as_str()),
+                        DbValue::from(mission_id),
+                        DbValue::from(mission_slug),
+                        DbValue::from(format!("Tie-breaker reading (3/3): {doc_title}")),
+                        DbValue::from(format!(
+                            "Independently re-read '{doc_title}' ({}) because initial Stage 2 readings disagreed.",
+                            pair_ids.join(", ")
+                        )),
+                        DbValue::from(dumps_json(&r3_payload)),
+                        DbValue::from(source_release_task_id),
+                        DbValue::from(dataset_key),
+                        DbValue::from(financial_quantity_type),
+                        DbValue::from(now),
+                        DbValue::from(now),
+                    ],
+                )
+                .await?;
+            if r3_affected > 0 {
+                tx.execute(
+                    "UPDATE missions SET total_tasks = total_tasks + 1 WHERE id = ?",
+                    &[DbValue::from(mission_id)],
+                )
+                .await?;
+            }
+            Some(r3_id)
+        };
 
         let mut ev_map = Map::new();
         ev_map.insert("reading_task_ids".into(), json!(pair_ids));
         ev_map.insert("trigger_reading_task_id".into(), json!(r1_task_id));
-        ev_map.insert("tiebreaker_reading_task_id".into(), json!(r3_id));
+        ev_map.insert(
+            "tiebreaker_reading_task_id".into(),
+            json!(spawned_tiebreaker_r1),
+        );
         ev_map.insert("mission_slug".into(), json!(mission_slug));
         ev_map.insert("summary".into(), json!(summary));
         let env = broker
@@ -4493,7 +4534,7 @@ impl DeskService {
         envelopes.push(env);
 
         Ok(ReadingPipelineAdvance {
-            spawned_tiebreaker_r1: Some(r3_id),
+            spawned_tiebreaker_r1,
             reading_disagreement: true,
             disagreement_summary: Some(summary),
             ..Default::default()

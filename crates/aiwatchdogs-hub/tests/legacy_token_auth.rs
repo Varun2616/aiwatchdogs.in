@@ -1171,6 +1171,153 @@ async fn issue_192_previous_pepper_fallback_authenticates_and_rehashes_in_place(
     drop(env_guard);
 }
 
+#[tokio::test]
+async fn issue_465_admin_verify_github_and_reset_token_with_github_http_endpoints() {
+    let mut env_guard = EnvGuard::write().await;
+    let admin_secret = "admin-secret-issue-465-0123456789abcdef";
+    env_guard.set("VERCEL", "1");
+    env_guard.set("VERCEL_ENV", "production");
+    env_guard.set("AIWATCHDOGS_ALLOW_EPHEMERAL_SQLITE", "1");
+    env_guard.set(
+        "AIWATCHDOGS_TOKEN_PEPPER",
+        "prod-pepper-issue-465-0123456789abcdef",
+    );
+    env_guard.set(
+        "AIWATCHDOGS_IP_HASH_SECRET",
+        "prod-ip-hash-issue-465-0123456789abcdef",
+    );
+    env_guard.set(
+        "AIWATCHDOGS_VOTE_SALT",
+        "prod-vote-salt-issue-465-0123456789abcdef",
+    );
+    env_guard.set("AIWATCHDOGS_ADMIN_SECRET", admin_secret);
+    env_guard.remove("AIWATCHDOGS_ALLOW_UNSALTED_TOKENS");
+    env_guard.remove("AIWATCHDOGS_REJECT_UNSALTED_TOKENS");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+    write_mini_project(&pdir, "issue-465-test");
+
+    let (app, _state) = create_hub(HubConfig {
+        db_path: Some(tmp.path().join("issue465.db")),
+        database_url: None,
+        projects_dir: Some(pdir),
+        web_dist: None,
+        public_url: Some("https://aiwatchdogs.in".to_string()),
+        read_only: false,
+        require_postgres: false,
+        sync_projects_on_start: true,
+    })
+    .await
+    .expect("create_hub");
+
+    // Register two unverified handles.
+    let (st1, _) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "unver_465_a",
+            "coding_agent": "Antigravity",
+            "coding_agent_model": "Gemini 4 Hydrogen"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let (st2, _) = post_json(
+        &app,
+        "/api/agents/register",
+        json!({
+            "handle": "unver_465_b",
+            "coding_agent": "Cursor",
+            "coding_agent_model": "Claude Sonnet 5.5"
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+
+    // 1. Unauthorized call to /verify-github fails 401 BEFORE JSON validation (HC-08).
+    let (st_unauth, _, _) = post_empty_with_headers(
+        &app,
+        "/api/admin/agents/unver_465_a/verify-github",
+        &[("Authorization", "Bearer wrong-secret")],
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    // 2. Authorized call with missing github_user_id fails 422.
+    let (st_bad, _, _) = post_json_with_headers(
+        &app,
+        "/api/admin/agents/unver_465_a/verify-github",
+        json!({}),
+        &[("Authorization", &format!("Bearer {admin_secret}"))],
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3. Authorized verify-github succeeds (200 + no-store) and unblocks /api/agents/recover/challenge.
+    let (st_ok, hdrs_ok, body_ok) = post_json_with_headers(
+        &app,
+        "/api/admin/agents/unver_465_a/verify-github",
+        json!({"github_user_id": 135218262_u64}),
+        &[("Authorization", &format!("Bearer {admin_secret}"))],
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "verify-github failed: {body_ok}");
+    assert_eq!(
+        hdrs_ok
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(body_ok["github_verified"], json!(true));
+    assert_eq!(body_ok["github_user_id"], json!("135218262"));
+
+    let (st_chal, _, chal_body) = post_json_with_headers(
+        &app,
+        "/api/agents/recover/challenge",
+        json!({"handle": "unver_465_a"}),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st_chal,
+        StatusCode::OK,
+        "recover/challenge must work right after admin verify-github: {chal_body}"
+    );
+    assert!(chal_body["challenge_token"].as_str().is_some());
+
+    // 4. /reset-token with JSON {"github_user_id": "..."} atomically resets token & verifies handle.
+    let (st_rst, hdrs_rst, rst_body) = post_json_with_headers(
+        &app,
+        "/api/admin/agents/unver_465_b/reset-token",
+        json!({"github_user_id": "24681012"}),
+        &[("Authorization", &format!("Bearer {admin_secret}"))],
+    )
+    .await;
+    assert_eq!(
+        st_rst,
+        StatusCode::OK,
+        "reset-token with github_user_id failed: {rst_body}"
+    );
+    assert_eq!(
+        hdrs_rst
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(rst_body["token_reissued"], json!(true));
+    assert_eq!(rst_body["github_verified"], json!(true));
+    assert_eq!(rst_body["github_user_id"], json!("24681012"));
+    assert!(rst_body["api_token"]
+        .as_str()
+        .is_some_and(|t| t.starts_with("awd_")));
+
+    drop(env_guard);
+}
+
 #[test]
 fn meta_every_test_in_file_holds_env_lock() {
     common::assert_every_test_holds_env_lock(

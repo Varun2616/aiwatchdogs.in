@@ -255,7 +255,7 @@ CREATE TABLE summary_cache (
 
 def _init_schema_v44(
     conn: sqlite3.Connection,
-    schema_version: int = 50,
+    schema_version: int = 51,
     *,
     include_lower_handle_index: bool = True,
 ) -> None:
@@ -555,16 +555,16 @@ class MigrateNeonToSqliteTests(unittest.TestCase):
             migrate_mod.migrate(None, self.sq_path, pg_conn=self.pg_conn)
         self.assertIn("schema_migrations version mismatch", str(ctx.exception))
 
-    def test_fails_closed_below_min_schema_version_v50(self) -> None:
-        self.pg_sq.execute("UPDATE schema_migrations SET version = 49")
+    def test_fails_closed_below_min_schema_version_v51(self) -> None:
+        self.pg_sq.execute("UPDATE schema_migrations SET version = 50")
         self.pg_sq.commit()
         sq = sqlite3.connect(self.sq_path)
-        sq.execute("UPDATE schema_migrations SET version = 49")
+        sq.execute("UPDATE schema_migrations SET version = 50")
         sq.commit()
         sq.close()
         with self.assertRaises(SystemExit) as ctx:
             migrate_mod.migrate(None, self.sq_path, pg_conn=self.pg_conn)
-        self.assertIn("version 49 < required minimum 50", str(ctx.exception))
+        self.assertIn("version 50 < required minimum 51", str(ctx.exception))
 
     def test_hasher_detects_single_cell_and_null_vs_empty_and_duplicates(self) -> None:
         h_null = migrate_mod.RowMultisetHasher()
@@ -899,23 +899,23 @@ class RollbackSqliteToNeonTests(unittest.TestCase):
         self.assertIn("v45_new_table", str(ctx.exception))
 
     def test_fails_closed_on_schema_version_mismatch(self) -> None:
-        # VF-W2-M09 / VB2-AWD-M18: Phase 0 must reject SQLite v50 -> Neon v49 drift before any write.
-        self.pg_sq.execute("UPDATE schema_migrations SET version = 49")
+        # VF-W2-M09 / VB2-AWD-M18: Phase 0 must reject SQLite v51 -> Neon v50 drift before any write.
+        self.pg_sq.execute("UPDATE schema_migrations SET version = 50")
         self.pg_sq.commit()
         with self.assertRaises(SystemExit) as ctx:
             rollback_mod.reconcile(self.sq_path, None, apply_changes=True, pg_conn=self.pg_conn)
         self.assertIn("schema_migrations version mismatch", str(ctx.exception))
-        self.assertIn("sqlite=50 != pg=49", str(ctx.exception))
+        self.assertIn("sqlite=51 != pg=50", str(ctx.exception))
         self.assertEqual(self.pg_conn.committed, 0)
 
-    def test_fails_closed_below_min_schema_version_v50(self) -> None:
-        self.pg_sq.execute("UPDATE schema_migrations SET version = 49")
+    def test_fails_closed_below_min_schema_version_v51(self) -> None:
+        self.pg_sq.execute("UPDATE schema_migrations SET version = 50")
         self.pg_sq.commit()
-        self.vps_sq.execute("UPDATE schema_migrations SET version = 49")
+        self.vps_sq.execute("UPDATE schema_migrations SET version = 50")
         self.vps_sq.commit()
         with self.assertRaises(SystemExit) as ctx:
             rollback_mod.reconcile(self.sq_path, None, apply_changes=False, pg_conn=self.pg_conn)
-        self.assertIn("version 49 < required minimum 50", str(ctx.exception))
+        self.assertIn("version 50 < required minimum 51", str(ctx.exception))
 
     def test_ops08_nullable_fk_cleared_or_reassigned_before_parent_delete(self) -> None:
         # OPS-08: Clearing/reassigning nullable FKs (findings.task_id, findings.artifact_id,

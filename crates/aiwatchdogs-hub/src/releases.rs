@@ -78,6 +78,8 @@ pub const NON_AUTOMATABLE_RELEASE_HOSTS: &[&str] = &[
     "goir.ap.gov.in",
     "pib.gov.in",
     "www.pib.gov.in",
+    "ncsk.nic.in",
+    "www.ncsk.nic.in",
 ];
 
 fn is_non_automatable_release_url(raw_url: &str) -> bool {
@@ -4183,8 +4185,8 @@ async fn queue_release_tasks_inner(
     let effective_budget = remaining_daily.min(scan_cap);
 
     // HUB-12: Mark non-automatable release items (`rbi.org.in`, `goir.ap.gov.in`, `pib.gov.in`,
-    // keyless `data.gov.in`) as `manual_only` using a targeted SQL predicate so older normal `'new'`
-    // rows can never crowd out the 500-row sweep window.
+    // `ncsk.nic.in`, keyless `data.gov.in`) as `manual_only` using a targeted SQL predicate so
+    // older normal `'new'` rows can never crowd out the 500-row sweep window.
     let pending_new = tx
         .query_all(
             "SELECT id, feed_id, url FROM release_items WHERE status = 'new' AND task_id IS NULL \
@@ -4193,6 +4195,7 @@ async fn queue_release_tasks_inner(
                OR LOWER(url) LIKE '%rbi.org.in%' \
                OR LOWER(url) LIKE '%goir.ap.gov.in%' \
                OR LOWER(url) LIKE '%pib.gov.in%' \
+               OR LOWER(url) LIKE '%ncsk.nic.in%' \
                OR LOWER(url) LIKE '%api.data.gov.in%') \
              ORDER BY first_seen_at ASC, id ASC LIMIT 500",
             &[],
@@ -6722,6 +6725,12 @@ mod tests {
         ));
         assert!(is_non_automatable_release_url(
             "https://pib.gov.in/PressReleaseDetail.aspx?PRID=2346154"
+        ));
+        assert!(is_non_automatable_release_url(
+            "https://ncsk.nic.in/sites/default/files/annual-report.pdf"
+        ));
+        assert!(is_non_automatable_release_url(
+            "https://www.ncsk.nic.in/report.pdf"
         ));
         assert!(!is_non_automatable_release_url(
             "https://static.pib.gov.in/WriteReadData/specificdocs/documents/2026/oct/doc.pdf"

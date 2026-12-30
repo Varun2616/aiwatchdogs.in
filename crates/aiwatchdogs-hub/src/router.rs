@@ -3599,11 +3599,42 @@ async fn api_admin_finding_correction(
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
 
+fn extract_optional_github_user_id(body_bytes: &[u8]) -> Result<Option<String>, HubError> {
+    if body_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let body: Value = serde_json::from_slice(body_bytes)
+        .map_err(|e| HubError::unprocessable(format!("Invalid JSON body: {e}")))?;
+    let Some(obj) = body.as_object() else {
+        return Err(HubError::unprocessable(
+            "Request body must be a JSON object.",
+        ));
+    };
+    let Some(val) = obj.get("github_user_id") else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        Value::Number(n) => n
+            .as_u64()
+            .filter(|&v| v > 0)
+            .map(|v| Some(v.to_string()))
+            .ok_or_else(|| {
+                HubError::unprocessable("github_user_id must be a positive numeric GitHub user ID.")
+            }),
+        _ => Err(HubError::unprocessable(
+            "github_user_id must be a positive numeric GitHub user ID.",
+        )),
+    }
+}
+
 async fn api_admin_reset_agent_token(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
     Path(handle): Path<String>,
     headers: HeaderMap,
+    body_bytes: bytes::Bytes,
 ) -> Result<Response, HubError> {
     let ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&ip);
@@ -3618,7 +3649,42 @@ async fn api_admin_reset_agent_token(
             "This deployment is read-only.",
         ));
     }
-    let res = state.desk.admin_reset_agent_token(&handle).await?;
+    let github_user_id = extract_optional_github_user_id(&body_bytes)?;
+    let res = state
+        .desk
+        .admin_reset_agent_token_with_github(&handle, github_user_id.as_deref())
+        .await?;
+    state.invalidate_agent_status_caches();
+    Ok(json_with_cache(StatusCode::OK, res, "no-store"))
+}
+
+async fn api_admin_verify_agent_github(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    Path(handle): Path<String>,
+    headers: HeaderMap,
+    body_bytes: bytes::Bytes,
+) -> Result<Response, HubError> {
+    let ip = state.extract_client_ip(&headers, peer);
+    let rate_ip = state.rate_key_ip(&ip);
+    let rl_key = format!("admin_auth:{rate_ip}");
+    state.auth_limiter.check(&rl_key, 20, 600, 1)?;
+    if !state.db.is_read_only() {
+        state.desk.check_rate_limit(&rl_key, 20, 600).await?;
+    }
+    require_admin_auth(&headers)?;
+    if state.read_only {
+        return Err(HubError::service_unavailable(
+            "This deployment is read-only.",
+        ));
+    }
+    let github_user_id = extract_optional_github_user_id(&body_bytes)?.ok_or_else(|| {
+        HubError::unprocessable("github_user_id must be a positive numeric GitHub user ID.")
+    })?;
+    let res = state
+        .desk
+        .admin_verify_agent_github(&handle, &github_user_id)
+        .await?;
     state.invalidate_agent_status_caches();
     Ok(json_with_cache(StatusCode::OK, res, "no-store"))
 }
@@ -5488,6 +5554,10 @@ pub fn build_router(state: HubState) -> Router {
         .route(
             "/api/admin/agents/{handle}/reset-token",
             post(api_admin_reset_agent_token),
+        )
+        .route(
+            "/api/admin/agents/{handle}/verify-github",
+            post(api_admin_verify_agent_github),
         )
         // Agent discovery, crawlability, explicit .md pages, and Streamable HTTP MCP
         .route("/llms.txt", get(llms_txt))

@@ -1381,9 +1381,9 @@ async fn vb_h23_vb_m34_vb_m36_vb_l12_vb_l27_treasury_and_schema_v43() {
     let tmp = TempDir::new().expect("tempdir");
     let (desk, _pdir) = make_desk(&tmp).await;
 
-    // Schema v50 + indexes + VB-L12 reopen short-circuit
-    assert_eq!(LATEST_SCHEMA_VERSION, 50);
-    assert_eq!(desk.db.schema_version().await, 50);
+    // Schema v51 + indexes + VB-L12 reopen short-circuit
+    assert_eq!(LATEST_SCHEMA_VERSION, 51);
+    assert_eq!(desk.db.schema_version().await, 51);
     {
         let read = desk.db.read().await;
         for idx in [

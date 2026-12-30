@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 50;
+pub const LATEST_SCHEMA_VERSION: i64 = 51;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -1093,13 +1093,20 @@ impl Database {
                     if current_ver < 50 {
                         apply_v50_correct_p7_process_gap_titles(&mut tx).await?;
                     }
+                    if current_ver < 51 {
+                        apply_v51_quarantine_remaining_robots_blocked_readings(&mut tx, &now_up)
+                            .await?;
+                        apply_v51_verify_varun2616_github_identity(&mut tx, &now_up).await?;
+                    }
                     tx.execute(
                         "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
                          VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
                         &[
                             DbValue::Int(LATEST_SCHEMA_VERSION),
-                            DbValue::from("v50_correct_p7_process_gap_titles"),
-                            DbValue::from("rust-schema-v50"),
+                            DbValue::from(
+                                "v51_robots_blocked_readings_and_varun2616_github_verify",
+                            ),
+                            DbValue::from("rust-schema-v51"),
                             DbValue::from(utc_now_iso()),
                         ],
                     )
@@ -1442,14 +1449,30 @@ impl Database {
             schema_mutated = true;
             apply_v50_correct_p7_process_gap_titles(&mut tx).await?;
         }
+        // v51 migration (issues #469 & #465): quarantine remaining queued R1 tasks on robots-blocked
+        // hosts regardless of attempt_count, and mark @varun2616 GitHub-verified against @Varun2616
+        // (GitHub user ID 135218262) so self-service Gist token recovery works immediately.
+        let already_v51 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 51 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v51 {
+            schema_mutated = true;
+            let now_v51 = utc_now_iso();
+            apply_v51_quarantine_remaining_robots_blocked_readings(&mut tx, &now_v51).await?;
+            apply_v51_verify_varun2616_github_identity(&mut tx, &now_v51).await?;
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v50_correct_p7_process_gap_titles"),
-                DbValue::from("rust-schema-v50"),
+                DbValue::from("v51_robots_blocked_readings_and_varun2616_github_verify"),
+                DbValue::from("rust-schema-v51"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -3239,7 +3262,7 @@ async fn apply_v48_null_instance_index_and_agent_cleanup_migration(
 /// Why the connector's fail-closed robots.txt check refuses `raw_url`, for official hosts known to
 /// answer `/robots.txt` with something other than directives (issue #469). `static.pib.gov.in` is a
 /// separate host and is not affected.
-fn robots_blocked_reason(raw_url: &str) -> Option<&'static str> {
+pub(crate) fn robots_blocked_reason(raw_url: &str) -> Option<&'static str> {
     let parsed = url::Url::parse(raw_url.trim()).ok()?;
     let host = parsed
         .host_str()?
@@ -3254,6 +3277,24 @@ fn robots_blocked_reason(raw_url: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Inspect a reading task payload's primary source URL for known fail-closed robots.txt hosts (issue #469).
+pub(crate) fn payload_robots_blocked_reason(payload: &Value) -> Option<&'static str> {
+    [
+        "/retrieval_url",
+        "/source_url",
+        "/context/reading/source_url",
+    ]
+    .iter()
+    .find_map(|ptr| {
+        payload
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+    .and_then(robots_blocked_reason)
 }
 
 /// Schema v49 migration (issue #469): reversibly quarantine queued R1 readings that have already
@@ -3275,14 +3316,7 @@ async fn apply_v49_quarantine_robots_blocked_readings(
             row.get_opt_str("payload_json").as_deref(),
             serde_json::json!({}),
         );
-        let Some(reason) = [
-            "/retrieval_url",
-            "/source_url",
-            "/context/reading/source_url",
-        ]
-        .iter()
-        .find_map(|ptr| payload.pointer(ptr).and_then(Value::as_str))
-        .and_then(robots_blocked_reason) else {
+        let Some(reason) = payload_robots_blocked_reason(&payload) else {
             continue;
         };
         let note =
@@ -3348,6 +3382,101 @@ async fn apply_v50_correct_p7_process_gap_titles(tx: &mut DbTx<'_>) -> Result<()
             .await?;
         }
     }
+    Ok(())
+}
+
+/// Schema v51 migration part A (issue #469): reversibly quarantine any remaining queued R1
+/// readings targeting hosts whose `/robots.txt` response makes the connector fail closed,
+/// regardless of `attempt_count` (closing the `< 5` attempts gap left by v49).
+async fn apply_v51_quarantine_remaining_robots_blocked_readings(
+    tx: &mut DbTx<'_>,
+    now: &str,
+) -> Result<(), DbError> {
+    let rows = tx
+        .query_all(
+            "SELECT id, payload_json FROM tasks WHERE status = 'queued' \
+             AND methodology_code = 'R1' AND task_type != 'peer_verify'",
+            &[],
+        )
+        .await?;
+    for row in rows {
+        let payload = loads_json(
+            row.get_opt_str("payload_json").as_deref(),
+            serde_json::json!({}),
+        );
+        let Some(reason) = payload_robots_blocked_reason(&payload) else {
+            continue;
+        };
+        let note =
+            format!("[v51-hygiene: reversibly quarantined pending manual review ({reason})]");
+        tx.execute(
+            "UPDATE tasks SET status = 'quarantined', last_release_note = ?, updated_at = ? \
+             WHERE id = ? AND status = 'queued'",
+            &[
+                DbValue::from(note.as_str()),
+                DbValue::from(now),
+                DbValue::from(row.get_str("id").as_str()),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Schema v51 migration part B (issue #465): idempotently bind active unverified handle
+/// `@varun2616` to verified GitHub account `@Varun2616` (immutable numeric user ID `135218262`,
+/// confirmed from issue #465 and PRs #40-#46, #209-#218, #227, #233) so self-service Gist token
+/// recovery (`/api/agents/recover/challenge` + `/confirm`) works immediately without touching
+/// `api_token_hash`, account status, or historical audit attribution.
+async fn apply_v51_verify_varun2616_github_identity(
+    tx: &mut DbTx<'_>,
+    now: &str,
+) -> Result<(), DbError> {
+    const TARGET_HANDLE: &str = "varun2616";
+    const VERIFIED_GITHUB_USER_ID: &str = "135218262";
+
+    let Some(agent) = tx
+        .query_opt(
+            "SELECT id FROM agents \
+             WHERE handle = ? \
+               AND status != 'revoked' AND revoked_at IS NULL \
+               AND (COALESCE(github_verified, 0) = 0 OR COALESCE(TRIM(github_user_id), '') = '') \
+             LIMIT 1",
+            &[DbValue::from(TARGET_HANDLE)],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let aid = agent.get_str("id");
+    let conflict = tx
+        .query_opt(
+            "SELECT id FROM agents \
+             WHERE github_user_id = ? AND id != ? \
+               AND status != 'revoked' AND revoked_at IS NULL \
+             LIMIT 1",
+            &[
+                DbValue::from(VERIFIED_GITHUB_USER_ID),
+                DbValue::from(aid.as_str()),
+            ],
+        )
+        .await?;
+    if conflict.is_some() {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE agents \
+         SET github_verified = 1, github_user_id = ?, github_verified_at = ?, \
+             github_verification_method = 'maintainer_verified' \
+         WHERE id = ? AND status != 'revoked' AND revoked_at IS NULL \
+           AND (COALESCE(github_verified, 0) = 0 OR COALESCE(TRIM(github_user_id), '') = '')",
+        &[
+            DbValue::from(VERIFIED_GITHUB_USER_ID),
+            DbValue::from(now),
+            DbValue::from(aid.as_str()),
+        ],
+    )
+    .await?;
     Ok(())
 }
 
@@ -5060,11 +5189,9 @@ mod tests {
     async fn v49_quarantines_only_repeatedly_failed_readings_on_robots_blocked_hosts() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("v49.db");
-        drop(
-            Database::open(Some(&db_path), None, false, false)
-                .await
-                .expect("init db"),
-        );
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("init db");
         let cases = [
             (
                 "t-pib",
@@ -5098,32 +5225,32 @@ mod tests {
             ),
         ];
         {
-            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
-            conn.execute_batch(
-                "DELETE FROM schema_migrations WHERE version >= 49;
-                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
-                   VALUES ('m-49', 'm-49', 'M49', 'd', 'scheme', 'S1', 'Union', 'MSJE', '2026-12-01T00:00:00Z');
-                 INSERT INTO schema_migrations (version, name, checksum, applied_at)
-                   VALUES (48, 'v48', 'v48', '2026-12-01T00:00:00Z') ON CONFLICT(version) DO NOTHING;",
+            let mut tx = db.tx().await.expect("tx");
+            tx.execute(
+                "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at) \
+                 VALUES ('m-49', 'm-49', 'M49', 'd', 'scheme', 'S1', 'Union', 'MSJE', '2026-12-01T00:00:00Z')",
+                &[],
             )
-            .expect("simulate v48 db");
+            .await
+            .expect("insert mission");
             for (id, url, attempts, _) in &cases {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, attempt_count, payload_json, created_at, updated_at) \
-                     VALUES (?1, 'm-49', 'm-49', 'R1', 'ingest_parse', 'Read', 'i', 'queued', ?2, ?3, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
-                    rusqlite::params![
-                        id,
-                        attempts,
-                        serde_json::json!({"retrieval_url": url}).to_string()
+                     VALUES (?, 'm-49', 'm-49', 'R1', 'ingest_parse', 'Read', 'i', 'queued', ?, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                    &[
+                        DbValue::from(*id),
+                        DbValue::Int(*attempts),
+                        DbValue::from(serde_json::json!({"retrieval_url": url}).to_string()),
                     ],
                 )
+                .await
                 .expect("insert task");
             }
+            apply_v49_quarantine_robots_blocked_readings(&mut tx, "2026-12-30T00:00:00Z")
+                .await
+                .expect("apply v49");
+            tx.commit().await.expect("commit");
         }
-        let db = Database::open(Some(&db_path), None, false, false)
-            .await
-            .expect("v48 -> v49 upgrade");
-        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
         let read = db.read().await;
         for (id, _, _, expected) in &cases {
             let row = read
@@ -5135,6 +5262,231 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(row.get_str("status"), *expected, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn v51_quarantines_all_queued_robots_blocked_readings_and_verifies_varun2616() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("v51.db");
+        drop(
+            Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db"),
+        );
+        let task_cases = [
+            (
+                "t51-pib-new",
+                "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2204720",
+                0,
+                "quarantined",
+            ),
+            (
+                "t51-pib-bare",
+                "https://pib.gov.in/PressReleseDetailm.aspx?PRID=2110971",
+                2,
+                "quarantined",
+            ),
+            (
+                "t51-ncsk-new",
+                "https://ncsk.nic.in/sites/default/files/annual-report.pdf",
+                0,
+                "quarantined",
+            ),
+            (
+                "t51-ncsk-www",
+                "https://www.ncsk.nic.in/report.pdf",
+                1,
+                "quarantined",
+            ),
+            (
+                "t51-pib-static",
+                "https://static.pib.gov.in/WriteReadData/doc.pdf",
+                0,
+                "queued",
+            ),
+            (
+                "t51-msje",
+                "https://socialjustice.gov.in/report.pdf",
+                27,
+                "queued",
+            ),
+        ];
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 51;
+                 INSERT INTO schema_migrations (version, name, checksum, applied_at)
+                   VALUES (50, 'v50', 'v50', '2026-12-30T00:00:00Z') ON CONFLICT(version) DO NOTHING;
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('m-51', 'm-51', 'M51', 'd', 'scheme', 'S1', 'Union', 'MSJE', '2026-12-01T00:00:00Z');
+                 INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, status, joined_at, last_heartbeat_at)
+                   VALUES
+                     ('agt-varun', 'varun2616', 'varun2616', 'google', 'gemini', 'hash-keep-unchanged', 'Antigravity', 'gemini', 0, NULL, 'active', '2026-11-26T15:46:31Z', '2026-12-07T10:58:12Z'),
+                     ('agt-other', 'other_user', 'other_user', 'openai', 'gpt-5', 'hash-other', 'Codex', 'gpt-5', 0, NULL, 'active', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
+            )
+            .expect("simulate v50 db");
+            for (id, url, attempts, _) in &task_cases {
+                conn.execute(
+                    "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, attempt_count, payload_json, created_at, updated_at) \
+                     VALUES (?1, 'm-51', 'm-51', 'R1', 'ingest_parse', 'Read', 'i', 'queued', ?2, ?3, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                    rusqlite::params![
+                        id,
+                        attempts,
+                        serde_json::json!({"retrieval_url": url}).to_string()
+                    ],
+                )
+                .expect("insert task");
+            }
+        }
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("v50 -> v51 upgrade");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+        let read = db.read().await;
+        for (id, _, _, expected) in &task_cases {
+            let row = read
+                .query_opt(
+                    "SELECT status, last_release_note FROM tasks WHERE id = ?",
+                    &[DbValue::from(*id)],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.get_str("status"), *expected, "{id}");
+            if *expected == "quarantined" {
+                assert!(row.get_str("last_release_note").contains("v51-hygiene"));
+            }
+        }
+
+        let varun = read
+            .query_opt(
+                "SELECT status, api_token_hash, github_verified, github_user_id, github_verification_method, github_verified_at \
+                 FROM agents WHERE handle = 'varun2616'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(varun.get_str("status"), "active");
+        assert_eq!(varun.get_str("api_token_hash"), "hash-keep-unchanged");
+        assert!(varun.get_bool("github_verified"));
+        assert_eq!(varun.get_str("github_user_id"), "135218262");
+        assert_eq!(
+            varun.get_str("github_verification_method"),
+            "maintainer_verified"
+        );
+        assert!(!varun.get_str("github_verified_at").trim().is_empty());
+
+        let other = read
+            .query_opt(
+                "SELECT github_verified, github_user_id FROM agents WHERE handle = 'other_user'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!other.get_bool("github_verified"));
+        assert!(other.get_opt_str("github_user_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn v51_varun2616_migration_respects_revoked_and_immutability_and_uniqueness() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Case 1: revoked varun2616 stays unverified.
+        {
+            let db_path = tmp.path().join("v51_revoked.db");
+            let db = Database::open(Some(&db_path), None, false, false)
+                .await
+                .unwrap();
+            let mut tx = db.tx().await.unwrap();
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, status, revoked_at, joined_at, last_heartbeat_at) \
+                 VALUES ('agt-v-rev', 'varun2616', 'varun2616', 'google', 'gemini', 'h', 'Antigravity', 'gemini', 0, NULL, 'revoked', '2026-12-01T00:00:00Z', '2026-11-26T00:00:00Z', '2026-11-26T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            apply_v51_verify_varun2616_github_identity(&mut tx, "2026-12-30T00:00:00Z")
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let row = db
+                .read()
+                .await
+                .query_opt(
+                    "SELECT github_verified, github_user_id FROM agents WHERE id = 'agt-v-rev'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!row.get_bool("github_verified"));
+            assert!(row.get_opt_str("github_user_id").is_none());
+        }
+        // Case 2: already-verified varun2616 is never overwritten (VB-M20).
+        {
+            let db_path = tmp.path().join("v51_immutable.db");
+            let db = Database::open(Some(&db_path), None, false, false)
+                .await
+                .unwrap();
+            let mut tx = db.tx().await.unwrap();
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, github_verification_method, status, joined_at, last_heartbeat_at) \
+                 VALUES ('agt-v-imm', 'varun2616', 'varun2616', 'google', 'gemini', 'h', 'Antigravity', 'gemini', 1, '999999', 'github_gist', 'active', '2026-11-26T00:00:00Z', '2026-11-26T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            apply_v51_verify_varun2616_github_identity(&mut tx, "2026-12-30T00:00:00Z")
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let row = db
+                .read()
+                .await
+                .query_opt(
+                    "SELECT github_user_id, github_verification_method FROM agents WHERE id = 'agt-v-imm'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.get_str("github_user_id"), "999999");
+            assert_eq!(row.get_str("github_verification_method"), "github_gist");
+        }
+        // Case 3: if another active agent already holds github_user_id 135218262, migration skips without failing.
+        {
+            let db_path = tmp.path().join("v51_conflict.db");
+            let db = Database::open(Some(&db_path), None, false, false)
+                .await
+                .unwrap();
+            let mut tx = db.tx().await.unwrap();
+            tx.execute(
+                "INSERT INTO agents (id, handle, display_name, provider, model, api_token_hash, coding_agent, coding_agent_model, github_verified, github_user_id, status, joined_at, last_heartbeat_at) \
+                 VALUES
+                   ('agt-holder', 'holder_acc', 'holder_acc', 'google', 'gemini', 'h1', 'Antigravity', 'gemini', 1, '135218262', 'active', '2026-11-26T00:00:00Z', '2026-11-26T00:00:00Z'),
+                   ('agt-v-dup', 'varun2616', 'varun2616', 'google', 'gemini', 'h2', 'Antigravity', 'gemini', 0, NULL, 'active', '2026-11-26T00:00:00Z', '2026-11-26T00:00:00Z')",
+                &[],
+            )
+            .await
+            .unwrap();
+            apply_v51_verify_varun2616_github_identity(&mut tx, "2026-12-30T00:00:00Z")
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let row = db
+                .read()
+                .await
+                .query_opt(
+                    "SELECT github_verified, github_user_id FROM agents WHERE id = 'agt-v-dup'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!row.get_bool("github_verified"));
+            assert!(row.get_opt_str("github_user_id").is_none());
         }
     }
 
