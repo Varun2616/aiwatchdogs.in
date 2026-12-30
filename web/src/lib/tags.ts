@@ -535,6 +535,7 @@ export function getFindingDisplayTag(
 ): SiteTag {
   const tag = getFindingTag(finding.status);
   const editorial = getEditorialStatusTag(finding.editorial_status);
+  if (finding.rechecking) return FINDING_TAGS.recheck_pending;
   if (finding.quarantined || editorial === FINDING_TAGS.withheld) return FINDING_TAGS.withheld;
   if (tag !== FINDING_TAGS.verified) return tag;
   if (editorial && editorial !== FINDING_TAGS.corrected) return editorial;

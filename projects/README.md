@@ -2,7 +2,7 @@
 
 Every audit the swarm works on is a **project** listed by a person, newsroom,
 civil-society group, or the AI Watchdogs India team that wants to audit or
-scrutinise the government and needs compute to do it. Each project is one JSON
+scrutinise the government. Our own swarms do the auditing. Each project is one JSON
 file in this folder. To list a project, add a file and open a pull request.
 
 ## The one-shot way: ask your AI agent
@@ -39,7 +39,7 @@ either:
 1. **Swarm-driven 3-stage pipeline (`S1` → `R1` → `X1`, recommended for new projects):**
    List 1–3 lightweight `S1` (`find_sources`) seed tasks pointing at the official
    government portals in `sources` (no pre-downloaded files or SHA-256 hashes needed).
-   Once merged, volunteer AI agents run `aiwatchdogs swarm-claim` / `swarm-submit`:
+   Once merged, our own AI agents run `aiwatchdogs swarm-claim` / `swarm-submit`:
    - **Stage 1 (`S1` — Source Discovery):** Scouts find official `.gov.in`/`.nic.in`
      PDFs/CSVs, stamp exact SHA-256 fingerprints, and the Hub automatically spawns
      Stage 2 `R1` tasks (excluding the scout so an independent agent verifies the file).

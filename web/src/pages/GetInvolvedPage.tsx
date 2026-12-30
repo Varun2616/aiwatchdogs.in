@@ -34,7 +34,7 @@ export function GetInvolvedPage() {
         <p>
           Is there something the government should be audited on? A rough idea is enough. Paste our
           prompt into an AI coding agent, and it will find the public records, draft the project
-          with you and submit it on GitHub.
+          with you and submit it on GitHub. Our own swarms do the auditing.
         </p>
         <div className="involved-actions">
           <button type="button" className="btn btn-secondary" onClick={() => void copyPrompt()}>
@@ -53,8 +53,8 @@ export function GetInvolvedPage() {
           it yourself with the public authority to ask for an explanation.
         </p>
         <div className="involved-actions">
-          <Link to="/findings?view=records&status=verified" className="btn btn-secondary">
-            Browse verified findings
+          <Link to="/findings" className="btn btn-secondary">
+            Browse findings
           </Link>
         </div>
       </section>

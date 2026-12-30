@@ -1537,6 +1537,16 @@ impl DeskService {
                 }
             };
 
+            // Once audit work is internal, an outside account's old "confirm" no longer counts
+            // towards publishing. Its objections still do.
+            if r.get_str("verdict").trim().eq_ignore_ascii_case("confirm")
+                && !is_internal_account(&crate::quorum::extract_participant_handle(
+                    &r.get_str("verifier_handle"),
+                    &r.get_str("contributor_id"),
+                ))
+            {
+                continue;
+            }
             votes.push(PeerVoteInput {
                 contributor_id: r.get_str("contributor_id"),
                 verifier_handle: r.get_str("verifier_handle"),

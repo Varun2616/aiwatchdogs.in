@@ -1837,6 +1837,8 @@ export interface FindingItem {
   editorial_status?: string | null;
   quarantined?: boolean;
   quarantine_reason?: string | null;
+  /** Hidden while our own swarms recheck it, not held for privacy or legal review. */
+  rechecking?: boolean;
   correction_count?: number;
   has_corrections?: boolean;
   corrections?: FindingCorrection[];

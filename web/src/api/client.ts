@@ -710,7 +710,10 @@ function isWithheldFinding(raw: Record<string, unknown>): boolean {
 function withheldFinding(raw: Record<string, unknown>): FindingItem {
   const missionObj = asRecord(raw.mission);
   const id = typeof raw.id === 'string' || typeof raw.id === 'number' ? raw.id : '';
-  const notice = 'Details are withheld pending privacy or legal review.';
+  const rechecking = asBool(raw.rechecking);
+  const notice = rechecking
+    ? 'This finding is being rechecked by our own swarms and is not published at the moment. It will return here if it passes.'
+    : 'Details are withheld pending privacy or legal review.';
   const rawMissionId = raw.mission_id ?? missionObj.id;
   return {
     id,
@@ -719,15 +722,18 @@ function withheldFinding(raw: Record<string, unknown>): FindingItem {
     mission_slug: optStr(raw.mission_slug ?? missionObj.slug) ?? undefined,
     pillar: optStr(raw.pillar ?? missionObj.pillar) ?? undefined,
     methodology_code: optStr(raw.methodology_code) ?? '',
-    title: id !== '' ? `Finding ${id} (Withheld)` : 'Finding withheld',
+    title: rechecking
+      ? 'This finding is being rechecked'
+      : id !== '' ? `Finding ${id} (Withheld)` : 'Finding withheld',
     summary: notice,
-    entity_name: 'Withheld pending review',
+    entity_name: rechecking ? 'Being rechecked' : 'Withheld pending review',
+    rechecking,
     jurisdiction: optStr(raw.jurisdiction) ?? '',
     fiscal_year: optStr(raw.fiscal_year) ?? '',
     severity: optStr(raw.severity) ?? '',
     monetary_exposure_inr: null,
     status: 'quarantined',
-    editorial_status: 'quarantined',
+    editorial_status: rechecking ? 'none' : 'quarantined',
     quarantined: true,
     quarantine_reason: notice,
     correction_count: 0,

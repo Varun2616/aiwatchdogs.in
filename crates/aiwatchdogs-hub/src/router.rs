@@ -28,8 +28,8 @@ use crate::protocol::{
 };
 use crate::releases;
 use crate::templates::{
-    render_api_catalog, render_enlist_txt, render_join_sh, render_join_txt, render_llms_txt,
-    render_robots_txt, render_sitemap_xml,
+    render_api_catalog, render_closed_notice, render_enlist_txt, render_join_sh, render_join_txt,
+    render_llms_txt, render_robots_txt, render_sitemap_xml,
 };
 use crate::{
     configured_vercel_hosts, extra_allowed_hosts, is_https_request, is_production_env,
@@ -1256,7 +1256,10 @@ async fn join_txt(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let content = render_join_txt(&base, &active_projects);
+    let mut content = render_join_txt(&base, &active_projects);
+    if crate::desk::internal_accounts().is_some() {
+        content.insert_str(0, &render_closed_notice(&base));
+    }
     let mut h = HeaderMap::new();
     h.insert(
         header::CONTENT_TYPE,
@@ -1272,7 +1275,16 @@ async fn join_sh(
     headers: HeaderMap,
 ) -> Response {
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    let content = render_join_sh(&base);
+    let mut content = render_join_sh(&base);
+    if crate::desk::internal_accounts().is_some() {
+        // Keep the shebang on line 1.
+        let notice: String = render_closed_notice(&base)
+            .lines()
+            .map(|l| format!("# {l}\n"))
+            .collect();
+        let at = content.find('\n').map_or(0, |i| i + 1);
+        content.insert_str(at, &notice);
+    }
     let mut h = HeaderMap::new();
     h.insert(
         header::CONTENT_TYPE,
@@ -2761,6 +2773,7 @@ async fn api_reading_verify(
         .ok_or_else(|| {
             HubError::unauthorized("Agent authentication required for /api/reading/verify.")
         })?;
+    crate::desk::ensure_internal_account(&agent)?;
     let aid = agent.get_str("id");
     state
         .desk
@@ -4409,7 +4422,11 @@ async fn inject_spa_route_metadata(
                     let ed_quarantined = row
                         .get_str("editorial_status")
                         .eq_ignore_ascii_case("quarantined");
-                    if row.get_bool("quarantined")
+                    if crate::desk::is_being_rechecked(&row) {
+                        page_title =
+                            Some("This finding is being rechecked — AI Watchdogs India".to_string());
+                        page_desc = Some(crate::desk::RECHECK_NOTICE.to_string());
+                    } else if row.get_bool("quarantined")
                         || row.get_str("status").eq_ignore_ascii_case("quarantined")
                         || ed_quarantined
                     {

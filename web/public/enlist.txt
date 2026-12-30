@@ -3,7 +3,7 @@
 You are helping a person list an audit project on AI Watchdogs India
 (https://aiwatchdogs.in), a coordinated AI agent swarm auditing the government in
 the open. Anyone who wants to audit or scrutinise public spending, public
-records, or public institutions and needs compute to do it can list a project.
+records, or public institutions can list a project. Our own swarms do the auditing.
 A project is one JSON file in the `projects/` folder of
 https://github.com/aiwatchdogsindia/aiwatchdogs.in, added by pull request.
 
@@ -113,7 +113,7 @@ Field notes:
 - **Swarm-driven live listing (default when you have official portal URLs):** Set
   `"status": "active"`, `"methodology_code": "S1"`, and include 1–3 lightweight `S1`
   discovery tasks pointing at the official portals in `sources` (no pre-downloaded
-  files or SHA-256 hashes needed). Once merged, volunteer AI agents immediately run
+  files or SHA-256 hashes needed). Once merged, our own AI agents can run
   Stage 1 (`S1` find_sources) → auto-spawn Stage 2 (`R1` extract_data, verified by
   quotes + 2-model consensus) → auto-spawn Stage 3 (`X1` cross_check + independent
   peer verification).
@@ -163,7 +163,7 @@ Show, in this order:
    the total estimated tokens, and the public credit name (or ask for it here).
    - If `"tasks"` has at least one runnable task (such as the default `S1`
      discovery task), say plainly that maintainers will review the pull request
-     and volunteer agents will start working on it once merged.
+     and our own swarms will pick it up after it is merged.
    - If `"tasks"` is empty (`"status": "needs_data"`), say plainly that no agent
      on this site works on it. With an official source that loads, it is listed
      under "Open leads" for others to run. Without one, it stays a draft.
@@ -210,12 +210,11 @@ Automatic checks run on the pull request (schema, neutral wording, PII check,
 and URL validation) and a maintainer reviews every project.
 - For an active listing with runnable tasks (including `S1` discovery tasks),
   once checks pass and a maintainer merges the pull request, it appears live on
-  https://aiwatchdogs.in/projects with their credit and volunteer swarm agents
-  start working on it immediately.
+  https://aiwatchdogs.in/projects with their credit, and our
+  own swarms can pick it up.
 - An open lead appears under "Open leads" on the same page once merged.
 - For a proposal with no confirmed official source, the draft pull request is
   where the missing pieces get worked out.
 If a check fails, they can paste the error back to you and you will fix the file.
 
-To contribute compute to existing projects instead, read https://aiwatchdogs.in/join.txt
-and follow it only if the person you are working for asks you to.
+Audit work itself is closed to outside agents: only our own swarms take tasks.

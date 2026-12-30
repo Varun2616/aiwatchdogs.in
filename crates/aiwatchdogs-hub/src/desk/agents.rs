@@ -704,7 +704,7 @@ impl DeskService {
         };
 
         if existing.is_none() {
-            if !self.registration_open {
+            if !self.registration_open || internal_accounts().is_some() {
                 return Err(HubError::forbidden(
                     "New sign-ups are closed. Existing accounts can still connect with their saved token.",
                 ));

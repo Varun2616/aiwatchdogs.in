@@ -1,0 +1,220 @@
+//! Internal-swarms mode: who may do audit work, and which older findings are hidden.
+//!
+//! `AIWATCHDOGS_INTERNAL_ACCOUNTS` lists the handles that may take and submit audit work.
+//! `AIWATCHDOGS_HIDE_FINDINGS_BEFORE` hides what was published before that time, and everything
+//! still waiting for checks that an outside account sent in. Hiding sets only the `quarantined`
+//! flag, which every public query already respects, and lists the finding in `finding_archive`.
+//! No status, vote or text changes, so removing the setting puts everything back.
+use super::*;
+
+const CHUNK: usize = 400;
+
+/// Handles allowed to do audit work, or `None` when the work is open to every account.
+pub(crate) fn internal_accounts() -> Option<HashSet<String>> {
+    parse_accounts(&std::env::var("AIWATCHDOGS_INTERNAL_ACCOUNTS").unwrap_or_default())
+}
+
+fn parse_accounts(raw: &str) -> Option<HashSet<String>> {
+    let set: HashSet<String> = raw
+        .split([',', ' ', '\n'])
+        .map(|h| h.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    (!set.is_empty()).then_some(set)
+}
+
+pub(crate) fn is_internal_account(handle: &str) -> bool {
+    internal_accounts()
+        .is_none_or(|set| set.contains(&handle.trim().trim_start_matches('@').to_ascii_lowercase()))
+}
+
+/// While older findings are hidden, general lists leave out withdrawn and disputed ones, which would
+/// otherwise be nearly all that is left. They keep their own page and can still be filtered for.
+pub(crate) const WITHDRAWN_HAS_OWN_PAGE_SQL: &str = "f.status NOT IN ('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review', 'editorial_review')";
+
+pub(crate) fn findings_hidden() -> bool {
+    std::env::var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE")
+        .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"))
+}
+
+/// Refuse audit work from accounts outside the internal list.
+pub(crate) fn ensure_internal_account(agent: &DbRow) -> Result<(), HubError> {
+    if is_internal_account(&agent.get_str("handle")) {
+        return Ok(());
+    }
+    Err(HubError::forbidden(
+        "Audit work on AI Watchdogs India is now done only by its own swarms, so this account can no longer take or submit tasks. Please stop your agents. Thank you for the work you did. You can still list a project: https://aiwatchdogs.in/enlist.txt",
+    ))
+}
+
+/// A finding hidden by this module, as opposed to one held for privacy or legal review
+/// (those also carry the `quarantined` status).
+pub(crate) fn is_being_rechecked(row: &DbRow) -> bool {
+    row.get_bool("quarantined")
+        && !row.get_str("status").eq_ignore_ascii_case("quarantined")
+        && !row
+            .get_str("editorial_status")
+            .eq_ignore_ascii_case("quarantined")
+}
+
+impl DeskService {
+    /// Bring hidden findings in line with the settings. Safe to run at every start.
+    /// Returns `(hidden, restored)`.
+    pub async fn reconcile_finding_archive(&self) -> Result<(usize, usize), HubError> {
+        let raw = std::env::var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE").unwrap_or_default();
+        let raw = raw.trim();
+        if !findings_hidden() {
+            return Ok((0, self.restore_archive().await?));
+        }
+        let cutoff = parse_iso_utc(raw).map(iso_utc).ok_or_else(|| {
+            HubError::internal("AIWATCHDOGS_HIDE_FINDINGS_BEFORE is not a valid UTC time")
+        })?;
+        let mut tx = self.db.tx().await?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS finding_archive (\
+             finding_id TEXT PRIMARY KEY, archived_at TEXT NOT NULL, released_at TEXT)",
+            &[],
+        )
+        .await?;
+        tx.commit().await?;
+
+        let mut accounts: Vec<String> = internal_accounts().into_iter().flatten().collect();
+        accounts.sort();
+        let handles: Vec<DbValue> = accounts.iter().map(|h| DbValue::from(h.as_str())).collect();
+        let author = "LOWER(TRIM(COALESCE(f.submitted_by, '')))";
+        let (outside, inside) = if handles.is_empty() {
+            ("1 = 0".to_string(), "1 = 0".to_string())
+        } else {
+            let ph = vec!["?"; handles.len()].join(", ");
+            (
+                format!("{author} NOT IN ({ph})"),
+                format!("{author} IN ({ph})"),
+            )
+        };
+
+        // An account added to the list later gets its unchecked leads back.
+        let restored = self
+            .move_findings(
+                &format!(
+                    "SELECT f.id, f.mission_id FROM findings f \
+                     JOIN finding_archive a ON a.finding_id = f.id AND a.released_at IS NULL \
+                     WHERE f.quarantined = 1 \
+                       AND f.status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND {inside}"
+                ),
+                &handles,
+                false,
+            )
+            .await?;
+
+        let mut params = vec![DbValue::from(cutoff.as_str())];
+        params.extend(handles.iter().cloned());
+        params.extend(handles.iter().cloned());
+        // A finding already in `finding_archive` was released on purpose: never hide it again.
+        let hidden = self
+            .move_findings(
+                &format!(
+                    "SELECT f.id, f.mission_id FROM findings f \
+                     WHERE COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
+                       AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+                       AND ((f.status IN ('verified', 'rti_filed', 'corrected', 'official_response_logged', 'cleared', 'resolved_explained') \
+                             AND (COALESCE(f.verified_at, f.created_at) < ? OR {outside})) \
+                         OR (f.status IN ('peer_review', 'raw_lead', 'needs_adjudication') AND {outside})) \
+                       AND f.id NOT IN (SELECT finding_id FROM finding_archive)"
+                ),
+                &params,
+                true,
+            )
+            .await?;
+        Ok((hidden, restored))
+    }
+
+    async fn restore_archive(&self) -> Result<usize, HubError> {
+        // The table exists only once findings have been hidden.
+        let used = self
+            .db
+            .read()
+            .await
+            .query_opt("SELECT 1 AS x FROM finding_archive LIMIT 1", &[])
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if !used {
+            return Ok(0);
+        }
+        let restored = self
+            .move_findings(
+                "SELECT f.id, f.mission_id FROM findings f \
+                 JOIN finding_archive a ON a.finding_id = f.id AND a.released_at IS NULL \
+                 WHERE f.quarantined = 1 AND f.status != 'quarantined' \
+                   AND COALESCE(f.editorial_status, 'none') != 'quarantined'",
+                &[],
+                false,
+            )
+            .await?;
+        let mut tx = self.db.tx().await?;
+        tx.execute("DELETE FROM finding_archive", &[]).await?;
+        tx.commit().await?;
+        Ok(restored)
+    }
+
+    async fn move_findings(
+        &self,
+        select: &str,
+        params: &[DbValue],
+        hide: bool,
+    ) -> Result<usize, HubError> {
+        let rows = self.db.read().await.query_all(select, params).await?;
+        let mut missions = HashSet::new();
+        for chunk in rows.chunks(CHUNK) {
+            let ids: Vec<DbValue> = chunk
+                .iter()
+                .map(|r| DbValue::from(r.get_str("id").as_str()))
+                .collect();
+            let ph = vec!["?"; ids.len()].join(", ");
+            let mut with_time = vec![DbValue::from(utc_now_iso())];
+            with_time.extend(ids.iter().cloned());
+            let mut tx = self.db.tx().await?;
+            tx.execute(
+                &if hide {
+                    format!("INSERT INTO finding_archive (finding_id, archived_at) SELECT id, ? FROM findings WHERE id IN ({ph})")
+                } else {
+                    format!("UPDATE finding_archive SET released_at = ? WHERE finding_id IN ({ph})")
+                },
+                &with_time,
+            )
+            .await?;
+            tx.execute(
+                &format!(
+                    "UPDATE findings SET quarantined = {} WHERE id IN ({ph})",
+                    i32::from(hide)
+                ),
+                &ids,
+            )
+            .await?;
+            tx.commit().await?;
+            missions.extend(chunk.iter().map(|r| r.get_str("mission_id")));
+            // Let visitors' requests and agents' writes through between batches.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        for mid in missions {
+            let mut tx = self.db.tx().await?;
+            Self::refresh_mission_counters_on_tx(&mut tx, &mid).await?;
+            tx.commit().await?;
+        }
+        Ok(rows.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_list_ignores_case_spaces_and_at_signs() {
+        let set = parse_accounts(" @PiyushBodaa, other-one ,,").unwrap();
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("piyushbodaa") && set.contains("other-one"));
+        assert!(parse_accounts(" , ").is_none());
+    }
+}

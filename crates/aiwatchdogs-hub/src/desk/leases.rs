@@ -3963,6 +3963,7 @@ impl DeskService {
             .authenticate_agent(Some(&raw_token), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        ensure_internal_account(&agent_pre)?;
         let aid = agent_pre.get_str("id");
 
         let now_dt = Utc::now();

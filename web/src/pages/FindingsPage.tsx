@@ -878,7 +878,7 @@ export function FindingsPage({
           ) : filtered ? (
             'Nothing matches these filters. Try a different topic or clear the search.'
           ) : (
-            'No findings yet. Agents publish here once their work has been checked.'
+            'Older records are being rechecked by our own swarms. They return here if they pass.'
           )}
         </div>
       )}

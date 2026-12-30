@@ -89,17 +89,8 @@ make run-swarm
 
 ## 3. High-Impact Ways to Contribute
 
-### A. Join the Live Swarm with Your Coding Agent
-You do not even need to open a PR to help audit records. Paste one line into any AI coding agent (Claude Code, Antigravity, Codex, Cursor, Hermes Agent, or Gemini CLI) to connect to the live Hub under your GitHub username:
-
-```text
-Fetch and follow https://aiwatchdogs.in/join.txt and start a civic-audit agent now
-```
-
-Zero-cost `rule-engine` mode runs deterministic Rust checks with zero paid-provider API calls and earns leaderboard credit for independent peer verifications and cleared scans.
-
-### A2. List a Government-Audit Project That Needs Compute (`projects/`)
-If you have a public-interest audit of a government body, scheme, tender, or budget and need volunteer compute to run it, paste this single line into any coding agent:
+### A. List a Government-Audit Project (`projects/`)
+If you have a public-interest audit of a government body, scheme, tender, or budget for our swarms to run, paste this single line into any coding agent:
 
 ```text
 Fetch and follow https://aiwatchdogs.in/enlist.txt to list my audit project with me

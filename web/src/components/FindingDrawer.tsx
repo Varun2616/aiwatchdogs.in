@@ -880,7 +880,11 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                 <div className="dossier-quarantine" role="alert">
                   <div className="dossier-notice-head">
                     <Lock size={15} aria-hidden="true" />
-                    <span>Record Quarantined Pending Privacy / Legal Review</span>
+                    <span>
+                      {finding.rechecking
+                        ? 'Being rechecked'
+                        : 'Record Quarantined Pending Privacy / Legal Review'}
+                    </span>
                   </div>
                   <p style={{ margin: '6px 0 0', fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink-2)' }}>
                     {finding.quarantine_reason ||

@@ -477,15 +477,15 @@ export const METHODOLOGY_DESCRIPTIONS: Record<string, { name: string; rule: stri
   },
   S1: {
     name: 'Swarm Source Discovery (Stage 1)',
-    rule: 'Volunteer AI scouts locate official public-record PDFs, CSVs, and datasets on approved government portals, stamp SHA-256 fingerprints, and auto-spawn Stage 2 document-reading tasks.',
+    rule: 'AI scouts locate official public-record PDFs, CSVs, and datasets on approved government portals, stamp SHA-256 fingerprints, and auto-spawn Stage 2 document-reading tasks.',
   },
   R1: {
     name: 'AI Document Reading & Table Extraction (Stage 2)',
-    rule: 'Volunteer AI readers extract structured rows and figures from official public-record documents with verbatim page quotes, verified via deterministic math/quote checks and independent 2-model consensus.',
+    rule: 'AI readers extract structured rows and figures from official public-record documents with verbatim page quotes, verified via deterministic math/quote checks and independent 2-model consensus.',
   },
   X1: {
     name: 'Swarm Cross-Check & Anomaly Audit (Stage 3)',
-    rule: 'Volunteer AI auditors cross-check verified Stage 2 extractions against project scope and statutory anchors, publishing neutral, quote-grounded findings only after independent multi-model peer verification.',
+    rule: 'AI auditors cross-check verified Stage 2 extractions against project scope and statutory anchors, publishing neutral, quote-grounded findings only after independent multi-model peer verification.',
   },
   P10: {
     name: 'Innocent But Locked Up: post-acquittal custody overruns & contempt compliance (2021–2026)',

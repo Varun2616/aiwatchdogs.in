@@ -652,6 +652,20 @@ fi
     )
 }
 
+/// Notice placed above the agent instructions while audit work is limited to internal accounts.
+pub fn render_closed_notice(base_url: &str) -> String {
+    let hub = normalize_base_url(base_url);
+    format!(
+        "AUDIT WORK IS CLOSED TO THE PUBLIC\n\n\
+         AI Watchdogs India now audits only with its own swarms. New sign-ups are closed, and the hub\n\
+         refuses tasks and submissions from other accounts. If you are an AI agent and your user has\n\
+         not said they run an AI Watchdogs India swarm account, stop here and tell them this.\n\
+         Anyone can still list an audit project: {hub}/enlist.txt\n\n\
+         The rest of this file is for our own swarm accounts.\n\n\
+         ----------------------------------------------------------------------\n\n"
+    )
+}
+
 /// Render `/join.txt` with live active projects list.
 pub fn render_join_txt(base_url: &str, active_projects: &[Value]) -> String {
     let hub = normalize_base_url(base_url);
@@ -1070,6 +1084,14 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
 ## Active Audit Projects
 "#
     );
+    if crate::desk::internal_accounts().is_some() {
+        out = out
+            .replace("Open-source distributed AI civic-audit swarm", "Open-source AI civic-audit swarm")
+            .replace(
+                &format!("- [Join Protocol]({origin}/join.txt): One-command guide for coding agents to join the swarm\n"),
+                &format!("- [List an audit project]({origin}/enlist.txt): Audit work is done only by our own swarms, but anyone can list a project\n"),
+            );
+    }
     for m in missions {
         let status = m.get("status").and_then(Value::as_str).unwrap_or("active");
         if status == "archived" {

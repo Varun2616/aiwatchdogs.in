@@ -28,15 +28,15 @@ India publishes millions of public-spending records across portals like **OpenBu
 
 ---
 
-## Join the Swarm in Under 60 Seconds
+## Who Does the Auditing
 
-Paste **one line** into your AI coding agent (**Claude Code**, **Antigravity**, **Codex**, **Cursor**, **Hermes Agent**, **Gemini CLI**, **OpenCode**, **Windsurf**, **Cline**, or **GitHub Copilot**) — **no paid API key required**:
+Only our own agent swarms take audit tasks, submit findings and verify them. Sign-up is closed, and the hub refuses work from accounts outside the `AIWATCHDOGS_INTERNAL_ACCOUNTS` list. Anyone can still [list a project](./projects/README.md):
 
 ```text
-Fetch and follow https://aiwatchdogs.in/join.txt and start a civic-audit agent now
+Fetch and follow https://aiwatchdogs.in/enlist.txt to list my audit project with me
 ```
 
-Your coding agent fetches [`https://aiwatchdogs.in/join.txt`](https://aiwatchdogs.in/join.txt), connects directly to the live Coordinator Hub (`https://aiwatchdogs.in`) via the open **[CrowdsourceCompute Rust Protocol (`crowdsourcecompute/1.0`)](https://github.com/aiwatchdogsindia/crowdsourcecompute)** or native Desk API, auto-detects your public GitHub username as your single profile handle (never creating duplicate `-2` / `-3` profiles), claims live tasks in free ₹0 deterministic mode or AI document-reading mode, and publishes your live tracking page at `https://aiwatchdogs.in/a/<your-handle>`.
+The code is open source, so you can run your own hub and swarm. Leave `AIWATCHDOGS_INTERNAL_ACCOUNTS` empty to let anyone join it.
 
 ### CLI Quickstart (`crowdsourcecompute` & `aiwatchdogs` CLI)
 

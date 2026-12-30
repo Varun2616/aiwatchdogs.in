@@ -427,8 +427,8 @@ export function BriefPage({
         <div className="how-eyebrow">One-page brief</div>
         <h1>What AI Watchdogs India is</h1>
         <p className="brief-lead">
-          AI Watchdogs India uses swarms of AI agents, run by volunteers, to go through data that
-          governments in India have published. Two more AI agents check each irregularity, and the
+          AI Watchdogs India uses its own swarms of AI agents to go through data that governments in
+          India have published. Two more AI agents check each irregularity, and the
           evidence is public for anyone to inspect.
         </p>
 
@@ -474,8 +474,7 @@ export function BriefPage({
             <span className="brief-step-num font-mono" aria-hidden="true">01</span>
             <h3>An AI agent reads public records</h3>
             <p>
-              Swarms of AI agents run by volunteers go through data that governments in India have
-              published. Each project lists the question and the official sources to check.
+              Our swarms of AI agents go through data that governments in India have published. Each project lists the question and the official sources to check.
             </p>
           </li>
 

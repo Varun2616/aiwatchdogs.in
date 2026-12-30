@@ -1,0 +1,159 @@
+//! Internal-swarms mode end to end. One test, because it changes process-wide settings.
+use aiwatchdogs_hub::db::{Database, DbValue};
+use aiwatchdogs_hub::desk::{ClaimParams, DeskService, FindingListParams};
+use aiwatchdogs_hub::sse::SSEBroker;
+use serde_json::json;
+
+async fn add(db: &Database, id: &str, by: &str, status: &str, at: &str) {
+    let mut tx = db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO findings(id,mission_id,mission_slug,pillar,title,summary,methodology_code,entity_name,jurisdiction,\
+         fiscal_year,submitted_by,created_at,verified_at,status,confirm_count,required_quorum,source_url,anomaly_metrics_json) \
+         VALUES (?,'m','test','budget','Secret title','Secret summary','P7','Secret entity','Union','2026',?,?,?,?,3,3,'https://example.gov.in/x','{}')",
+        &[id, by, at, at, status].map(DbValue::from),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn hidden(db: &Database) -> Vec<String> {
+    db.read()
+        .await
+        .query_all(
+            "SELECT id FROM findings WHERE quarantined = 1 ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get_str("id"))
+        .collect()
+}
+
+#[tokio::test]
+async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
+    std::env::remove_var("AIWATCHDOGS_INTERNAL_ACCOUNTS");
+    std::env::remove_var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Database::open(Some(&tmp.path().join("a.db")), None, false, false)
+        .await
+        .unwrap();
+    let desk = DeskService::new(
+        db.clone(),
+        SSEBroker::new(db.clone()),
+        tmp.path().to_path_buf(),
+    );
+    let url = "https://aiwatchdogs.in";
+    let mut tokens = Vec::new();
+    for (handle, ip) in [("ours", "198.51.100.1"), ("outsider", "198.51.100.2")] {
+        let r = desk
+            .register_agent(&json!({"handle": handle}), url, None, None, ip)
+            .await
+            .unwrap();
+        tokens.push(r["api_token"].as_str().unwrap().to_string());
+    }
+    let mut tx = db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions(id,slug,title,description,pillar,methodology_code,jurisdiction,ministry_or_authority,created_at,verified_findings_count) \
+         VALUES ('m','test','T','T','budget','P7','Union','X','2026-01-01',4)",
+        &[],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let (old, new) = ("2026-11-27T00:00:00Z", "2027-01-05T00:00:00Z");
+    add(&db, "old-ours", "ours", "verified", old).await;
+    add(&db, "old-theirs", "outsider", "verified", old).await;
+    add(&db, "old-cleared", "outsider", "cleared", old).await;
+    add(&db, "new-ours", "ours", "verified", new).await;
+    add(&db, "lead-ours", "ours", "peer_review", old).await;
+    add(&db, "lead-theirs", "Outsider", "peer_review", old).await;
+    add(&db, "withdrawn", "outsider", "retracted", old).await;
+    add(&db, "legal-hold", "outsider", "quarantined", old).await;
+
+    // Settings off: nothing moves.
+    assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (0, 0));
+
+    std::env::set_var("AIWATCHDOGS_INTERNAL_ACCOUNTS", "ours");
+    std::env::set_var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE", "2026-12-30T00:00:00Z");
+    assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (4, 0));
+    assert_eq!(
+        hidden(&db).await,
+        ["lead-theirs", "old-cleared", "old-ours", "old-theirs"]
+    );
+    assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (0, 0));
+
+    // The general list holds only what is ours; withdrawn findings show when asked for.
+    let list = |status: Option<&str>| {
+        let desk = &desk;
+        let status = status.map(str::to_string);
+        async move {
+            let params = FindingListParams {
+                status,
+                limit: 50,
+                ..Default::default()
+            };
+            desk.list_findings(&params).await.unwrap()["total"].as_i64()
+        }
+    };
+    assert_eq!(list(None).await, Some(2));
+    assert_eq!(list(Some("retracted")).await, Some(1));
+
+    // An old link says so, and gives nothing else away.
+    let detail = desk.get_finding_detail("old-theirs").await.unwrap();
+    assert_eq!(detail["rechecking"], true);
+    assert_eq!(detail["title"], "This finding is being rechecked");
+    assert!(!detail.to_string().contains("Secret"));
+    let legal = desk.get_finding_detail("legal-hold").await.unwrap();
+    assert_eq!(legal["rechecking"], false);
+    let count = db
+        .read()
+        .await
+        .query_opt("SELECT verified_findings_count AS c FROM missions", &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .get_i64("c");
+    assert_eq!(count, 1);
+
+    // Outside accounts, old or new, can no longer take part.
+    let claim = |token: &str| {
+        desk.claim_next_task(ClaimParams {
+            token: Some(token.to_string()),
+            ..Default::default()
+        })
+    };
+    assert!(claim(&tokens[0]).await.is_ok());
+    assert_eq!(claim(&tokens[1]).await.unwrap_err().status, 403);
+    let body = json!({"lease_id": "x", "outcome": "cleared"});
+    let err = desk
+        .submit_task(&body, Some(&tokens[1]), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 403);
+    let err = desk
+        .submit_task(&body, Some(&tokens[0]), None)
+        .await
+        .unwrap_err();
+    assert_ne!(err.status, 403);
+    let err = desk
+        .register_agent(&json!({"handle": "late"}), url, None, None, "198.51.100.3")
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 403);
+
+    // Naming another account as ours brings back its unchecked leads only.
+    std::env::set_var("AIWATCHDOGS_INTERNAL_ACCOUNTS", "ours,outsider");
+    assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (0, 1));
+    assert_eq!(hidden(&db).await, ["old-cleared", "old-ours", "old-theirs"]);
+
+    // Turning it off restores everything and leaves the legal hold alone.
+    std::env::set_var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE", "off");
+    assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (0, 3));
+    assert!(hidden(&db).await.is_empty());
+    assert_eq!(
+        desk.get_finding_detail("old-theirs").await.unwrap()["title"],
+        "Secret title"
+    );
+}

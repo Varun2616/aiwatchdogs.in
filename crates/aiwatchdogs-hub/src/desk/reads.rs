@@ -450,7 +450,20 @@ impl DeskService {
         let fid = row.get_str("id");
         let is_demo = row.get_bool("is_demo_sample");
         if quarantined {
-            let title = format!("Finding {fid} (Withheld)");
+            let rechecking = is_being_rechecked(row);
+            let (title, notice, entity) = if rechecking {
+                (
+                    "This finding is being rechecked".to_string(),
+                    RECHECK_NOTICE,
+                    "Being rechecked",
+                )
+            } else {
+                (
+                    format!("Finding {fid} (Withheld)"),
+                    QUARANTINE_NOTICE,
+                    "Withheld pending review",
+                )
+            };
             return json!({
                 "id": fid,
                 "mission_id": row.get_str("mission_id"),
@@ -458,10 +471,10 @@ impl DeskService {
                 "pillar": row.get_str("pillar"),
                 "title": title,
                 "headline": title,
-                "summary": QUARANTINE_NOTICE,
-                "brief": QUARANTINE_NOTICE,
+                "summary": notice,
+                "brief": notice,
                 "methodology_code": row.get_str("methodology_code"),
-                "entity_name": "Withheld pending review",
+                "entity_name": entity,
                 "jurisdiction": row.get_str("jurisdiction"),
                 "fiscal_year": row.get_str("fiscal_year"),
                 "monetary_exposure_inr": 0.0,
@@ -470,7 +483,8 @@ impl DeskService {
                 "status": "quarantined",
                 "editorial_status": "quarantined",
                 "quarantined": true,
-                "quarantine_reason": QUARANTINE_NOTICE,
+                "rechecking": rechecking,
+                "quarantine_reason": notice,
                 "is_demo_sample": is_demo,
                 "citations": [],
                 "benign_explanations": [],
@@ -4415,6 +4429,11 @@ impl DeskService {
         // VB2-AWD-C01 (HR-05): Align `f.id DESC` tie-breaker with Schema v44
         // `idx_findings_recent_order_v44` to eliminate temp B-tree sort, while excluding
         // archived missions and editorial quarantine.
+        let recent_sql = if findings_hidden() {
+            WITHDRAWN_HAS_OWN_PAGE_SQL
+        } else {
+            "1 = 1"
+        };
         let recent_f_rows = read
             .query_all(
                 &format!(
@@ -4422,7 +4441,7 @@ impl DeskService {
                        SELECT f.id FROM findings f \
                        WHERE EXISTS (SELECT 1 FROM missions m WHERE m.id = f.mission_id AND m.status != 'archived') \
                          AND COALESCE(f.quarantined, 0) = 0 AND f.status != 'quarantined' \
-                         AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+                         AND COALESCE(f.editorial_status, 'none') != 'quarantined' AND {recent_sql} \
                        ORDER BY COALESCE(f.verified_at, f.created_at) DESC, f.id DESC LIMIT 12\
                      ) AS paged \
                      JOIN findings f ON f.id = paged.id \
@@ -4789,6 +4808,9 @@ impl DeskService {
         ];
         let mut qparams: Vec<DbValue> = Vec::new();
 
+        if findings_hidden() && params.status.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            clauses.push(WITHDRAWN_HAS_OWN_PAGE_SQL.to_string());
+        }
         if let Some(st) = params
             .status
             .as_deref()
@@ -5022,6 +5044,9 @@ impl DeskService {
             "f.status != 'quarantined'".to_string(),
             "COALESCE(f.editorial_status, 'none') != 'quarantined'".to_string(),
         ];
+        if findings_hidden() {
+            clauses.push(WITHDRAWN_HAS_OWN_PAGE_SQL.to_string());
+        }
         let mut base_params = Vec::new();
         if let Some(ms) = mission
             .map(|s| self.resolve_slug(s))

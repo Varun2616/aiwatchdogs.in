@@ -1472,7 +1472,7 @@ function TaskRow({
                 <a
                   href={`/api/missions/${encodeURIComponent(detail.slug)}/observations/${encodeURIComponent(String(t.id))}`}
                 >
-                  Volunteer observations (JSON)
+                  Agent observations (JSON)
                 </a>
               </>
             )}

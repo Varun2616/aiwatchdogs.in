@@ -24,6 +24,11 @@ on:
         required: false
         type: boolean
         default: false
+      save_copy_as:
+        description: "Optional name: also keep this restored database permanently in the bucket (kept-copies/)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -48,6 +53,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           ALLOW_UNCONFIGURED_SKIP: ${{ inputs.allow_unconfigured_skip || 'false' }}
+          SAVE_COPY_AS: ${{ inputs.save_copy_as || '' }}
           LITESTREAM_R2_BUCKET: ${{ secrets.LITESTREAM_R2_BUCKET }}
           LITESTREAM_R2_PATH: ${{ inputs.r2_path || vars.LITESTREAM_R2_PATH || 'prod/aiwatchdogs.db' }}
           LITESTREAM_R2_ENDPOINT: ${{ secrets.LITESTREAM_R2_ENDPOINT }}

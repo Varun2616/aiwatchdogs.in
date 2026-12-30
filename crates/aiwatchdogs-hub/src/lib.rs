@@ -1261,6 +1261,20 @@ async fn create_hub_inner(
         enable_docs,
     };
 
+    if !state.read_only {
+        let bg = state.clone();
+        tokio::spawn(async move {
+            match bg.desk.reconcile_finding_archive().await {
+                Ok((0, 0)) => {}
+                Ok((hidden, restored)) => {
+                    bg.invalidate_editorial_caches();
+                    tracing::info!(hidden, restored, "Updated hidden findings");
+                }
+                Err(e) => tracing::error!(error = %e, "Could not update hidden findings"),
+            }
+        });
+    }
+
     let app = router::build_router(state.clone());
     Ok((app, state))
 }

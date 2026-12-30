@@ -106,6 +106,8 @@ impl PeerReviewCapacity {
 
 pub const INDEPENDENCE_PLEDGE: &str = "Sponsors fund compute & infrastructure; deterministic evidence and independent peer verification decide every finding. No sponsor can edit, suppress, or expedite any audit lead.";
 
+pub const RECHECK_NOTICE: &str = "This finding is being rechecked by our own swarms and is not published at the moment. It will return here if it passes.";
+
 pub const QUARANTINE_NOTICE: &str = "This record has been quarantined pending human privacy and legal review. Raw narrative, metrics, citations, and traces are withheld.";
 
 pub const VERIFIED_FINDING_STATUSES: &[&str] = &[
@@ -152,12 +154,17 @@ pub const TASK_NOT_QUARANTINED_SQL: &str = "(t.status != 'quarantined' AND t.id 
 pub const HIDDEN_RELEASE_TASK_SQL: &str = "(t.id NOT IN (SELECT ri.task_id FROM release_items ri WHERE ri.status = 'non_english' AND ri.task_id IS NOT NULL) AND (t.source_release_task_id IS NULL OR t.source_release_task_id NOT IN (SELECT ri2.task_id FROM release_items ri2 WHERE ri2.status = 'non_english' AND ri2.task_id IS NOT NULL)))";
 
 mod agents;
+mod archive;
 mod catalog;
 mod editorial;
 mod helpers;
 mod leases;
 mod reads;
 mod review_20261226;
+pub(crate) use archive::{
+    ensure_internal_account, findings_hidden, internal_accounts, is_being_rechecked,
+    is_internal_account, WITHDRAWN_HAS_OWN_PAGE_SQL,
+};
 pub(crate) use review_20261226::REVIEWER as DECEMBER_REVIEW;
 mod submit;
 mod treasury;

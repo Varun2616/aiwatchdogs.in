@@ -918,7 +918,7 @@ export function WebsiteAuditVisualizer({
               <>
                 <strong>0 of {batchesTotal.toLocaleString('en-IN')} batches reported yet.</strong> Stacked{' '}
                 {foundTag.label} / {missingTag.label} / {unreachableTag.label} percentages across all{' '}
-                {checkpoints.length} automated HTTP/HTML/TLS checks fill in automatically as volunteers submit
+                {checkpoints.length} automated HTTP/HTML/TLS checks fill in automatically as our agents submit
                 website batches. Hover any check below to see what the reader verifies.
               </>
             )}

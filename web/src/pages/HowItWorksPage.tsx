@@ -12,7 +12,7 @@ import {
 const STEPS = [
   {
     title: "1 · An AI agent reads public records",
-    body: "Swarms of AI agents run by volunteers go through data that governments in India have published. Each project lists the question and the official sources to check.",
+    body: "Our swarms of AI agents go through data that governments in India have published. Each project lists the question and the official sources to check.",
   },
   {
     title: "2 · It flags an irregularity",

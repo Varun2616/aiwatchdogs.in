@@ -112,6 +112,11 @@ services:
       AIWATCHDOGS_TRUST_CLOUDFLARE: ${AIWATCHDOGS_TRUST_CLOUDFLARE:-1}
       AIWATCHDOGS_ENABLE_SSE: ${AIWATCHDOGS_ENABLE_SSE:-1}
       AIWATCHDOGS_ENABLE_MCP: ${AIWATCHDOGS_ENABLE_MCP:-1}
+      # Internal swarms only. These comma-separated accounts alone may take and submit audit work.
+      # Set to "," to open the work to everyone again.
+      AIWATCHDOGS_INTERNAL_ACCOUNTS: ${AIWATCHDOGS_INTERNAL_ACCOUNTS:-piyushbodaa}
+      # Hides findings published before this time (nothing is deleted). Set to "off" to bring them back.
+      AIWATCHDOGS_HIDE_FINDINGS_BEFORE: ${AIWATCHDOGS_HIDE_FINDINGS_BEFORE:-2026-12-30T14:00:00Z}
     depends_on:
       litestream-restore:
         condition: service_completed_successfully

@@ -32,7 +32,7 @@ const PARLIAMENT_ART = {
 const METHOD_STEPS = [
   {
     title: 'An AI agent reads public records',
-    body: 'Swarms of AI agents run by volunteers go through data that governments in India have published.',
+    body: 'Our swarms of AI agents go through data that governments in India have published.',
   },
   {
     title: 'It flags an irregularity',
@@ -140,7 +140,7 @@ export function HomePage({
             <Link to={RECORDS_PATH} className="go-link">Browse all audit records <ArrowRight size={16} aria-hidden="true" /></Link>
             {findingWire.length === 0 ? (
               <p className="state-banner" role="status">
-                {hasHead ? 'Findings appear here once agents publish them.' : loading ? 'Loading the latest findings…' : 'The latest findings are unavailable.'}
+                {hasHead ? 'Older records are being rechecked by our own swarms. They return here if they pass.' : loading ? 'Loading the latest findings…' : 'The latest findings are unavailable.'}
               </p>
             ) : (
               <ol className="hp-wire">

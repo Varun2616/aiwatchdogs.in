@@ -20,6 +20,8 @@
 #   LITESTREAM_R2_PATH         (default: prod/aiwatchdogs.db; e.g. staging/aiwatchdogs.db)
 #   MIN_SCHEMA_VERSION         (default: 51)
 #   MAX_BACKUP_AGE_SECONDS     (default: 172800 = 48h)
+#   SAVE_COPY_AS               (name; after the checks pass, also keep this database in the bucket
+#                               as kept-copies/<name>.db.zst, outside Litestream's 72h retention)
 #   ALERT_DISCORD_WEBHOOK_URL  (alerted on ANY failure via ERR trap; must match Discord webhook URL)
 # ==============================================================================
 set -Eeuo pipefail
@@ -69,6 +71,10 @@ for var in LITESTREAM_R2_BUCKET LITESTREAM_R2_ENDPOINT LITESTREAM_ACCESS_KEY_ID 
   fi
 done
 
+if [ -n "${SAVE_COPY_AS:-}" ] && ! [[ "${SAVE_COPY_AS}" =~ ^[a-z0-9][a-z0-9-]{2,63}$ ]]; then
+  notify_failure "invalid SAVE_COPY_AS (use 3 to 64 lowercase letters, digits and hyphens)"
+  exit 2
+fi
 if ! [[ "${MIN_SCHEMA_VERSION}" =~ ^[0-9]+$ ]]; then
   notify_failure "invalid MIN_SCHEMA_VERSION '${MIN_SCHEMA_VERSION}'"
   exit 2
@@ -218,3 +224,33 @@ PY
 SIZE_BYTES="$(stat -c '%s' "${RESTORED_DB}")"
 SUMMARY="schema=${SCHEMA_VER} missions=${MISSIONS_CNT} tasks=${TASKS_CNT} findings=${FINDINGS_CNT} agents=${AGENTS_CNT} ${FRESHNESS_OUT}"
 echo "Restore drill PASSED (${SIZE_BYTES} bytes): ${SUMMARY}"
+
+if [ -n "${SAVE_COPY_AS:-}" ]; then
+  export AWS_ACCESS_KEY_ID="${LITESTREAM_ACCESS_KEY_ID}"
+  export AWS_SECRET_ACCESS_KEY="${LITESTREAM_SECRET_ACCESS_KEY}"
+  export AWS_DEFAULT_REGION=auto
+  # R2 does not accept the newer default checksums.
+  export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+  export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+  KEY="kept-copies/${SAVE_COPY_AS}.db.zst"
+  EXISTING="$(aws s3api list-objects-v2 --endpoint-url "${LITESTREAM_R2_ENDPOINT}" \
+    --bucket "${LITESTREAM_R2_BUCKET}" --prefix "${KEY}" --query 'Contents[].Key' --output text)"
+  if [ -n "${EXISTING}" ] && [ "${EXISTING}" != "None" ]; then
+    notify_failure "a kept copy named ${SAVE_COPY_AS} already exists; it was not replaced"
+    exit 1
+  fi
+  echo "==> Saving a kept copy as ${KEY}"
+  SOURCE_SHA="$(sha256sum "${RESTORED_DB}" | awk '{print $1}')"
+  zstd -q -T0 --rm "${RESTORED_DB}" -o "${TMP_DIR}/copy.db.zst"
+  aws s3 cp --only-show-errors --endpoint-url "${LITESTREAM_R2_ENDPOINT}" \
+    "${TMP_DIR}/copy.db.zst" "s3://${LITESTREAM_R2_BUCKET}/${KEY}"
+  rm -f "${TMP_DIR}/copy.db.zst"
+  # Read it back, so a copy counts as saved only when it unpacks to the same database.
+  BACK_SHA="$(aws s3 cp --only-show-errors --endpoint-url "${LITESTREAM_R2_ENDPOINT}" \
+    "s3://${LITESTREAM_R2_BUCKET}/${KEY}" - | zstd -dc | sha256sum | awk '{print $1}')"
+  if [ "${SOURCE_SHA}" != "${BACK_SHA}" ]; then
+    notify_failure "kept copy ${KEY} does not match the database it was made from"
+    exit 1
+  fi
+  echo "Kept copy SAVED and read back: ${KEY} sha256=${SOURCE_SHA}"
+fi
