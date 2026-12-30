@@ -25,6 +25,12 @@ export function parseScheduleParam(search: string): ScheduleFilter {
   return raw === 'recurring' ? raw : (toAuditFrequency(raw) ?? 'all');
 }
 
+export function isRecurringAudit(
+  mission: Pick<MissionItem, 'audit_frequency'> | { audit_frequency?: AuditFrequency } | null | undefined,
+): boolean {
+  return Boolean(mission?.audit_frequency && mission.audit_frequency !== 'one_time');
+}
+
 export function matchesSchedule(
   mission: Pick<MissionItem, 'audit_frequency'>,
   filter: ScheduleFilter,

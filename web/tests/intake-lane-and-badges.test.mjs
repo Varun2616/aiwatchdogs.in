@@ -50,7 +50,11 @@ test('HomePage omits the Projects ledger and MissionsPage renders separate intak
   assert.match(missionsSrc, /splitActiveAndProposalProjects/);
   assert.match(missionsSrc, /id="proposals"/);
   assert.match(missionsSrc, /Open leads/);
-  assert.match(missionsSrc, /\(m\.methodology_code \|\| m\.status !== 'needs_data'\)/);
+  // Project cards no longer show a work-type badge at all, so no bogus "Budget check" can appear.
+  const cardSrc = missionsSrc.slice(missionsSrc.indexOf('const renderProject'), missionsSrc.indexOf('const resultCount'));
+  assert.ok(cardSrc.length > 0, 'renderProject must exist');
+  assert.doesNotMatch(cardSrc, /getWorkTypeTag/);
+  assert.doesNotMatch(cardSrc, /projectCodeFor/);
   assert.match(missionsSrc, /Verified extraction \(JSON\)/);
 });
 

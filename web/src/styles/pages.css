@@ -352,6 +352,12 @@
   gap: 18px;
 }
 
+.pulse-list.pulse-list--ledger {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 .pulse-item {
   display: flex;
   flex-direction: column;
@@ -362,6 +368,10 @@
   background: var(--sheet);
   overflow-wrap: anywhere;
   transition: border-color .15s;
+}
+
+.pulse-list--ledger .pulse-item {
+  padding: clamp(16px, 1.4vw, 20px) clamp(16px, 1.8vw, 24px);
 }
 
 .pulse-item:focus-within,
@@ -375,7 +385,36 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px 12px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
+}
+
+.pulse-top-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.pulse-project-link {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--ink-2);
+  text-decoration: none;
+}
+
+.pulse-project-link:hover {
+  color: var(--saffron-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.pulse-grouped-badge {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  background: var(--sunk);
+  border: 1px solid var(--rule);
 }
 
 .pulse-when {
@@ -385,10 +424,14 @@
   white-space: nowrap;
 }
 
+.pulse-copy {
+  max-width: 74ch;
+}
+
 .pulse-headline {
-  font-size: clamp(1.25rem, 1rem + 0.5vw, 1.45rem);
+  font-size: clamp(1.15rem, 1rem + 0.35vw, 1.35rem);
   font-weight: var(--display-weight);
-  line-height: 1.16;
+  line-height: 1.24;
   letter-spacing: -0.01em;
   overflow-wrap: break-word;
   text-decoration: underline;
@@ -404,23 +447,61 @@ a.pulse-headline:hover {
 }
 
 .pulse-brief {
-  margin: 10px 0 0;
-  font-size: 1rem;
-  line-height: 1.5;
+  margin: 8px 0 0;
+  font-size: 0.96875rem;
+  line-height: 1.55;
+  color: var(--ink-2);
   overflow-wrap: break-word;
+}
+
+.pulse-footer {
+  margin-top: auto;
+  padding-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.pulse-featured .pulse-footer {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.pulse-list--ledger .pulse-footer {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule-soft);
 }
 
 .pulse-meta {
   margin-top: auto;
-  padding-top: 14px;
-  font-size: 0.9375rem;
+  padding-top: 12px;
+  font-size: 0.9rem;
   line-height: 1.45;
   color: var(--ink-3);
+}
+
+.pulse-footer .pulse-meta {
+  margin-top: 0;
+  padding-top: 0;
+}
+
+.pulse-list--ledger > .pulse-item > .pulse-meta {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule-soft);
 }
 
 .pulse-entity {
   color: var(--ink-2);
   font-weight: 500;
+}
+
+.pulse-place {
+  color: var(--ink-3);
 }
 
 a.pulse-entity:hover {
@@ -431,6 +512,7 @@ a.pulse-entity:hover {
 
 .pulse-source {
   gap: 4px;
+  min-height: 32px;
   text-decoration: underline;
   text-decoration-thickness: 1px;
   text-underline-offset: 3px;
@@ -440,6 +522,12 @@ a.pulse-entity:hover {
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--rule-soft);
+}
+
+.pulse-footer .pulse-votes {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
 }
 
 .pulse-featured {
@@ -490,16 +578,15 @@ a.pulse-entity:hover {
     grid-row: 2 / span 2;
   }
 
-  .pulse-featured .pulse-item:only-child .pulse-meta {
+  .pulse-featured .pulse-item:only-child .pulse-footer {
     grid-column: 2;
-    grid-row: 2;
+    grid-row: 2 / span 2;
+    flex-direction: column;
+    align-items: flex-start;
     margin-top: 0;
     padding-top: 0;
-  }
-
-  .pulse-featured .pulse-item:only-child .pulse-votes {
-    grid-column: 2;
-    grid-row: 3;
+    border-top: 0;
+    gap: 10px;
   }
 }
 
@@ -770,4 +857,36 @@ a.pulse-entity:hover {
     width: 100%;
     max-width: none;
   }
+}
+
+/* A run of cleared checks from one source, folded into a single ledger row. */
+.pulse-cleared-run .pulse-headline {
+  margin: 0;
+  color: var(--ink-2);
+}
+
+.pulse-cleared-details {
+  margin-top: 8px;
+  font-size: 0.9375rem;
+}
+
+.pulse-cleared-details summary {
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--navy-ink);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.pulse-cleared-details ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+}
+
+.pulse-cleared-details a {
+  color: var(--ink-2);
 }

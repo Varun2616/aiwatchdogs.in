@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { FREQUENCY_LABELS, isRecurringAudit } from '../../lib/schedule';
 import { TASK_TAGS, WORK_TYPE_TAGS, getTaskTag } from '../../lib/tags';
 import { computeProjectProgress, formatPerReviewPct, formatProgressPct } from '../../lib/progress';
 import type { MissionTask } from '../../types';
@@ -277,6 +278,13 @@ export function ProjectProgressWidget({
   const activeSeg = activeBucket
     ? segments.find((s) => s.key === activeBucket) ?? null
     : null;
+  const recurring = isRecurringAudit(mission);
+  const recurringCaughtUp = recurring && !counts.progress.hasIncompleteWork;
+  const freqLabel =
+    mission.audit_frequency && mission.audit_frequency !== 'one_time'
+      ? FREQUENCY_LABELS[mission.audit_frequency]
+      : '';
+  const freqWord = freqLabel.toLowerCase();
   const displayOverallPct = formatProgressPct(
     counts.progress.progressPct,
     counts.progress.hasIncompleteWork,
@@ -352,9 +360,11 @@ export function ProjectProgressWidget({
         {/* LEFT: Interactive SVG Donut */}
         <div className="pv-donut-panel">
           <div className="pv-panel-head">
-            <span className="kicker">Completion breakdown</span>
+            <span className="kicker">{recurring ? 'Work so far' : 'Completion breakdown'}</span>
             <span className="pv-count-pill tabular">
-              {counts.completed.toLocaleString('en-IN')} / {counts.total.toLocaleString('en-IN')}
+              {recurringCaughtUp
+                ? `${counts.completed.toLocaleString('en-IN')} checked`
+                : `${counts.completed.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')}`}
             </span>
           </div>
 
@@ -364,13 +374,17 @@ export function ProjectProgressWidget({
           >
             {activeSeg ? (
               <div id={donutTooltipId} className="pv-tooltip pv-tooltip--donut" role="tooltip">
-                <strong>{activeSeg.label}:</strong>{' '}
+                <strong>
+                  {recurringCaughtUp && activeSeg.key === 'completed' ? 'Checked so far' : activeSeg.label}:
+                </strong>{' '}
                 <span className="tabular">
                   {activeSeg.key === 'review'
                     ? `${counts.progress.reviewsRemaining.toLocaleString('en-IN')} / ${counts.progress.reviewsRequired.toLocaleString('en-IN')} left (${fmtPct(activeSeg.pct)} · ${perReviewLabel} per review)`
-                    : activeSeg.key === 'completed' && counts.progress.hasReviewPhase
-                      ? `${counts.completed.toLocaleString('en-IN')}/${counts.total.toLocaleString('en-IN')} tasks (${fmtPct(counts.progress.taskProgressPct)}) + ${counts.progress.reviewsDone.toLocaleString('en-IN')}/${counts.progress.reviewsRequired.toLocaleString('en-IN')} reviews (${fmtPct(counts.progress.reviewProgressPct)})`
-                      : `${activeSeg.count.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')} (${fmtPct(activeSeg.pct)})`}
+                    : recurringCaughtUp && activeSeg.key === 'completed'
+                      ? `${counts.completed.toLocaleString('en-IN')} ${counts.completed === 1 ? 'check' : 'checks'} completed so far (repeats ${freqWord})`
+                      : activeSeg.key === 'completed' && counts.progress.hasReviewPhase
+                        ? `${counts.completed.toLocaleString('en-IN')}/${counts.total.toLocaleString('en-IN')} tasks (${fmtPct(counts.progress.taskProgressPct)}) + ${counts.progress.reviewsDone.toLocaleString('en-IN')}/${counts.progress.reviewsRequired.toLocaleString('en-IN')} reviews (${fmtPct(counts.progress.reviewProgressPct)})`
+                        : `${activeSeg.count.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')} (${fmtPct(activeSeg.pct)})`}
                 </span>
               </div>
             ) : null}
@@ -381,7 +395,11 @@ export function ProjectProgressWidget({
               width="196"
               height="196"
               role="group"
-              aria-label={`Project progress chart: ${displayOverallPct} ${TASK_TAGS.done.label} (${counts.completed} of ${counts.total} tasks${counts.progress.hasReviewPhase ? `, ${counts.progress.reviewsDone} of ${counts.progress.reviewsRequired} independent reviews` : ''})`}
+              aria-label={
+                recurringCaughtUp
+                  ? `Project progress chart: Up to date — ongoing ${freqWord} audit (${counts.completed} checks completed so far)`
+                  : `Project progress chart: ${displayOverallPct} ${recurring ? 'of tasks so far' : TASK_TAGS.done.label} (${counts.completed} of ${counts.total} tasks${counts.progress.hasReviewPhase ? `, ${counts.progress.reviewsDone} of ${counts.progress.reviewsRequired} independent reviews` : ''})`
+              }
             >
               <circle
                 cx="98"
@@ -398,6 +416,12 @@ export function ProjectProgressWidget({
                   const isDimmed = activeBucket !== null && !isActive;
                   const strokeGap = visibleSegmentCount > 1 ? 1.5 : 0;
                   const visibleArc = Math.max(1.5, seg.arcLength - strokeGap);
+                  const dashArray =
+                    recurringCaughtUp && seg.key === 'completed'
+                      ? buildDashedArcArray(seg.circumference * 0.88, seg.circumference, 14, 7)
+                      : seg.dashed
+                        ? buildDashedArcArray(visibleArc, seg.circumference)
+                        : `${visibleArc.toFixed(2)} ${Math.max(0, seg.circumference - visibleArc).toFixed(2)}`;
                   return (
                     <circle
                       key={seg.key}
@@ -407,11 +431,7 @@ export function ProjectProgressWidget({
                       fill="none"
                       stroke={seg.color}
                       strokeWidth={isActive ? 26 : 22}
-                      strokeDasharray={
-                        seg.dashed
-                          ? buildDashedArcArray(visibleArc, seg.circumference)
-                          : `${visibleArc.toFixed(2)} ${Math.max(0, seg.circumference - visibleArc).toFixed(2)}`
-                      }
+                      strokeDasharray={dashArray}
                       strokeDashoffset={seg.dashOffset}
                       className={`pv-donut-arc${isActive ? ' is-active' : ''}${isDimmed ? ' is-dimmed' : ''}`}
                       tabIndex={0}
@@ -421,7 +441,9 @@ export function ProjectProgressWidget({
                       aria-label={
                         seg.key === 'review'
                           ? `${seg.label}: ${counts.progress.reviewsRemaining} of ${counts.progress.reviewsRequired} independent reviews remaining (${fmtPct(seg.pct)})`
-                          : `${seg.label}: ${seg.count} of ${counts.total} (${fmtPct(seg.pct)})`
+                          : recurringCaughtUp && seg.key === 'completed'
+                            ? `Checked so far: ${seg.count} checks completed in ongoing ${freqWord} audit`
+                            : `${seg.label}: ${seg.count} of ${counts.total} (${fmtPct(seg.pct)})`
                       }
                       onPointerEnter={(e) => {
                         if (e.pointerType === 'mouse') setHoveredBucket(seg.key);
@@ -444,16 +466,29 @@ export function ProjectProgressWidget({
             </svg>
 
             <div className="pv-donut-center" aria-live="polite">
-              <span className="pv-donut-pct tabular">
-                {activeSeg
-                  ? activeSeg.key === 'completed'
-                    ? displayOverallPct
-                    : fmtPct(activeSeg.pct)
-                  : displayOverallPct}
-              </span>
-              <span className="pv-donut-lbl">
-                {activeSeg ? activeSeg.label : TASK_TAGS.done.label}
-              </span>
+              {recurringCaughtUp && (!activeSeg || activeSeg.key === 'completed') ? (
+                <>
+                  <span className="pv-donut-pct pv-donut-pct--ongoing">
+                    {activeSeg ? counts.completed.toLocaleString('en-IN') : 'Up to date'}
+                  </span>
+                  <span className="pv-donut-lbl">
+                    {activeSeg ? 'Checked so far' : freqLabel ? `${freqLabel} audit` : 'Ongoing audit'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="pv-donut-pct tabular">
+                    {activeSeg
+                      ? activeSeg.key === 'completed'
+                        ? displayOverallPct
+                        : fmtPct(activeSeg.pct)
+                      : displayOverallPct}
+                  </span>
+                  <span className="pv-donut-lbl">
+                    {activeSeg ? activeSeg.label : recurring ? 'So far' : TASK_TAGS.done.label}
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
@@ -462,8 +497,12 @@ export function ProjectProgressWidget({
               {activeSeg
                 ? activeSeg.key === 'review'
                   ? `${counts.progress.reviewsRemaining.toLocaleString('en-IN')} / ${counts.progress.reviewsRequired.toLocaleString('en-IN')} left`
-                  : `${activeSeg.count.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')}`
-                : `${counts.completed.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')} tasks`}
+                  : recurringCaughtUp && activeSeg.key === 'completed'
+                    ? `${counts.completed.toLocaleString('en-IN')} ${counts.completed === 1 ? 'check' : 'checks'} completed so far`
+                    : `${activeSeg.count.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')}`
+                : recurringCaughtUp
+                  ? `${counts.completed.toLocaleString('en-IN')} ${counts.completed === 1 ? 'check' : 'checks'} done so far · repeats ${freqWord}`
+                  : `${counts.completed.toLocaleString('en-IN')} / ${counts.total.toLocaleString('en-IN')} ${recurring ? 'tasks so far' : 'tasks'}`}
             </span>
             {!activeSeg && counts.progress.hasReviewPhase ? (
               <span className="pv-donut-sub pv-donut-sub--reviews tabular">
@@ -509,17 +548,29 @@ export function ProjectProgressWidget({
                       aria-hidden="true"
                     />
                     <span className="pv-legend-name">
-                      {seg.key === 'review' ? 'Reviews left' : seg.label}
+                      {seg.key === 'review'
+                        ? 'Reviews left'
+                        : recurringCaughtUp && seg.key === 'completed'
+                          ? 'Checked so far'
+                          : seg.label}
                     </span>
                     <span className="pv-legend-val tabular">
                       {seg.key === 'review'
                         ? `${counts.progress.reviewsRemaining.toLocaleString('en-IN')} · ${fmtPct(seg.pct)}`
-                        : `${seg.count.toLocaleString('en-IN')} · ${seg.key === 'completed' ? displayOverallPct : fmtPct(seg.pct)}`}
+                        : recurringCaughtUp
+                          ? seg.count.toLocaleString('en-IN')
+                          : `${seg.count.toLocaleString('en-IN')} · ${seg.key === 'completed' ? displayOverallPct : fmtPct(seg.pct)}`}
                     </span>
                   </button>
                 );
               })}
           </div>
+
+          {recurring ? (
+            <p className="pv-weight-note">
+              Repeats {freqWord} as new public records arrive — ongoing audits stay open for future updates.
+            </p>
+          ) : null}
 
           {counts.progress.hasReviewPhase ? (
             <p className="pv-weight-note tabular">
@@ -647,7 +698,7 @@ export function ProjectProgressWidget({
                       }}
                       onClick={() => handleTileClick(task, bucket, globalIdx)}
                       aria-describedby={isHovered ? mosaicTooltipId : undefined}
-                      aria-label={`${task.title || `Task ${globalIdx + 1}`}: ${taskTag.label}, ${fmtPct(tileWeightPct)} of project${contributor ? `, by @${contributor}` : ''}${isOpen && onCopyTaskPrompt ? '. Select to copy 1-line prompt' : ''}`}
+                      aria-label={`${task.title || `Task ${globalIdx + 1}`}: ${taskTag.label}${recurring ? '' : `, ${fmtPct(tileWeightPct)} of project`}${contributor ? `, by @${contributor}` : ''}${isOpen && onCopyTaskPrompt ? '. Select to copy 1-line prompt' : ''}`}
                     >
                       {isCopied ? <Check size={11} aria-hidden="true" /> : null}
                     </button>
@@ -665,7 +716,9 @@ export function ProjectProgressWidget({
                     <strong>{hoveredTileTag.label}</strong>
                     <span>·</span>
                     <span>
-                      1 / {projectTaskTotal.toLocaleString('en-IN')} ({fmtPct(tileWeightPct)})
+                      {recurring
+                        ? `Check ${((hoveredTileIdx ?? 0) + 1).toLocaleString('en-IN')} of ${projectTaskTotal.toLocaleString('en-IN')}`
+                        : `1 / ${projectTaskTotal.toLocaleString('en-IN')} (${fmtPct(tileWeightPct)})`}
                     </span>
                     {hoveredTile.claimed_by_handle || hoveredTile.claimed_by ? (
                       <>
@@ -699,7 +752,9 @@ export function ProjectProgressWidget({
                     <div className="pv-inspector-meta tabular">
                       <span className={hoveredTileTag.badgeClass}>{hoveredTileTag.label}</span>
                       <span>
-                        1 / {projectTaskTotal.toLocaleString('en-IN')} · {fmtPct(tileWeightPct)} of project
+                        {recurring
+                          ? `Check ${((hoveredTileIdx ?? 0) + 1).toLocaleString('en-IN')} of ${projectTaskTotal.toLocaleString('en-IN')} · ongoing ${freqWord} audit`
+                          : `1 / ${projectTaskTotal.toLocaleString('en-IN')} · ${fmtPct(tileWeightPct)} of project`}
                       </span>
                       {hoveredTile.claimed_by_handle || hoveredTile.claimed_by ? (
                         <span className="pv-inspector-actor">
@@ -714,6 +769,15 @@ export function ProjectProgressWidget({
                       ) : null}
                     </div>
                   </>
+                ) : recurringCaughtUp ? (
+                  <div className="pv-inspector-idle tabular">
+                    <span>
+                      <strong>{counts.completed.toLocaleString('en-IN')}</strong>{' '}
+                      {counts.completed === 1 ? 'check' : 'checks'} completed so far
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>Ongoing {freqWord} audit — new tasks arrive as records update</span>
+                  </div>
                 ) : (
                   <div className="pv-inspector-idle tabular">
                     <span>

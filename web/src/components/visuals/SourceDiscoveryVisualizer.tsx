@@ -1,5 +1,6 @@
 import { Layers } from 'lucide-react';
 import { useState } from 'react';
+import { isRecurringAudit } from '../../lib/schedule';
 import { FINDING_TAGS, getFindingDisplayTag, getWorkTypeTag } from '../../lib/tags';
 import type { FindingItem, MissionItem, ProjectVisualSummary } from '../../types';
 import { projectCodeFor, safeExternalUrl } from '../../utils';
@@ -27,6 +28,7 @@ export function SourceDiscoveryVisualizer({
   const statusCounts = visualSummary?.status_counts;
   const totalTasks = safeNum(statusCounts?.total ?? mission.total_tasks);
   const completedTasks = safeNum(statusCounts?.completed ?? mission.completed_tasks);
+  const recurringCaughtUp = isRecurringAudit(mission) && totalTasks > 0 && completedTasks >= totalTasks;
   const verifiedCount = safeNum(mission.verified_findings_count);
   const peerReviewCount = safeNum(mission.peer_review_count);
   const clearedCount = safeNum(mission.cleared_count);
@@ -82,7 +84,9 @@ export function SourceDiscoveryVisualizer({
 
         <div className="pv-summary-pills tabular">
           <span className="tag-mono">
-            {completedTasks.toLocaleString('en-IN')}/{totalTasks.toLocaleString('en-IN')} tasks done
+            {recurringCaughtUp
+              ? `${completedTasks.toLocaleString('en-IN')} checks done · ongoing`
+              : `${completedTasks.toLocaleString('en-IN')}/${totalTasks.toLocaleString('en-IN')} tasks done`}
           </span>
           <span className={FINDING_TAGS.verified.badgeClass}>
             {verifiedCount.toLocaleString('en-IN')} {FINDING_TAGS.verified.label}

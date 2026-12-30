@@ -13,6 +13,7 @@ import {
 import {
   FREQUENCY_LABELS,
   RECURRING_FREQUENCIES,
+  isRecurringAudit,
   matchesSchedule,
   parseScheduleParam,
   type ScheduleFilter,
@@ -144,6 +145,14 @@ export function hasMethodologyVisualSummary(
     default:
       return true;
   }
+}
+
+/** A one-time audit is complete once every task is done and no review is left. */
+export function isCompletedOneTime(m: MissionItem): boolean {
+  if (isRecurringAudit(m) || !m.total_tasks) return false;
+  const claimed = m.claimed_tasks ?? 0;
+  const queued = m.queued_tasks ?? Math.max(0, m.total_tasks - m.completed_tasks - claimed);
+  return m.completed_tasks >= m.total_tasks && claimed + queued === 0 && !(m.reviews_remaining ?? 0);
 }
 
 function webMcpFormAttrs(toolname: string, tooldescription: string): Record<string, string> {
@@ -683,7 +692,11 @@ export function MissionsPage({
                   <div className="pv-summary-pills tabular">
                     <span className="tag-mono">Domain metrics: — (unreported)</span>
                     <span className="tag-mono">
-                      {detail.completed_tasks.toLocaleString('en-IN')} / {detail.total_tasks.toLocaleString('en-IN')} tasks completed
+                      {isRecurringAudit(detail) &&
+                      detail.total_tasks > 0 &&
+                      detail.completed_tasks >= detail.total_tasks
+                        ? `${detail.completed_tasks.toLocaleString('en-IN')} checks done so far (ongoing)`
+                        : `${detail.completed_tasks.toLocaleString('en-IN')} / ${detail.total_tasks.toLocaleString('en-IN')} tasks completed`}
                     </span>
                     {totalProjectFindings > 0 && (
                       <span className="tag-mono">
@@ -936,6 +949,88 @@ export function MissionsPage({
     ].some((field) => field?.toLowerCase().includes(query));
   };
   const visible = activeMissions.filter(matchesProject);
+  // One-time audits with every task and review done move to their own group at the end.
+  const completed = visible.filter(isCompletedOneTime);
+  const ongoing = visible.filter((m) => !isCompletedOneTime(m));
+  const renderProject = (m: MissionItem) => {
+    const projectHref = `/projects/${encodeURIComponent(m.slug)}`;
+    const claimed = m.claimed_tasks ?? 0;
+    const queued =
+      m.queued_tasks ?? Math.max(0, m.total_tasks - m.completed_tasks - claimed);
+
+    return (
+      <article
+        key={m.slug}
+        className="project-index-card"
+        style={{ cursor: 'pointer' }}
+        onClick={(e) => {
+          if (window.getSelection?.()?.toString()) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('a, button')) return;
+          navigate(projectHref);
+        }}
+      >
+        <div className="project-index-main">
+          <div className="project-index-pills">
+            {m.audit_frequency && (
+              <span className="tag-mono">{FREQUENCY_LABELS[m.audit_frequency]}</span>
+            )}
+            <span className="tag-mono">{pillarLabel(m.pillar)}</span>
+            {m.status !== 'active' && (
+              <span className={getProjectStatusTag(m.status).badgeClass}>
+                {getProjectStatusTag(m.status).label}
+              </span>
+            )}
+          </div>
+          <h2 className="project-index-title">
+            <Link to={projectHref}>{m.title}</Link>
+          </h2>
+          <span className="project-index-meta">
+            {m.jurisdiction}
+            {m.posted_by?.name ? (
+              <>
+                {' · '}posted by {m.posted_by.name}
+                {m.posted_by.handle ? ` (${m.posted_by.handle})` : ''}
+              </>
+            ) : null}
+          </span>
+        </div>
+
+        <div className="project-index-progress">
+          <CompactProgressBar
+            completed={m.completed_tasks}
+            claimed={claimed}
+            queued={queued}
+            total={m.total_tasks}
+            verified={
+              m.methodology_code !== WEBSITE_METHOD ? m.verified_findings_count : undefined
+            }
+            peerReview={
+              m.methodology_code !== WEBSITE_METHOD ? m.peer_review_count : undefined
+            }
+            reviewsRequired={m.reviews_required}
+            reviewsDone={m.reviews_done}
+            reviewsRemaining={m.reviews_remaining}
+            requiredReviews={m.required_reviews}
+            peerChecksTotal={m.peer_checks_total}
+            peerChecksDone={m.peer_checks_done}
+            peerChecksOpen={m.peer_checks_open}
+            auditFrequency={m.audit_frequency}
+          />
+        </div>
+
+        <div className="project-index-actions">
+          <Link
+            to={projectHref}
+            className="btn btn-secondary btn-sm"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {m.total_tasks === 0 && m.status === 'needs_data' ? 'View planned work' : 'View project'}
+          </Link>
+        </div>
+      </article>
+    );
+              };
   const visibleProposals = proposalMissions.filter(matchesProject);
   const resultCount = visible.length + visibleProposals.length;
   const filtering = Boolean(
@@ -948,7 +1043,7 @@ export function MissionsPage({
       {/* VISUAL PROJECT CARDS */}
       <section className="leaderboard project-dash" aria-label="Project dashboard">
         <div className="lb-head">
-          <h1>Active projects</h1>
+          <h1>Projects</h1>
           <div className="lb-sub-row">
             <p className="lb-sub">
               Browse one-time and recurring audits of public records. Recurring audits say how often
@@ -1164,93 +1259,19 @@ export function MissionsPage({
             )}
 
             {!loading && !error
-              ? visible.map((m) => {
-                const projectHref = `/projects/${encodeURIComponent(m.slug)}`;
-                const claimed = m.claimed_tasks ?? 0;
-                const queued =
-                  m.queued_tasks ?? Math.max(0, m.total_tasks - m.completed_tasks - claimed);
-
-                return (
-                  <article
-                    key={m.slug}
-                    className="project-index-card"
-                    style={{ cursor: 'pointer' }}
-                    onClick={(e) => {
-                      if (window.getSelection?.()?.toString()) return;
-                      const target = e.target as HTMLElement | null;
-                      if (target?.closest('a, button')) return;
-                      navigate(projectHref);
-                    }}
-                  >
-                    <div className="project-index-main">
-                      <div className="project-index-pills">
-                        <span className="tag-mono tag-method">{projectCodeFor(m)}</span>
-                        {(m.methodology_code || m.status !== 'needs_data') && (
-                          <span className={getWorkTypeTag(undefined, m.methodology_code).badgeClass}>
-                            {getWorkTypeTag(undefined, m.methodology_code).label}
-                          </span>
-                        )}
-                        {m.audit_frequency && (
-                          <span className="tag-mono">{FREQUENCY_LABELS[m.audit_frequency]}</span>
-                        )}
-                        <span className="tag-mono">{pillarLabel(m.pillar)}</span>
-                        {m.status !== 'active' && (
-                          <span className={getProjectStatusTag(m.status).badgeClass}>
-                            {getProjectStatusTag(m.status).label}
-                          </span>
-                        )}
-                      </div>
-                      <h2 className="project-index-title">
-                        <Link to={projectHref}>{m.title}</Link>
-                      </h2>
-                      <span className="project-index-meta">
-                        {m.jurisdiction}
-                        {m.posted_by?.name ? (
-                          <>
-                            {' · '}posted by {m.posted_by.name}
-                            {m.posted_by.handle ? ` (${m.posted_by.handle})` : ''}
-                          </>
-                        ) : null}
-                      </span>
-                    </div>
-
-                    <div className="project-index-progress">
-                      <CompactProgressBar
-                        completed={m.completed_tasks}
-                        claimed={claimed}
-                        queued={queued}
-                        total={m.total_tasks}
-                        verified={
-                          m.methodology_code !== WEBSITE_METHOD ? m.verified_findings_count : undefined
-                        }
-                        peerReview={
-                          m.methodology_code !== WEBSITE_METHOD ? m.peer_review_count : undefined
-                        }
-                        reviewsRequired={m.reviews_required}
-                        reviewsDone={m.reviews_done}
-                        reviewsRemaining={m.reviews_remaining}
-                        requiredReviews={m.required_reviews}
-                        peerChecksTotal={m.peer_checks_total}
-                        peerChecksDone={m.peer_checks_done}
-                        peerChecksOpen={m.peer_checks_open}
-                      />
-                    </div>
-
-                    <div className="project-index-actions">
-                      <Link
-                        to={projectHref}
-                        className="btn btn-secondary btn-sm"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {m.total_tasks === 0 && m.status === 'needs_data' ? 'View planned work' : 'View project'}
-                      </Link>
-                    </div>
-                  </article>
-                );
-              })
+              ? ongoing.map(renderProject)
             : null}
           </div>
         ) : null}
+        {!loading && !error && completed.length > 0 && (
+          <section className="project-completed" aria-labelledby="project-completed-title">
+            <h2 className="project-completed-title" id="project-completed-title">
+              Completed
+            </h2>
+            <p className="project-completed-note">One-time audits where every record has been checked.</p>
+            <div className="project-index-list">{completed.map(renderProject)}</div>
+          </section>
+        )}
         </div>
 
         <p className="project-dash-note">
@@ -1383,15 +1404,20 @@ function TaskProgressLine({
   auditsTotal,
   checksDone,
   checksTotal,
+  recurring = false,
 }: {
   auditsDone: number;
   auditsTotal: number;
   checksDone: number;
   checksTotal: number;
+  recurring?: boolean;
 }) {
+  const ongoingCaughtUp = recurring && auditsTotal > 0 && auditsDone >= auditsTotal;
   return (
     <p className="task-progress">
-      {auditsDone.toLocaleString('en-IN')} of {auditsTotal.toLocaleString('en-IN')} audits done
+      {ongoingCaughtUp
+        ? `${auditsDone.toLocaleString('en-IN')} audit ${auditsDone === 1 ? 'check' : 'checks'} completed so far (ongoing)`
+        : `${auditsDone.toLocaleString('en-IN')} of ${auditsTotal.toLocaleString('en-IN')} audits done`}
       {checksTotal > 0
         ? `, ${checksDone.toLocaleString('en-IN')} of ${checksTotal.toLocaleString('en-IN')} peer checks done`
         : ''}
@@ -1621,6 +1647,7 @@ function ClientFilteredTasks({ detail, filterRequest }: ProjectComputeProps) {
           auditsTotal={audits.length}
           checksDone={checks.filter(isDone).length}
           checksTotal={checks.length}
+          recurring={isRecurringAudit(detail)}
         />
       )}
 
@@ -1935,6 +1962,7 @@ function ServerPagedTasks({ detail, filterRequest }: ProjectComputeProps) {
         auditsTotal={sc?.audits_total ?? detail.total_tasks}
         checksDone={sc?.checks_done ?? detail.peer_checks_done ?? 0}
         checksTotal={sc?.checks_total ?? detail.peer_checks_total ?? 0}
+        recurring={isRecurringAudit(detail)}
       />
 
       {/* STATUS TABS + SERVER-SIDE SEARCH (Declarative WebMCP search tool) */}

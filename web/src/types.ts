@@ -2114,6 +2114,8 @@ export type GraveyardCause =
 export interface GraveyardEntry {
   id: string;
   title: string;
+  headline?: string;
+  grouped_count?: number;
   status: string;
   cause: GraveyardCause;
   cause_label: string;

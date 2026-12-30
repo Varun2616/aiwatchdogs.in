@@ -620,12 +620,16 @@ impl DeskService {
             }
         }
         let plain = render_plain_finding(&out);
-        let brief = if !stored_brief.trim().is_empty() {
+        let brief = if !stored_brief.trim().is_empty()
+            && !aiwatchdogs_core::plain::common::has_raw_machine_artifacts(&stored_brief)
+        {
             stored_brief
         } else {
             plain.brief
         };
-        let detail = if !stored_detail.trim().is_empty() {
+        let detail = if !stored_detail.trim().is_empty()
+            && !aiwatchdogs_core::plain::common::has_raw_machine_artifacts(&stored_detail)
+        {
             stored_detail
         } else {
             plain.detail
@@ -5323,12 +5327,54 @@ impl DeskService {
             }
         }
         let where_sql = filter_clauses.join(" AND ");
+        let cause_bucket_sql = "\
+            CASE f.status \
+              WHEN 'retracted_false_positive' THEN 'false_positive' \
+              WHEN 'retracted' THEN 'editorial_retraction' \
+              WHEN 'disputed' THEN 'peer_dispute' \
+              ELSE 'withdrawn_review' \
+            END";
+        // The winner sits only in the metrics JSON. Read it as text so a malformed row can
+        // never fail the query, and keep different winners and years apart.
+        let winner_sql = if self.db.is_postgres() {
+            "LOWER(TRIM(split_part(split_part(COALESCE(f.anomaly_metrics_json, ''), '\"normalized_winner_key\":\"', 2), '\"', 1)))"
+        } else {
+            "LOWER(TRIM(CASE WHEN instr(COALESCE(f.anomaly_metrics_json, ''), '\"normalized_winner_key\":\"') > 0 \
+               THEN substr( \
+                 substr(f.anomaly_metrics_json, instr(f.anomaly_metrics_json, '\"normalized_winner_key\":\"') + 25), \
+                 1, \
+                 instr(substr(f.anomaly_metrics_json, instr(f.anomaly_metrics_json, '\"normalized_winner_key\":\"') + 25), '\"') - 1) \
+               ELSE '' END))"
+        };
+        let dedup_key_sql = format!(
+            "CASE \
+               WHEN UPPER(TRIM(COALESCE(f.methodology_code, ''))) = 'P7' \
+                AND ( \
+                  UPPER(TRIM(COALESCE(f.rule_triggered, ''))) IN ( \
+                    'P7-REPEAT-WINNER', 'P7-COMBINED-SB-RW', 'P7-UNRECORDED-BID-COUNT-REPEAT-WINNER' \
+                  ) \
+                  OR LOWER(COALESCE(f.title, '')) LIKE '%repeat-winner%' \
+                  OR LOWER(COALESCE(f.title, '')) LIKE '%repeat winner%' \
+                ) \
+               THEN 'p7rw:' || COALESCE(f.mission_slug, '') || '|' || ({cause_bucket_sql}) \
+                    || '|' || LOWER(TRIM(COALESCE(f.title, ''))) \
+                    || '|' || LOWER(TRIM(COALESCE(f.entity_name, ''))) \
+                    || '|' || COALESCE(f.fiscal_year, '') \
+                    || '|' || ({winner_sql}) \
+               ELSE 'exact:' || COALESCE(f.mission_slug, '') || '|' || ({cause_bucket_sql}) \
+                    || '|' || LOWER(TRIM(COALESCE(f.title, ''))) \
+                    || '|' || LOWER(TRIM(COALESCE(f.entity_name, ''))) \
+                    || '|' || LOWER(TRIM(COALESCE(f.summary, ''))) \
+                    || '|' || COALESCE(f.source_url, '') \
+                    || '|' || COALESCE(f.anomaly_metrics_json, '') \
+             END"
+        );
         let read = self.db.read().await;
 
         let total = read
             .query_opt(
                 &format!(
-                    "SELECT COUNT(*) AS c FROM findings f \
+                    "SELECT COUNT(DISTINCT ({dedup_key_sql})) AS c FROM findings f \
                      LEFT JOIN missions m ON m.id = f.mission_id \
                      WHERE (m.status IS NULL OR m.status != 'archived') AND {where_sql}"
                 ),
@@ -5338,24 +5384,31 @@ impl DeskService {
             .map(|r| r.get_i64("c"))
             .unwrap_or(0);
 
-        // Compute global counts_by_cause across ALL matching graveyard rows (not just current page).
+        // Compute global deduplicated counts_by_cause across ALL matching graveyard rows
+        // (matching the exact dedup_key partition used for total and paginated entries).
         let cause_rows = read
             .query_all(
                 &format!(
-                    "SELECT f.status, COUNT(*) AS c FROM findings f \
-                     LEFT JOIN missions m ON m.id = f.mission_id \
-                     WHERE (m.status IS NULL OR m.status != 'archived') AND {base_where_sql} \
-                     GROUP BY f.status"
+                    "WITH base AS ( \
+                       SELECT ({cause_bucket_sql}) AS cause_bucket, \
+                              ({dedup_key_sql}) AS dedup_key \
+                       FROM findings f \
+                       LEFT JOIN missions m ON m.id = f.mission_id \
+                       WHERE (m.status IS NULL OR m.status != 'archived') AND {base_where_sql} \
+                     ) \
+                     SELECT cause_bucket, COUNT(DISTINCT dedup_key) AS c \
+                     FROM base \
+                     GROUP BY cause_bucket"
                 ),
                 &base_params,
             )
             .await?;
         let mut counts_by_cause: BTreeMap<&'static str, i64> = BTreeMap::new();
         for cr in cause_rows {
-            let c_key = match cr.get_str("status").as_str() {
-                "retracted_false_positive" => "false_positive",
-                "retracted" => "editorial_retraction",
-                "disputed" => "peer_dispute",
+            let c_key = match cr.get_str("cause_bucket").as_str() {
+                "false_positive" => "false_positive",
+                "editorial_retraction" => "editorial_retraction",
+                "peer_dispute" => "peer_dispute",
                 _ => "withdrawn_review",
             };
             *counts_by_cause.entry(c_key).or_insert(0) += cr.get_i64("c");
@@ -5388,35 +5441,56 @@ impl DeskService {
             })
             .collect();
 
-        // D-96, D-104, VB-M40: Apply LIMIT/OFFSET before correlated enrichment subqueries and
-        // join the SINGLE latest correction row (`ORDER BY c.created_at DESC, c.id DESC LIMIT 1`)
-        // so corr_at, corr_summary, and corr_evidence_url never mix across tied timestamps.
+        // D-96, D-104, VB-M40: Deduplicate repeated cohort/exact rows before LIMIT/OFFSET and
+        // join the SINGLE latest correction and dispute rows so timestamps and reasons never mix.
         let mut page_params = base_params;
         page_params.push(DbValue::Int(eff_limit));
         page_params.push(DbValue::Int(eff_offset));
         let rows = read
             .query_all(
                 &format!(
-                    "WITH paged AS (\
+                    "WITH base AS ( \
                        SELECT f.id, \
-                              (SELECT c.id FROM finding_corrections c WHERE c.finding_id = f.id ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS latest_corr_id, \
-                              (SELECT MAX(c.created_at) FROM finding_corrections c WHERE c.finding_id = f.id) AS corr_at, \
-                              (SELECT MAX(pv.created_at) FROM peer_verifications pv WHERE pv.finding_id = f.id AND LOWER(TRIM(COALESCE(pv.verdict, ''))) != 'confirm') AS pv_end_at, \
+                              ({dedup_key_sql}) AS dedup_key, \
+                              COALESCE( \
+                                  (SELECT MAX(c.created_at) FROM finding_corrections c WHERE c.finding_id = f.id), \
+                                  (SELECT MAX(pv.created_at) FROM peer_verifications pv WHERE pv.finding_id = f.id AND LOWER(TRIM(COALESCE(pv.verdict, ''))) != 'confirm'), \
+                                  f.created_at \
+                              ) AS sort_ts, \
                               f.created_at AS f_created_at \
                        FROM findings f LEFT JOIN missions m ON m.id = f.mission_id \
                        WHERE (m.status IS NULL OR m.status != 'archived') AND {where_sql} \
-                       ORDER BY COALESCE(\
-                           (SELECT MAX(c.created_at) FROM finding_corrections c WHERE c.finding_id = f.id), \
-                           (SELECT MAX(pv.created_at) FROM peer_verifications pv WHERE pv.finding_id = f.id AND LOWER(TRIM(COALESCE(pv.verdict, ''))) != 'confirm'), \
-                           f.created_at\
-                       ) DESC, f.id DESC \
-                       LIMIT ? OFFSET ?\
+                     ), \
+                     ranked AS ( \
+                       SELECT id, \
+                              sort_ts, \
+                              f_created_at, \
+                              ROW_NUMBER() OVER (PARTITION BY dedup_key ORDER BY sort_ts DESC, id DESC) AS rn, \
+                              COUNT(*) OVER (PARTITION BY dedup_key) AS grouped_count \
+                       FROM base \
+                     ), \
+                     paged AS ( \
+                       SELECT r.id, \
+                              r.grouped_count, \
+                              r.sort_ts, \
+                              r.f_created_at, \
+                              (SELECT c.id FROM finding_corrections c WHERE c.finding_id = r.id ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS latest_corr_id, \
+                              (SELECT MAX(c.created_at) FROM finding_corrections c WHERE c.finding_id = r.id) AS corr_at, \
+                              (SELECT pv.id FROM peer_verifications pv WHERE pv.finding_id = r.id AND LOWER(TRIM(COALESCE(pv.verdict, ''))) != 'confirm' ORDER BY pv.created_at DESC, pv.id DESC LIMIT 1) AS latest_pv_id, \
+                              (SELECT MAX(pv.created_at) FROM peer_verifications pv WHERE pv.finding_id = r.id AND LOWER(TRIM(COALESCE(pv.verdict, ''))) != 'confirm') AS pv_end_at \
+                       FROM ranked r \
+                       WHERE r.rn = 1 \
+                       ORDER BY r.sort_ts DESC, r.id DESC \
+                       LIMIT ? OFFSET ? \
                      ) \
                      SELECT f.*, \
+                            paged.grouped_count AS grouped_count, \
                             COALESCE(NULLIF(m.title, ''), f.mission_slug) AS project_title, \
                             lc.summary AS corr_summary, \
+                            lc.details AS corr_details, \
                             lc.source_evidence_url AS corr_evidence_url, \
                             COALESCE(lc.created_at, paged.corr_at) AS corr_at, \
+                            lpv.notes AS pv_note, \
                             paged.pv_end_at AS pv_end_at, \
                             (SELECT COUNT(*) FROM finding_corrections c WHERE c.finding_id = f.id) AS corr_count, \
                             (SELECT r.status FROM rti_drafts r WHERE r.finding_id = f.id ORDER BY r.version DESC, r.id DESC LIMIT 1) AS rti_status \
@@ -5424,7 +5498,8 @@ impl DeskService {
                      JOIN findings f ON f.id = paged.id \
                      LEFT JOIN missions m ON m.slug = f.mission_slug \
                      LEFT JOIN finding_corrections lc ON lc.id = paged.latest_corr_id \
-                     ORDER BY COALESCE(paged.corr_at, paged.pv_end_at, paged.f_created_at) DESC, f.id DESC"
+                     LEFT JOIN peer_verifications lpv ON lpv.id = paged.latest_pv_id \
+                     ORDER BY paged.sort_ts DESC, f.id DESC"
                 ),
                 &page_params,
             )
@@ -5450,21 +5525,102 @@ impl DeskService {
                 _ => 0,
             };
             let metrics = loads_json(r.get_opt_str("anomaly_metrics_json").as_deref(), json!({}));
-            let exposure = public_exposure_inr(
-                &r.get_str("methodology_code"),
-                r.get_f64("monetary_exposure_inr"),
-                &metrics,
-            );
+            let method_code = r.get_str("methodology_code");
+            let exposure =
+                public_exposure_inr(&method_code, r.get_f64("monetary_exposure_inr"), &metrics);
             let exp_cr = round2(exposure / 10_000_000.0);
             let rti_on_hold = matches!(
                 r.get_opt_str("rti_status").as_deref(),
                 Some("editorial_hold") | Some("quarantined")
             );
+            let raw_title = r.get_str("title");
             let summary = r.get_str("summary");
-            let cause_detail = r
+            let entity_name = r.get_str("entity_name");
+            let jurisdiction = r.get_str("jurisdiction");
+            let fiscal_year = r.get_str("fiscal_year");
+            let grouped_count = r.get_i64("grouped_count").max(1);
+
+            let plain_input = json!({
+                "title": raw_title,
+                "summary": summary,
+                "entity_name": entity_name,
+                "jurisdiction": jurisdiction,
+                "fiscal_year": fiscal_year,
+                "methodology_code": method_code,
+                "rule_triggered": r.get_str("rule_triggered"),
+                "status": st,
+                "monetary_exposure_inr": exposure,
+                "anomaly_metrics": metrics,
+            });
+            let plain = render_plain_finding(&plain_input);
+
+            let corr_summary = r
                 .get_opt_str("corr_summary")
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| summary.clone());
+                .map(|s| aiwatchdogs_core::plain::common::sanitize_reader_text(&s))
+                .filter(|s| !s.is_empty());
+            let corr_details = r
+                .get_opt_str("corr_details")
+                .map(|s| aiwatchdogs_core::plain::common::sanitize_reader_text(&s))
+                .filter(|s| !s.is_empty());
+            let pv_note = r
+                .get_opt_str("pv_note")
+                .map(|s| aiwatchdogs_core::plain::common::sanitize_reader_text(&s))
+                .filter(|s| !s.is_empty());
+
+            let mut headline = if let (Some(cs), Some(_)) = (&corr_summary, &corr_details) {
+                let stripped = cs
+                    .strip_prefix("Withdrawn · ")
+                    .or_else(|| cs.strip_prefix("Withdrawn — "))
+                    .or_else(|| cs.strip_prefix("Withdrawn: "))
+                    .unwrap_or(cs.as_str())
+                    .trim();
+                let candidate = if stripped.is_empty() {
+                    cs.as_str()
+                } else {
+                    stripped
+                };
+                aiwatchdogs_core::plain::common::clip(
+                    &aiwatchdogs_core::safety::scrub_pii(candidate),
+                    aiwatchdogs_core::plain::common::HEADLINE_MAX,
+                )
+            } else {
+                plain.headline.clone()
+            };
+
+            // Distinguish single-tender P7 records that share a generic rule/authority title.
+            if grouped_count == 1 && method_code.eq_ignore_ascii_case("P7") {
+                let tender_hint = metrics
+                    .get("tender_title")
+                    .and_then(Value::as_str)
+                    .map(aiwatchdogs_core::plain::common::sanitize_reader_text)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 65)
+                    .or_else(|| {
+                        metrics
+                            .get("tender_id")
+                            .and_then(Value::as_str)
+                            .map(aiwatchdogs_core::plain::common::clean_str)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(hint) = tender_hint {
+                    if !headline
+                        .to_ascii_lowercase()
+                        .contains(&hint.to_ascii_lowercase())
+                    {
+                        let combined = format!("{headline} — {hint}");
+                        headline = aiwatchdogs_core::plain::common::clip(
+                            &aiwatchdogs_core::safety::scrub_pii(&combined),
+                            aiwatchdogs_core::plain::common::HEADLINE_MAX,
+                        );
+                    }
+                }
+            }
+
+            let cause_detail_raw = corr_details
+                .or(corr_summary)
+                .or(pv_note)
+                .or_else(|| (!plain.brief.trim().is_empty()).then_some(plain.brief.clone()))
+                .unwrap_or_else(|| aiwatchdogs_core::plain::common::sanitize_reader_text(&summary));
+            let cause_detail = aiwatchdogs_core::safety::scrub_pii(&cause_detail_raw);
             let survived = if rti_on_hold {
                 "RTI draft held; public correction logged."
             } else {
@@ -5476,7 +5632,9 @@ impl DeskService {
                 "task_id": r.get_opt_str("task_id"),
                 "mission_slug": r.get_str("mission_slug"),
                 "project_title": r.get_str("project_title"),
-                "title": r.get_str("title"),
+                "title": raw_title,
+                "headline": headline,
+                "grouped_count": grouped_count,
                 "summary": summary,
                 "claimed": summary,
                 "status": st,
@@ -5484,10 +5642,10 @@ impl DeskService {
                 "cause_label": cause_label,
                 "cause_detail": cause_detail,
                 "source_evidence_url": r.get_opt_str("corr_evidence_url").filter(|s| !s.trim().is_empty()),
-                "methodology_code": r.get_str("methodology_code"),
-                "entity_name": r.get_str("entity_name"),
-                "jurisdiction": r.get_str("jurisdiction"),
-                "fiscal_year": r.get_str("fiscal_year"),
+                "methodology_code": method_code,
+                "entity_name": entity_name,
+                "jurisdiction": jurisdiction,
+                "fiscal_year": fiscal_year,
                 "monetary_exposure_inr_cr": exp_cr,
                 "submitted_by": r.get_str("submitted_by"),
                 "proposed_at": proposed_at,

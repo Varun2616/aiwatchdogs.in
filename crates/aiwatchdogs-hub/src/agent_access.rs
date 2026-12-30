@@ -528,6 +528,27 @@ fn audit_frequency_label(project: &Value) -> &'static str {
     }
 }
 
+/// True when a project repeats on an ongoing cadence rather than ending after a fixed archive.
+fn is_recurring_audit(project: &Value) -> bool {
+    matches!(
+        project.get("audit_frequency").and_then(Value::as_str),
+        Some("daily" | "weekly" | "monthly" | "quarterly" | "yearly")
+    )
+}
+
+/// Format reader-facing progress text in Markdown so recurring projects never read as 100% done.
+fn format_project_progress_md(project: &Value, pct: f64, done: i64, total: i64) -> String {
+    if is_recurring_audit(project) {
+        if total > 0 && (done >= total || pct >= 100.0) {
+            "Up to date (ongoing)".to_string()
+        } else {
+            format!("{pct:.1}% (current cycle)")
+        }
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
 pub fn render_projects_md_from_data(data: &Value, base_url: &str) -> String {
     let origin = normalize_base_url(base_url);
     let missions = data
@@ -560,14 +581,21 @@ pub fn render_projects_md_from_data(data: &Value, base_url: &str) -> String {
             .unwrap_or(0);
         let total = m.get("total_tasks").and_then(Value::as_i64).unwrap_or(0);
         let pct = m.get("progress_pct").and_then(Value::as_f64).unwrap_or(0.0);
+        let progress_label = format_project_progress_md(m, pct, done, total);
+        let tasks_cell = if is_recurring_audit(m) && total > 0 && (done >= total || pct >= 100.0) {
+            format!("{done} checked")
+        } else {
+            format!("{done} / {total}")
+        };
         out.push_str(&format!(
-            "| `{}` | [{}]({origin}/projects/{}.md) | {} | `{}` | {done} / {total} | {:.1}% |\n",
+            "| `{}` | [{}]({origin}/projects/{}.md) | {} | `{}` | {} | {} |\n",
             md_table_code(code, 20),
             md_cell(title, 90),
             md_url_seg(slug, 80),
             audit_frequency_label(m),
             md_table_code(method, 16),
-            pct
+            tasks_cell,
+            progress_label,
         ));
     }
     out
@@ -642,8 +670,29 @@ pub async fn render_project_detail_md(
         }
     ));
     out.push_str(&format!("{}\n\n", md_inline(desc, 600)));
+    let done = detail
+        .get("completed_tasks")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let total = detail
+        .get("total_tasks")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let pct = detail
+        .get("progress_pct")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let progress_line = if is_recurring_audit(&detail) {
+        if total > 0 && (done >= total || pct >= 100.0) {
+            format!("Up to date (ongoing; {done} checks completed so far)")
+        } else {
+            format!("{pct:.1}% of current cycle ({done} / {total} tasks)")
+        }
+    } else {
+        format!("{pct:.1}% ({done} / {total} tasks)")
+    };
     out.push_str(&format!(
-        "- **Jurisdiction:** {}\n- **Authority:** {}\n- **Progress:** {:.1}% ({} / {} tasks)\n",
+        "- **Jurisdiction:** {}\n- **Authority:** {}\n- **Progress:** {progress_line}\n",
         md_inline(
             detail
                 .get("jurisdiction")
@@ -658,18 +707,6 @@ pub async fn render_project_detail_md(
                 .unwrap_or(""),
             120
         ),
-        detail
-            .get("progress_pct")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-        detail
-            .get("completed_tasks")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
-        detail
-            .get("total_tasks")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
     ));
     out.push_str(&format!(
         "- **How often to audit:** {}",
@@ -1294,6 +1331,7 @@ pub fn render_changelog_md(base_url: &str) -> String {
 pub async fn render_graveyard_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
     let origin = normalize_base_url(base_url);
     let gy = desk.list_graveyard(None, None, 50, 0).await?;
+    let total = gy.get("total").and_then(Value::as_i64).unwrap_or(0);
     let entries = gy
         .get("entries")
         .and_then(Value::as_array)
@@ -1305,9 +1343,23 @@ pub async fn render_graveyard_md(desk: &DeskService, base_url: &str) -> Result<S
         &format!("{origin}/graveyard.md"),
         &origin,
     );
-    out.push_str("# Withdrawn and Disputed Findings\n\n| ID | Cause | Project | Title |\n| --- | --- | --- | --- |\n");
+    out.push_str(&format!(
+        "# Withdrawn and Disputed Findings ({total})\n\n| ID | Cause | Project | Title |\n| --- | --- | --- | --- |\n"
+    ));
     for e in &entries {
         let fid = e.get("id").and_then(Value::as_str).unwrap_or("");
+        let label = e
+            .get("headline")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| e.get("title").and_then(Value::as_str))
+            .unwrap_or("");
+        let grouped = e.get("grouped_count").and_then(Value::as_i64).unwrap_or(1);
+        let full_label = if grouped > 1 {
+            format!("{label} ({grouped} linked records)")
+        } else {
+            label.to_string()
+        };
         out.push_str(&format!(
             "| [`{}`]({origin}/findings/{}.md) | `{}` | `{}` | {} |\n",
             md_table_code(fid, 40),
@@ -1317,7 +1369,7 @@ pub async fn render_graveyard_md(desk: &DeskService, base_url: &str) -> Result<S
                 e.get("mission_slug").and_then(Value::as_str).unwrap_or(""),
                 48
             ),
-            md_cell(e.get("title").and_then(Value::as_str).unwrap_or(""), 90),
+            md_cell(&full_label, 110),
         ));
     }
     Ok(out)
@@ -2644,6 +2696,69 @@ mod tests {
         assert!(
             md.contains("Reports are public and need a GitHub account."),
             "get-involved.md must explain reports are public and need a GitHub account"
+        );
+    }
+
+    #[test]
+    fn render_projects_md_hides_100_percent_for_recurring_projects() {
+        let data = json!({
+            "missions": [
+                {
+                    "slug": "daily-monitor",
+                    "project_code": "P54",
+                    "title": "Daily Monitor",
+                    "audit_frequency": "daily",
+                    "methodology_code": "S1",
+                    "completed_tasks": 6,
+                    "total_tasks": 6,
+                    "progress_pct": 100.0
+                },
+                {
+                    "slug": "monthly-mid-cycle",
+                    "project_code": "S1",
+                    "title": "Monthly Mid Cycle",
+                    "audit_frequency": "monthly",
+                    "methodology_code": "R1",
+                    "completed_tasks": 4,
+                    "total_tasks": 20,
+                    "progress_pct": 20.0
+                },
+                {
+                    "slug": "one-time-archive",
+                    "project_code": "P24",
+                    "title": "One-Time Archive",
+                    "audit_frequency": "one_time",
+                    "methodology_code": "P7",
+                    "completed_tasks": 10,
+                    "total_tasks": 10,
+                    "progress_pct": 100.0
+                }
+            ]
+        });
+        let md = render_projects_md_from_data(&data, "https://aiwatchdogs.in");
+        let daily_line = md
+            .lines()
+            .find(|l| l.contains("Daily Monitor"))
+            .expect("daily row");
+        assert!(
+            daily_line.contains("Up to date (ongoing)") && !daily_line.contains("100.0%"),
+            "caught-up recurring project must not show 100.0%: {daily_line}"
+        );
+        let monthly_line = md
+            .lines()
+            .find(|l| l.contains("Monthly Mid Cycle"))
+            .expect("monthly row");
+        assert!(
+            monthly_line.contains("20.0% (current cycle)"),
+            "in-progress recurring project should show current cycle pct: {monthly_line}"
+        );
+        let onetime_line = md
+            .lines()
+            .find(|l| l.contains("One-Time Archive"))
+            .expect("one-time row");
+        assert!(
+            onetime_line.contains("100.0%"),
+            "finished one-time project should still show 100.0%: {onetime_line}"
         );
     }
 }

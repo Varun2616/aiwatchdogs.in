@@ -175,6 +175,23 @@
   background: var(--pv-done-soft);
 }
 
+.pv-compact-ring-pill--ongoing {
+  padding: 4px 10px 4px 8px;
+  background: color-mix(in srgb, var(--pv-done) 11%, var(--sheet));
+  border-color: color-mix(in srgb, var(--pv-done) 35%, var(--rule));
+}
+
+.pv-ongoing-icon {
+  color: var(--pv-done);
+  flex-shrink: 0;
+}
+
+.pv-compact-ongoing-note {
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--ink-3);
+}
+
 .pv-mini-ring {
   flex-shrink: 0;
 }
@@ -366,6 +383,12 @@
   line-height: 1.05;
   color: var(--ink);
   letter-spacing: -0.02em;
+}
+
+.pv-donut-pct--ongoing {
+  font-size: 21px;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
 }
 
 .pv-donut-lbl {
@@ -4138,6 +4161,11 @@ span.pv-group-foot {
     font-size: 28px;
   }
 
+  .pv-donut-pct.pv-donut-pct--ongoing {
+    font-size: 18px;
+    line-height: 1.15;
+  }
+
   .pv-mosaic-grid {
     grid-template-columns: repeat(auto-fill, minmax(28px, 1fr));
     gap: 6px;
@@ -4968,4 +4996,17 @@ span.pv-group-foot {
   .project-list-controls .project-search {
     flex-basis: 100%;
   }
+}
+
+.project-completed {
+  margin-top: 40px;
+}
+
+.project-completed-title {
+  margin: 0;
+}
+
+.project-completed-note {
+  margin: 6px 0 14px;
+  color: var(--ink-3);
 }

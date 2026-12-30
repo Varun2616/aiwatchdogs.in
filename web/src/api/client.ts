@@ -2143,6 +2143,11 @@ export const api = {
       return {
         id: String(e.id ?? e.finding_id ?? ''),
         title: String(e.title ?? ''),
+        headline: optStr(e.headline) ?? undefined,
+        grouped_count:
+          e.grouped_count != null && Number.isFinite(Number(e.grouped_count))
+            ? Math.max(1, Number(e.grouped_count))
+            : undefined,
         status,
         cause,
         cause_label: optStr(e.cause_label) ?? defaultGraveyardCauseLabel(cause),

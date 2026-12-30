@@ -1,4 +1,6 @@
+import { RefreshCw } from 'lucide-react';
 import { useId, useState } from 'react';
+import { FREQUENCY_LABELS, isRecurringAudit } from '../../lib/schedule';
 import { FINDING_TAGS, TASK_TAGS } from '../../lib/tags';
 import { computeProjectProgress, formatPerReviewPct, formatProgressPct } from '../../lib/progress';
 import { calcPct, fmtPct, safeNum } from './shared';
@@ -22,6 +24,7 @@ export function CompactProgressBar({
   peerChecksTotal,
   peerChecksDone,
   peerChecksOpen,
+  auditFrequency,
   label,
 }: CompactProgressBarProps) {
   const [hovered, setHovered] = useState<'ring' | 'completed' | 'review' | 'claimed' | 'queued' | null>(null);
@@ -54,6 +57,20 @@ export function CompactProgressBar({
     peerChecksOpen,
   });
 
+  const recurring = isRecurringAudit({ audit_frequency: auditFrequency });
+  const recurringCaughtUp = recurring && !progress.hasIncompleteWork;
+  // A recurring audit never finishes, so say what is waiting instead of a percentage.
+  const recurringWaiting = safeClaimed + openCount;
+  const recurringState = recurringCaughtUp
+    ? 'Up to date'
+    : recurringWaiting > 0
+      ? `${recurringWaiting.toLocaleString('en-IN')} new record${recurringWaiting === 1 ? '' : 's'} to check`
+      : `${progress.reviewsRemaining.toLocaleString('en-IN')} check${progress.reviewsRemaining === 1 ? '' : 's'} in review`;
+  const freqWord =
+    auditFrequency && auditFrequency !== 'one_time'
+      ? FREQUENCY_LABELS[auditFrequency].toLowerCase()
+      : '';
+
   const donePct = progress.pctComplete;
   const reviewRemainingPct = progress.reviewRemainingPct;
   const claimedPct = calcPct(safeClaimed, safeTotal);
@@ -81,6 +98,9 @@ export function CompactProgressBar({
   }
 
   const tooltipContent = (() => {
+    if (recurring && hovered === 'ring') {
+      return `Ongoing ${freqWord} audit — ${safeDone.toLocaleString('en-IN')} ${safeDone === 1 ? 'check' : 'checks'} completed so far. New tasks are added as records update.`;
+    }
     if (hovered === 'completed') {
       if (progress.hasReviewPhase) {
         return `Tasks ${safeDone.toLocaleString('en-IN')}/${safeTotal.toLocaleString('en-IN')} (${fmtPct(progress.taskProgressPct)} of ${progress.taskWeightPct}%) + Reviews ${progress.reviewsDone.toLocaleString('en-IN')}/${progress.reviewsRequired.toLocaleString('en-IN')} (${fmtPct(progress.reviewProgressPct)} of ${progress.reviewWeightPct}%) · ${displayPct}`;
@@ -110,7 +130,7 @@ export function CompactProgressBar({
         }
       } else {
         parts.push(
-          `${safeDone.toLocaleString('en-IN')} / ${safeTotal.toLocaleString('en-IN')} · ${displayPct} ${TASK_TAGS.done.label}`,
+          `${safeDone.toLocaleString('en-IN')} / ${safeTotal.toLocaleString('en-IN')} · ${displayPct} ${recurring ? 'tasks so far' : TASK_TAGS.done.label}`,
         );
       }
       if (safeClaimed > 0) {
@@ -146,72 +166,95 @@ export function CompactProgressBar({
       ) : null}
 
       <div className="pv-compact-top">
-        <span
-          className="pv-compact-ring-pill"
-          tabIndex={0}
-          role="note"
-          aria-describedby={tooltipContent && hovered === 'ring' ? tooltipId : undefined}
-          aria-label={
-            progress.hasReviewPhase
-              ? `${displayPct} ${TASK_TAGS.done.label} (${safeDone} of ${safeTotal} tasks, ${progress.reviewsDone} of ${progress.reviewsRequired} independent reviews)`
-              : `${displayPct} ${TASK_TAGS.done.label} (${safeDone} of ${safeTotal})`
-          }
-          onMouseEnter={() => setHovered('ring')}
-          onFocus={() => setHovered('ring')}
-          onBlur={() => setHovered(null)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') setHovered(null);
-          }}
-        >
-          <svg
-            className="pv-mini-ring"
-            width="24"
-            height="24"
-            viewBox="0 0 26 26"
-            aria-hidden="true"
+        {recurring ? (
+          <span
+            className={`pv-compact-ring-pill pv-compact-ring-pill--ongoing${recurringCaughtUp ? '' : ' is-waiting'}`}
+            tabIndex={0}
+            role="note"
+            aria-describedby={tooltipContent && hovered === 'ring' ? tooltipId : undefined}
+            aria-label={`${recurringState} — ongoing ${freqWord} audit (${safeDone} ${safeDone === 1 ? 'check' : 'checks'} completed so far)`}
+            onMouseEnter={() => setHovered('ring')}
+            onFocus={() => setHovered('ring')}
+            onBlur={() => setHovered(null)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setHovered(null);
+            }}
           >
-            <circle
-              cx="13"
-              cy="13"
-              r={ringRadius}
-              fill="none"
-              stroke="var(--rule)"
-              strokeWidth="3"
-            />
-            {reviewRemainingPct > 0 ? (
+            <RefreshCw size={13} className="pv-ongoing-icon" aria-hidden="true" />
+            <span className="pv-compact-pct">{recurringState}</span>
+          </span>
+        ) : (
+          <span
+            className="pv-compact-ring-pill"
+            tabIndex={0}
+            role="note"
+            aria-describedby={tooltipContent && hovered === 'ring' ? tooltipId : undefined}
+            aria-label={
+              progress.hasReviewPhase
+                ? `${displayPct} ${recurring ? 'of tasks so far' : TASK_TAGS.done.label} (${safeDone} of ${safeTotal} tasks, ${progress.reviewsDone} of ${progress.reviewsRequired} independent reviews)`
+                : `${displayPct} ${recurring ? 'of tasks so far' : TASK_TAGS.done.label} (${safeDone} of ${safeTotal})`
+            }
+            onMouseEnter={() => setHovered('ring')}
+            onFocus={() => setHovered('ring')}
+            onBlur={() => setHovered(null)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setHovered(null);
+            }}
+          >
+            <svg
+              className="pv-mini-ring"
+              width="24"
+              height="24"
+              viewBox="0 0 26 26"
+              aria-hidden="true"
+            >
               <circle
                 cx="13"
                 cy="13"
                 r={ringRadius}
                 fill="none"
-                stroke="var(--pv-review)"
+                stroke="var(--rule)"
                 strokeWidth="3"
-                strokeDasharray={ringCircumference}
-                strokeDashoffset={reviewRingOffset}
-                transform="rotate(-90 13 13)"
               />
-            ) : null}
-            {donePct > 0 ? (
-              <circle
-                cx="13"
-                cy="13"
-                r={ringRadius}
-                fill="none"
-                stroke="var(--pv-done)"
-                strokeWidth="3"
-                strokeLinecap={reviewRemainingPct > 0 ? 'butt' : 'round'}
-                strokeDasharray={ringCircumference}
-                strokeDashoffset={ringOffset}
-                transform="rotate(-90 13 13)"
-              />
-            ) : null}
-          </svg>
-          <span className="pv-compact-pct tabular">{displayPct}</span>
-        </span>
+              {reviewRemainingPct > 0 ? (
+                <circle
+                  cx="13"
+                  cy="13"
+                  r={ringRadius}
+                  fill="none"
+                  stroke="var(--pv-review)"
+                  strokeWidth="3"
+                  strokeDasharray={ringCircumference}
+                  strokeDashoffset={reviewRingOffset}
+                  transform="rotate(-90 13 13)"
+                />
+              ) : null}
+              {donePct > 0 ? (
+                <circle
+                  cx="13"
+                  cy="13"
+                  r={ringRadius}
+                  fill="none"
+                  stroke="var(--pv-done)"
+                  strokeWidth="3"
+                  strokeLinecap={reviewRemainingPct > 0 ? 'butt' : 'round'}
+                  strokeDasharray={ringCircumference}
+                  strokeDashoffset={ringOffset}
+                  transform="rotate(-90 13 13)"
+                />
+              ) : null}
+            </svg>
+            <span className="pv-compact-pct tabular">{displayPct}</span>
+          </span>
+        )}
 
         <span className="pv-compact-meta tabular">
           {label ? (
             label
+          ) : recurring ? (
+            <>
+              <strong>{safeDone.toLocaleString('en-IN')}</strong> {safeDone === 1 ? 'check' : 'checks'} done
+            </>
           ) : (
             <>
               <strong>{safeDone.toLocaleString('en-IN')}</strong>/{safeTotal.toLocaleString('en-IN')} tasks
@@ -231,44 +274,50 @@ export function CompactProgressBar({
         ) : null}
       </div>
 
-      <div
-        className="pv-compact-track"
-        role="group"
-        aria-label={`Progress breakdown: ${displayPct} ${TASK_TAGS.done.label}${reviewRemainingPct > 0 ? `, ${fmtPct(reviewRemainingPct)} ${FINDING_TAGS.in_review.label}` : ''}${claimedPct > 0 ? `, ${fmtPct(claimedPct)} ${TASK_TAGS.in_progress.label}` : ''}${openPct > 0 ? `, ${fmtPct(openPct)} ${TASK_TAGS.open.label}` : ''}`}
-      >
-        {donePct > 0 ? (
-          <span
-            className={`pv-compact-seg pv-compact-seg--done${hovered === 'completed' ? ' is-active' : ''}`}
-            style={{ flex: `${Math.max(donePct, 1)} 1 0%`, minWidth: '5px' }}
-            aria-hidden="true"
-            onMouseEnter={() => setHovered('completed')}
-          />
-        ) : null}
-        {reviewRemainingPct > 0 ? (
-          <span
-            className={`pv-compact-seg pv-compact-seg--review${hovered === 'review' ? ' is-active' : ''}`}
-            style={{ flex: `${Math.max(reviewRemainingPct, 0.5)} 1 0%`, minWidth: '6px' }}
-            aria-hidden="true"
-            onMouseEnter={() => setHovered('review')}
-          />
-        ) : null}
-        {safeClaimed > 0 ? (
-          <span
-            className={`pv-compact-seg pv-compact-seg--claimed${hovered === 'claimed' ? ' is-active' : ''}`}
-            style={{ flex: `${Math.max(claimedPct, 1)} 1 0%`, minWidth: '5px' }}
-            aria-hidden="true"
-            onMouseEnter={() => setHovered('claimed')}
-          />
-        ) : null}
-        {openCount > 0 ? (
-          <span
-            className={`pv-compact-seg pv-compact-seg--open${hovered === 'queued' ? ' is-active' : ''}`}
-            style={{ flex: `${Math.max(openPct, 1)} 1 0%`, minWidth: '5px' }}
-            aria-hidden="true"
-            onMouseEnter={() => setHovered('queued')}
-          />
-        ) : null}
-      </div>
+      {recurring ? (
+        <div className="pv-compact-ongoing-note">
+          Ongoing {freqWord} audit — new checks arrive as public records update
+        </div>
+      ) : (
+        <div
+          className="pv-compact-track"
+          role="group"
+          aria-label={`Progress breakdown: ${displayPct} ${recurring ? 'of tasks so far' : TASK_TAGS.done.label}${reviewRemainingPct > 0 ? `, ${fmtPct(reviewRemainingPct)} ${FINDING_TAGS.in_review.label}` : ''}${claimedPct > 0 ? `, ${fmtPct(claimedPct)} ${TASK_TAGS.in_progress.label}` : ''}${openPct > 0 ? `, ${fmtPct(openPct)} ${TASK_TAGS.open.label}` : ''}`}
+        >
+          {donePct > 0 ? (
+            <span
+              className={`pv-compact-seg pv-compact-seg--done${hovered === 'completed' ? ' is-active' : ''}`}
+              style={{ flex: `${Math.max(donePct, 1)} 1 0%`, minWidth: '5px' }}
+              aria-hidden="true"
+              onMouseEnter={() => setHovered('completed')}
+            />
+          ) : null}
+          {reviewRemainingPct > 0 ? (
+            <span
+              className={`pv-compact-seg pv-compact-seg--review${hovered === 'review' ? ' is-active' : ''}`}
+              style={{ flex: `${Math.max(reviewRemainingPct, 0.5)} 1 0%`, minWidth: '6px' }}
+              aria-hidden="true"
+              onMouseEnter={() => setHovered('review')}
+            />
+          ) : null}
+          {safeClaimed > 0 ? (
+            <span
+              className={`pv-compact-seg pv-compact-seg--claimed${hovered === 'claimed' ? ' is-active' : ''}`}
+              style={{ flex: `${Math.max(claimedPct, 1)} 1 0%`, minWidth: '5px' }}
+              aria-hidden="true"
+              onMouseEnter={() => setHovered('claimed')}
+            />
+          ) : null}
+          {openCount > 0 ? (
+            <span
+              className={`pv-compact-seg pv-compact-seg--open${hovered === 'queued' ? ' is-active' : ''}`}
+              style={{ flex: `${Math.max(openPct, 1)} 1 0%`, minWidth: '5px' }}
+              aria-hidden="true"
+              onMouseEnter={() => setHovered('queued')}
+            />
+          ) : null}
+        </div>
+      )}
     </div>
   );
 }

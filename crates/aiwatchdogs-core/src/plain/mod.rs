@@ -5,6 +5,7 @@
 //! BNS Sec 356 neutrality compliance across every methodology renderer (`UB1`, `P1`, `P5`,
 //! `P6`, `P7`, `P8`, `P9`, `P10`, `OR1`, and generic fallback for `M1–M8`, `W1`, `S1`, `R1`, `X1`).
 
+pub mod cleared;
 pub mod common;
 pub mod or1;
 pub mod p1;
@@ -211,7 +212,11 @@ fn plain_brief_internal(finding: &Value) -> (PlainBrief, bool) {
         );
     }
     let code = clean_val(finding.get("methodology_code")).to_ascii_uppercase();
-    let (mut headline, mut brief) = dispatch_writer(&code, finding);
+    let (mut headline, mut brief) = if cleared::is_cleared_record(finding) {
+        cleared::render(finding)
+    } else {
+        dispatch_writer(&code, finding)
+    };
     headline = scrub_pii(&headline);
     brief = scrub_pii(&brief);
     if !clean_str(&headline).is_empty()

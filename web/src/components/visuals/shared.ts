@@ -1,5 +1,6 @@
 import { FINDING_TAGS, TASK_TAGS } from '../../lib/tags';
 import type {
+  AuditFrequency,
   FindingItem,
   MissionItem,
   MissionTask,
@@ -21,6 +22,7 @@ export interface CompactProgressBarProps {
   peerChecksTotal?: number;
   peerChecksDone?: number;
   peerChecksOpen?: number;
+  auditFrequency?: AuditFrequency;
   label?: string;
 }
 

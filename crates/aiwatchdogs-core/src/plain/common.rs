@@ -22,10 +22,110 @@ fn title_prefixes_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\A(Public Examination Conduct Observation|Procurement Pattern Lead|Sovereign Scheme Commitment Divergence|Custody Release Compliance Observation|Public Record Anomaly Lead)\s*(\([^)]*\))?\s*[:—-]\s*",
+            r"(?i)\A(Public Examination Conduct Observation|Procurement Pattern Lead|Sovereign Scheme Commitment Divergence|Custody Release Compliance Observation|Public Record Anomaly Lead|Public Record Variance|Public Record Observation|Public Procurement Observation|Cleared audit)\s*(\([^)]*\))?\s*[:—-]\s*",
         )
         .expect("valid title_prefixes_re")
     })
+}
+
+fn sha256_clause_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\s*(?:\(\s*(?:(?:primary-source|source)\s+)?SHA-?256\s*[:=]?\s*[0-9a-f]{32,64}\s*\)|\(\s*[0-9a-f]{64}\s*\)|(?:primary-source\s+)?SHA-?256\s*[:=]?\s*[0-9a-f]{32,64})",
+        )
+        .expect("valid sha256_clause_re")
+    })
+}
+
+fn task_id_paren_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\s*\(\s*tsk-[A-Za-z0-9_-]{6,}\s*\)").expect("valid task_id_paren_re")
+    })
+}
+
+fn csv_row_paren_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\s*\(\s*(?:CSV\s+)?data\s+row\s+\d+(?:\s*,\s*0-indexed\s+\d+)?\s*\)")
+            .expect("valid csv_row_paren_re")
+    })
+}
+
+fn rust_some_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bSome\((\d+)\)").expect("valid rust_some_re"))
+}
+
+fn summary_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\A(Public Record Observation|Public Record Variance|Public Procurement Observation)\s*[:—-]\s*")
+            .expect("valid summary_prefix_re")
+    })
+}
+
+fn verified_sha256_lead_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\AVerified\s+(?:primary-source\s+|source\s+)?SHA-?256\s*(?:\(\s*[0-9a-f]{32,64}\s*\)|[:=]?\s*[0-9a-f]{32,64})\s*(?:and\s+|\.\s*)?",
+        )
+        .expect("valid verified_sha256_lead_re")
+    })
+}
+
+fn raw_hex_digest_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\b[0-9a-f]{64}\b").expect("valid raw_hex_digest_re"))
+}
+
+/// Remove raw cryptographic hashes, internal task IDs, CSV row indices, and Rust Debug tokens
+/// from reader-facing headline/brief strings while preserving natural wording.
+pub fn sanitize_reader_text(text: &str) -> String {
+    let s = verified_sha256_lead_re().replace(text, "");
+    let s = sha256_clause_re().replace_all(&s, "");
+    let s = task_id_paren_re().replace_all(&s, "");
+    let s = csv_row_paren_re().replace_all(&s, "");
+    let s = rust_some_re().replace_all(&s, "$1");
+    let s = s
+        .replace(" .", ".")
+        .replace(" ,", ",")
+        .replace("( ", "(")
+        .replace(" )", ")");
+    clean_str(&s)
+}
+
+/// Return `true` when stored brief/detail text still carries raw machine artifacts
+/// (SHA-256 hashes, Rust `Some(N)`, CSV row indices, `||` delimiters, robotic `(s)` plurals,
+/// or engine prefixes) so callers can prefer freshly rendered plain copy.
+pub fn has_raw_machine_artifacts(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    raw_hex_digest_re().is_match(trimmed)
+        || trimmed.contains("Some(")
+        || trimmed.contains("||")
+        || trimmed.contains("(tsk-")
+        || low.contains("0-indexed")
+        || low.contains("csv data row")
+        || low.contains("data row ")
+        || low.contains("cleared_competitive")
+        || low.contains("cleared_cancelled_or_retendered")
+        || low.contains("cleared_exempt")
+        || low.contains("cleared_de_minimis")
+        || low.contains("window(s)")
+        || low.contains("lead(s)")
+        || low.contains("bid(s)")
+        || low.contains("record(s)")
+        || low.starts_with("p7 cleared (")
+        || low.starts_with("or1 scanned ")
+        || low.starts_with("cleared audit:")
+        || low.starts_with("public record observation:")
+        || low.starts_with("public record variance:")
 }
 
 /// Number of Unicode scalar values in `s`.
@@ -542,12 +642,20 @@ pub fn generic(finding: &Value) -> (String, String) {
     };
     let raw_title = clean_val(obj.get("title"));
     let stripped = title_prefixes_re().replace(&raw_title, "").into_owned();
-    let title = if stripped.is_empty() {
+    let title_base = if stripped.is_empty() {
         raw_title
     } else {
         stripped
     };
-    let summary = first_sentence(&clean_val(obj.get("summary")));
+    let title = sanitize_reader_text(&title_base);
+    let raw_summary = clean_val(obj.get("summary"));
+    let stripped_summary = summary_prefix_re().replace(&raw_summary, "").into_owned();
+    let summary_base = if stripped_summary.is_empty() {
+        raw_summary
+    } else {
+        stripped_summary
+    };
+    let summary = first_sentence(&sanitize_reader_text(&summary_base));
     let headline = if title.is_empty() {
         "Public record observation".to_string()
     } else {
@@ -592,5 +700,31 @@ mod tests {
         assert_eq!(fmt_crore_f64(-0.0), "₹0 crore");
         assert_eq!(fmt_crore_f64(-15.7), "-₹15.7 crore");
         assert_eq!(fmt_days_f64(1e30), "");
+    }
+
+    #[test]
+    fn sanitize_and_generic_strip_hashes_task_ids_and_boilerplate() {
+        let f = json!({
+            "title": "Public Record Variance: Rural Water Supply expenditure statement differs from annexure total (tsk-sw-r1-a9e984b0a462)",
+            "summary": "Public Record Observation: The summary table reports INR 42.8 crore released across 14 blocks, whereas the district annexure sums to INR 38.1 crore (SHA-256 9b120e4471a0e32477bf19002fa33128e07c92a4ab35f2c27a1d512f84a62c11)."
+        });
+        let (hl, br) = generic(&f);
+        assert_eq!(
+            hl,
+            "Rural Water Supply expenditure statement differs from annexure total"
+        );
+        assert!(!br.contains("Public Record Observation:"));
+        assert!(!br.contains("9b120e4471a0e324"));
+        assert!(br.starts_with("The summary table reports INR 42.8 crore"));
+
+        assert!(has_raw_machine_artifacts(
+            "P7 cleared (p7-rw-2022-15127, cleared_competitive): 2022_FCS_27644_37 drew Some(5) effective bid(s)."
+        ));
+        assert!(has_raw_machine_artifacts(
+            "Verified SHA-256 d4a0846bbe9179f7e1c9df7e7cf275785c9a99ef1b1e573fa3104a4c9a170383."
+        ));
+        assert!(!has_raw_machine_artifacts(
+            "Demand 10 spent 49% of its annual budget in Q4."
+        ));
     }
 }

@@ -74,7 +74,7 @@ test('ListProjectRow matches project-index-card proportions and sits at the top 
   assert.match(missionsSrc, /Project guide on GitHub/);
   assert.match(missionsSrc, /Enlisting PR/);
   assert.ok(
-    missionsSrc.indexOf('<ListProjectRow') < missionsSrc.indexOf('visible.map('),
+    missionsSrc.indexOf('<ListProjectRow') < missionsSrc.indexOf('ongoing.map('),
     'ListProjectRow must render at the top before the projects list on /projects',
   );
 
