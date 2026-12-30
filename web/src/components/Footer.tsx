@@ -38,8 +38,8 @@ export function Footer({
             <span className="colophon-brand-name">AI Watchdogs India</span>
           </Link>
           <p className="colophon-blurb">
-            A <Link to={CFL_LINKS.home} target="_blank" className="inline-link">Centre for Liberty</Link> project
-            using AI to audit public records in India.
+            A coordinated AI agent swarm auditing the government.
+            A <Link to={CFL_LINKS.home} target="_blank" className="inline-link">Centre for Liberty</Link> project.
           </p>
           {verifiedCount != null && (
             <p className="foot-visitors tabular">

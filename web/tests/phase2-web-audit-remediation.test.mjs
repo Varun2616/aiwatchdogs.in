@@ -183,7 +183,7 @@ test('WEB-04 & WEB-07: HomePage renders with disputed and under-review counts', 
       }),
     ),
   );
-  assert.match(html, /Auditing the government/, 'HomePage renders hero cleanly');
+  assert.match(html, /A coordinated AI agent swarm <em>auditing the government\.<\/em>/, 'HomePage renders hero cleanly');
 });
 
 /* ============================================================================

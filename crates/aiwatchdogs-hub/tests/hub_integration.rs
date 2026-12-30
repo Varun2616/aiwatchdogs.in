@@ -957,35 +957,28 @@ async fn treasury_pagination_streaming_csv_and_formula_sanitization() {
     let pdir = tmp.path().join("projects");
     std::fs::create_dir_all(&pdir).expect("mkdir");
     write_mini_project(&pdir, "treasury-proj");
-    let (app, _state) = make_test_hub(&tmp, Some(pdir), None, false).await;
+    let (app, state) = make_test_hub(&tmp, Some(pdir), None, false).await;
 
     // Submit 2 pledges, including a CSV formula injection attempt!
-    let (st1, _, p1) = post_json(
-        &app,
-        "/api/sponsors/pledge",
-        json!({
+    state
+        .desk
+        .create_sponsor_pledge(&json!({
             "name": "=CMD|' /C calc'!A0",
             "handle_or_org": "Civic Backer",
             "amount_inr": 5000.0,
             "message": "+SUM(A1:A2) support for public audit compute"
-        }),
-        &[],
-    )
-    .await;
-    assert_eq!(st1, StatusCode::CREATED, "pledge 1 failed: {p1}");
-
-    let (st2, _, p2) = post_json(
-        &app,
-        "/api/sponsors/pledge",
-        json!({
+        }))
+        .await
+        .expect("pledge");
+    state
+        .desk
+        .create_sponsor_pledge(&json!({
             "name": "Compute Grant Org",
             "in_kind_value_inr": 25000.0,
             "compute_credits_desc": "$300 API compute credits"
-        }),
-        &[],
-    )
-    .await;
-    assert_eq!(st2, StatusCode::CREATED, "pledge 2 failed: {p2}");
+        }))
+        .await
+        .expect("pledge");
 
     // Paginated /api/treasury
     let (st_t1, _, t1) = get_json(&app, "/api/treasury?limit=1&offset=0").await;

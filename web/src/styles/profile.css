@@ -135,7 +135,7 @@
 
 .pf-kpis {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
   margin: 24px 0 16px;
 }
@@ -475,6 +475,9 @@
   }
   .pf-kpis div {
     padding-inline: clamp(10px, 3.5vw, 18px);
+  }
+  .pf-kpis div:last-child {
+    grid-column: 1 / -1;
   }
   .pf-grid {
     grid-template-columns: minmax(0, 1fr);

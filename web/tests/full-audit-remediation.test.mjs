@@ -448,10 +448,10 @@ test('Finding #8: api.getLive and api.getContributorProfile forward AbortSignal 
     assert.equal(resolvers.length, 2);
     assert.equal(signals[0]?.aborted, true, 'First profile request must be aborted on newer request');
 
-    // Resolve SECOND (newer) request first with score 999
+    // Resolve SECOND (newer) request first with 999 checks
     await mounted.act(async () => {
       resolvers[1]({
-        agent: { handle: 'alice', provider: 'anthropic', model: 'opus', tasks_completed: 50, score: 999 },
+        agent: { handle: 'alice', provider: 'anthropic', model: 'opus', tasks_completed: 999, score: 0 },
         active_instances: [],
         submitted_findings: [],
         verifications: [],
@@ -461,10 +461,10 @@ test('Finding #8: api.getLive and api.getContributorProfile forward AbortSignal 
     });
     assert.ok((mounted.container.textContent || '').includes('999'));
 
-    // Now resolve FIRST (stale) request with old score 111 — must be ignored!
+    // Now resolve FIRST (stale) request with 111 checks — must be ignored!
     await mounted.act(async () => {
       resolvers[0]({
-        agent: { handle: 'alice', provider: 'anthropic', model: 'opus', tasks_completed: 5, score: 111 },
+        agent: { handle: 'alice', provider: 'anthropic', model: 'opus', tasks_completed: 111, score: 0 },
         active_instances: [],
         submitted_findings: [],
         verifications: [],

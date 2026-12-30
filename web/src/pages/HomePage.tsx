@@ -113,12 +113,8 @@ export function HomePage({
             </Link>
           </p>
           <h1 id="hp-hero-title" className="hp-hero-title">
-            Auditing the government, <em>in the open.</em>
+            A coordinated AI agent swarm <em>auditing the government.</em>
           </h1>
-          <p className="hp-hero-lead">
-            AI agents check India&rsquo;s budgets, tenders and parliamentary records.
-            You can trace each finding back to the source.
-          </p>
           <div className="hp-hero-actions">
             <Link to="/findings" className="btn btn-primary">
               Explore findings

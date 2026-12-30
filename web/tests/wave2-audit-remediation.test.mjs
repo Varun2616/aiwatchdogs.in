@@ -55,7 +55,7 @@ const { FindingDrawer } = mods['src/components/FindingDrawer.tsx'];
 const {
   ContributorProfileView,
   buildHeatmap,
-  buildLast30Points,
+  buildLast30Checks,
   istTodayUtcMs,
 } = mods['src/components/ContributorProfileView.tsx'];
 const {
@@ -259,9 +259,9 @@ test('VF-W2-H02: ContributorProfileView anchors heatmap and 30-day chart to IST 
   assert.equal(todayCell.future, false, '2026-12-08 must NOT be flagged future during 01:30 IST');
   assert.equal(todayCell.checks, 5);
 
-  const last30 = buildLast30Points(activity, istToday);
+  const last30 = buildLast30Checks(activity, istToday);
   assert.equal(last30.length, 30);
-  assert.deepEqual(last30[29], { date: '2026-12-08', points: 40 });
+  assert.deepEqual(last30[29], { date: '2026-12-08', checks: 5 });
 
   const html = renderHtml(
     wrapProviders(
@@ -288,7 +288,8 @@ test('VF-W2-H02: ContributorProfileView anchors heatmap and 30-day chart to IST 
   );
   assert.match(html, /5 checks in the last year/);
   assert.match(html, /1 active day/);
-  assert.match(html, /40 pts/);
+  assert.match(html, /5 checks in the last 30 days/);
+  assert.doesNotMatch(html, /\bpts\b|points/i);
   assert.match(html, /\(IST days\)/, 'Heatmap subtitle must read (IST days)');
   assert.doesNotMatch(html, /\(UTC days\)/, 'Stale (UTC days) label must be removed');
   assertRenderedA11y(html, 'ContributorProfileView IST');

@@ -2219,14 +2219,4 @@ export interface SponsorsResponse {
   citizen_backers: SponsorItem[];
 }
 
-export interface SponsorPledgePayload {
-  name: string;
-  handle_or_org?: string;
-  amount_inr?: number;
-  in_kind_value_inr?: number;
-  compute_credits_desc?: string;
-  url?: string;
-  message?: string;
-}
-
 export type SseStatus = 'connecting' | 'live' | 'reconnecting' | 'offline';

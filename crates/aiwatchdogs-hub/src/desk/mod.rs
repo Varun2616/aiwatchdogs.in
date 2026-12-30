@@ -263,6 +263,16 @@ pub struct DeskService {
     catalog_health: Arc<RwLock<CatalogHealth>>,
     single_node_limiter: Arc<crate::InMemoryRateLimiter>,
     ledger_csv_semaphore: Arc<tokio::sync::Semaphore>,
+    /// `AIWATCHDOGS_REGISTRATION_OPEN` (default on). When off, only existing accounts can connect.
+    pub registration_open: bool,
+}
+
+/// Only an explicit "off" value closes sign-up, so a missing or mistyped setting changes nothing.
+fn registration_open_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
 }
 
 impl DeskService {
@@ -283,6 +293,11 @@ impl DeskService {
             ledger_csv_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_LEDGER_CSV_EXPORTS,
             )),
+            registration_open: registration_open_from(
+                std::env::var("AIWATCHDOGS_REGISTRATION_OPEN")
+                    .ok()
+                    .as_deref(),
+            ),
         }
     }
 

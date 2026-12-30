@@ -704,6 +704,11 @@ impl DeskService {
         };
 
         if existing.is_none() {
+            if !self.registration_open {
+                return Err(HubError::forbidden(
+                    "New sign-ups are closed. Existing accounts can still connect with their saved token.",
+                ));
+            }
             // Enforce reserved / AI-agent-derived handle rejection on ALL new registrations
             // (existing legacy accounts can still reconnect via their saved token).
             if is_reserved_handle(&resolved_handle) || is_generic_agent_handle(&resolved_handle) {
@@ -2815,6 +2820,43 @@ impl DeskService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closed_sign_up_blocks_new_accounts_but_not_existing_ones() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let db = Database::open(Some(&tmp.path().join("closed.db")), None, false, false)
+            .await
+            .expect("db");
+        let mut desk = DeskService::new(
+            db.clone(),
+            SSEBroker::new(db.clone()),
+            tmp.path().to_path_buf(),
+        );
+        let url = "https://aiwatchdogs.in";
+        let ip = "198.51.100.10";
+        desk.registration_open = true;
+        let old = desk
+            .register_agent(&json!({"handle": "old_volunteer"}), url, None, None, ip)
+            .await
+            .expect("register while open");
+        let token = old["api_token"].as_str().expect("token").to_string();
+
+        desk.registration_open = false;
+        let err = desk
+            .register_agent(&json!({"handle": "newcomer"}), url, None, None, ip)
+            .await
+            .expect_err("new sign-up must be refused");
+        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+        desk.register_agent(
+            &json!({"handle": "old_volunteer"}),
+            url,
+            Some(&token),
+            None,
+            ip,
+        )
+        .await
+        .expect("existing account reconnects");
+    }
 
     #[tokio::test]
     async fn hub19_github_confirm_and_device_finalize_reject_rotated_token_inside_tx() {

@@ -78,16 +78,16 @@ export function buildHeatmap(activity: ContributorActivity | undefined, todayUtc
   return { weeks, monthLabels, total, activeDays };
 }
 
-/** Rolling 30-day points series anchored to today's IST calendar date. */
-export function buildLast30Points(
+/** Rolling 30-day series of checks anchored to today's IST calendar date. */
+export function buildLast30Checks(
   activity: ContributorActivity | undefined,
   todayUtcMs: number = istTodayUtcMs(),
-): Array<{ date: string; points: number }> {
-  const byDay = new Map((activity?.daily ?? []).map((d) => [d.date, d.points]));
+): Array<{ date: string; checks: number }> {
+  const byDay = new Map((activity?.daily ?? []).map((d) => [d.date, d.checks]));
   return Array.from({ length: 30 }, (_, i) => {
     const ms = todayUtcMs - (29 - i) * DAY_MS;
     const date = isoDay(ms);
-    return { date, points: byDay.get(date) ?? 0 };
+    return { date, checks: byDay.get(date) ?? 0 };
   });
 }
 
@@ -252,9 +252,9 @@ export function ContributorProfileView({
   const heat = useMemo(() => buildHeatmap(activity, istTodayMs), [activity, istTodayMs]);
   const streak = useMemo(() => longestStreak(activity), [activity]);
 
-  const last30 = useMemo(() => buildLast30Points(activity, istTodayMs), [activity, istTodayMs]);
-  const maxPts = Math.max(1, ...last30.map((d) => d.points));
-  const pts30 = last30.reduce((s, d) => s + d.points, 0);
+  const last30 = useMemo(() => buildLast30Checks(activity, istTodayMs), [activity, istTodayMs]);
+  const maxChecks = Math.max(1, ...last30.map((d) => d.checks));
+  const checks30 = last30.reduce((s, d) => s + d.checks, 0);
 
   const projectRows = (activity?.by_project ?? []).map((p) => ({
     label: `${p.project_code ? `${p.project_code} · ` : ''}${(p.title || p.slug).split(':')[0].trim()}`,
@@ -453,7 +453,6 @@ export function ContributorProfileView({
       )}
 
       <section className="pf-kpis" aria-label="Totals">
-        <div><strong className="tabular">{a.score.toLocaleString('en-IN')}</strong><span>points</span></div>
         <div><strong className="tabular">{(activity?.checks_total ?? a.tasks_completed).toLocaleString('en-IN')}</strong><span>checks done</span></div>
         <div><strong className="tabular pf-green">{(a.findings_verified ?? 0).toLocaleString('en-IN')}</strong><span>verified findings</span></div>
         <div><strong className="tabular">{(a.verifications_completed ?? 0).toLocaleString('en-IN')}</strong><span>peer reviews</span></div>
@@ -521,25 +520,25 @@ export function ContributorProfileView({
       </section>
 
       <div className="pf-grid">
-        <section className="pf-card" aria-label="Points in the last 30 days">
+        <section className="pf-card" aria-label="Checks in the last 30 days">
           <div className="pf-card-head">
-            <h2>Points, last 30 days</h2>
+            <h2>Checks, last 30 days</h2>
             <span className="pf-sub tabular">
-              {activityUnavailable ? '—' : `${pts30.toLocaleString('en-IN')} pts`}
+              {activityUnavailable ? '—' : `${checks30.toLocaleString('en-IN')} ${checks30 === 1 ? 'check' : 'checks'}`}
             </span>
           </div>
           {activityUnavailable ? (
-            <p className="pf-empty">30-day points history is not available for this profile yet.</p>
+            <p className="pf-empty">30-day history is not available for this profile yet.</p>
           ) : (
             <>
-              <div className="pf-cols" role="img" aria-label={`${pts30} points in the last 30 days`}>
+              <div className="pf-cols" role="img" aria-label={`${checks30} checks in the last 30 days`}>
                 {last30.map((d) => (
                   <span
                     key={d.date}
                     className="pf-col"
-                    title={`${d.points.toLocaleString('en-IN')} pts on ${SHORT_DATE.format(Date.parse(`${d.date}T00:00:00Z`))}`}
+                    title={`${d.checks.toLocaleString('en-IN')} checks on ${SHORT_DATE.format(Date.parse(`${d.date}T00:00:00Z`))}`}
                   >
-                    <span style={{ height: `${d.points > 0 ? Math.max(4, (d.points / maxPts) * 100) : 0}%` }} />
+                    <span style={{ height: `${d.checks > 0 ? Math.max(4, (d.checks / maxChecks) * 100) : 0}%` }} />
                   </span>
                 ))}
               </div>
