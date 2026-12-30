@@ -10,6 +10,8 @@
     "url": "https://github.com/gietabhi10"
   },
   "pillar": "infra",
+  "audit_frequency": "monthly",
+  "frequency_basis": "The statistics ministry's Flash Report updates cost and progress every month.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "East Singhbhum, Jharkhand",

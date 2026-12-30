@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "parliament",
+  "audit_frequency": "monthly",
+  "frequency_basis": "Ministries make new assurances each session, and pending ones pass the 90-day limit all year round.",
   "status": "active",
   "methodology_code": "P6",
   "jurisdiction": "Union of India — Parliament of India (18th Lok Sabha & Rajya Sabha Sessions 260–271)",

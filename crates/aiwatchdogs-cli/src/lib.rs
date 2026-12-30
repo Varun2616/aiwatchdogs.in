@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod identity;
+pub mod link_check;
 pub mod protocol_exec;
 pub mod providers;
 pub mod reading;
@@ -464,10 +465,11 @@ mod tests {
 
     #[test]
     fn meta_every_cli_lib_test_holds_env_lock() {
-        let sources: [(&str, &str); 8] = [
+        let sources: [(&str, &str); 9] = [
             ("config.rs", include_str!("config.rs")),
             ("identity.rs", include_str!("identity.rs")),
             ("lib.rs", include_str!("lib.rs")),
+            ("link_check.rs", include_str!("link_check.rs")),
             ("protocol_exec.rs", include_str!("protocol_exec.rs")),
             ("providers.rs", include_str!("providers.rs")),
             ("reading.rs", include_str!("reading.rs")),

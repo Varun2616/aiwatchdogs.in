@@ -9,6 +9,8 @@
     "url": "https://datalibertarian.in/gov"
   },
   "pillar": "disclosure",
+  "audit_frequency": "quarterly",
+  "frequency_basis": "Government websites change at any time, so a fresh pass each quarter shows what was fixed and what lapsed.",
   "status": "active",
   "jurisdiction": "India, including Union, state, Union Territory and local government websites",
   "authority": "The public bodies responsible for the websites listed in the Data Libertarian .gov.in directory",

@@ -3229,6 +3229,26 @@ impl DeskService {
         })
     }
 
+    /// How often a project's audit repeats. Auto-listed projects follow live release feeds the
+    /// hub checks every day, so they are daily unless their scope says otherwise.
+    fn audit_frequency_fields(scope: &Value, listing_source: &str) -> (Value, Value) {
+        let text = |key: &str| {
+            scope
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        match text("audit_frequency") {
+            Some(f) => (json!(f), json!(text("frequency_basis"))),
+            None if listing_source == "auto" => (
+                json!("daily"),
+                json!("The source is a live release feed, checked every day for new documents."),
+            ),
+            None => (Value::Null, Value::Null),
+        }
+    }
+
     fn serialize_mission_summary_row(&self, r: &DbRow, auto_project_code: Option<&str>) -> Value {
         let slug = r.get_str("slug");
         let method = r.get_str("methodology_code");
@@ -3246,6 +3266,8 @@ impl DeskService {
         };
         let pcode =
             self.resolve_project_code_with_scope(&slug, &raw_scope, auto_project_code, &method);
+        let (audit_frequency, frequency_basis) =
+            Self::audit_frequency_fields(&raw_scope, listing_source);
         let total = r.get_i64("active_total_tasks").max(0) as usize;
         let done = r.get_i64("done_tasks").max(0) as usize;
         let queued = r.get_i64("queued_tasks").max(0) as usize;
@@ -3281,6 +3303,8 @@ impl DeskService {
             "slug": slug,
             "project_code": pcode,
             "listing_source": listing_source,
+            "audit_frequency": audit_frequency,
+            "frequency_basis": frequency_basis,
             "title": r.get_str("title"),
             "description": r.get_str("description"),
             "pillar": pillar,

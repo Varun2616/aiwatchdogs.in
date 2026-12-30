@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "audit",
+  "audit_frequency": "monthly",
+  "frequency_basis": "The National Green Tribunal publishes new orders and compliance reports throughout the year.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Union of India, 28 States, Union Territories & Polluted River/Air Basins",

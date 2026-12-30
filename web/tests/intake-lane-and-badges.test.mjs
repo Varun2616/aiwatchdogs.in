@@ -49,7 +49,7 @@ test('HomePage omits the Projects ledger and MissionsPage renders separate intak
   const missionsSrc = fs.readFileSync(path.join(webDir, 'src/pages/MissionsPage.tsx'), 'utf8');
   assert.match(missionsSrc, /splitActiveAndProposalProjects/);
   assert.match(missionsSrc, /id="proposals"/);
-  assert.match(missionsSrc, /Community proposals · Needs datasets/);
+  assert.match(missionsSrc, /Open leads/);
   assert.match(missionsSrc, /\(m\.methodology_code \|\| m\.status !== 'needs_data'\)/);
   assert.match(missionsSrc, /Verified extraction \(JSON\)/);
 });

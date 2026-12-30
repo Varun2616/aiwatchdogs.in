@@ -6,6 +6,8 @@
   "jurisdiction": "India (Union Ministries & 20+ States)",
   "authority": "Central Ministries, State Public Works / Irrigation / Power / Health Departments & Indian Implementing Agencies",
   "pillar": "procurement",
+  "audit_frequency": "monthly",
+  "frequency_basis": "Procurement portals add new contract awards through the year. A monthly pass keeps the bidder counts current.",
   "methodology_code": "P7",
   "priority": 7,
   "status": "active",

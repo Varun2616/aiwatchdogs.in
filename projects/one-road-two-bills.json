@@ -9,6 +9,8 @@
     "url": "https://aiwatchdogs.in/projects"
   },
   "pillar": "audit",
+  "audit_frequency": "quarterly",
+  "frequency_basis": "CAG reports are usually laid in Parliament during its sessions, so new Union reports arrive a few times a year.",
   "status": "active",
   "jurisdiction": "Union of India",
   "authority": "Comptroller and Auditor General of India (cag.gov.in), Union Ministries & Departments, and Public Accounts Committee (PAC)",

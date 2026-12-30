@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "audit",
+  "audit_frequency": "quarterly",
+  "frequency_basis": "Insolvency figures are updated every quarter. RBI's main bank reports come once or twice a year.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Union of India (Scheduled Commercial Banks, Insolvency Processes & Financial Regulators)",

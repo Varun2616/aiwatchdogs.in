@@ -10,6 +10,7 @@
     "url": ""
   },
   "pillar": "procurement",
+  "audit_frequency": "one_time",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Karnataka, India",

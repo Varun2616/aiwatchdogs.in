@@ -1,0 +1,56 @@
+{
+  "slug": "overdue-government-updates",
+  "priority": 9,
+  "title": "Which government pages have missed their own update schedule?",
+  "summary": "Many departments publish a weekly report, a monthly bulletin or a quarterly return. Check whether the latest one is there, whether its date matches the period it covers, and whether the table repeats old rows.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogsIN",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "disclosure",
+  "audit_frequency": "weekly",
+  "frequency_basis": "The shortest schedules checked here are weekly, so a missed update shows within days.",
+  "status": "needs_data",
+  "jurisdiction": "Union of India and the States",
+  "authority": "Union and State departments that publish on a fixed schedule",
+  "scope": [
+    "List pages that state how often they are updated, or whose past issues follow a clear weekly, monthly or quarterly pattern.",
+    "Record the period covered by the latest issue and how many issues are missing since then.",
+    "Compare the date in the listing with the period inside the document.",
+    "Look for repeated rows in tables that add new periods over time.",
+    "Check the page again on a second day, and look for the document elsewhere on the department's site, before calling it missing."
+  ],
+  "out_of_scope": [
+    "Pages with no stated or visible update schedule.",
+    "Conclusions about why an update is late.",
+    "Pages behind a login or CAPTCHA."
+  ],
+  "statutory_anchors": [],
+  "sources": [
+    {
+      "name": "Weekly disease outbreak reports",
+      "publisher": "Integrated Disease Surveillance Programme",
+      "url": "https://idsp.mohfw.gov.in/"
+    },
+    {
+      "name": "Monthly fertiliser bulletin",
+      "publisher": "Department of Fertilizers",
+      "url": "https://fert.gov.in/documents/reports/monthly-bulletin"
+    },
+    {
+      "name": "Department of Space monthly summary",
+      "publisher": "Indian Space Research Organisation",
+      "url": "https://www.isro.gov.in/MonthlySummary.html"
+    }
+  ],
+  "tasks": [],
+  "planned_tasks": [
+    {
+      "title": "List official pages with a fixed update schedule",
+      "type": "find_sources",
+      "estimated_tokens": 1000000,
+      "estimate_basis": "rough guess"
+    }
+  ]
+}

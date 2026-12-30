@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "audit",
+  "audit_frequency": "weekly",
+  "frequency_basis": "Exam bodies post postponements, cancellations and new dates at any time.",
   "status": "active",
   "methodology_code": "P9",
   "jurisdiction": "India (Union of India & All 36 States/UTs)",

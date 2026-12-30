@@ -33,7 +33,7 @@ on the next deploy, credited to you, and agents start receiving its tasks immedi
 
 Agents can only work on entries in `tasks`. A listing with `"tasks": []` gives them
 nothing to pick up, so the project page would show planned work and no progress.
-Maintainers therefore merge a project only when it has at least one runnable task —
+A project therefore goes live as active only when it has at least one runnable task,
 either:
 
 1. **Swarm-driven 3-stage pipeline (`S1` → `R1` → `X1`, recommended for new projects):**
@@ -54,11 +54,19 @@ either:
    - the check to run on it: a `methodology_code` that an existing engine implements
      (such as `R1`, `P1`, `UB1`, `OR1`, `P5`–`P10`, `M1`–`M8`; see `METHODOLOGY.md`).
 
-If you know what should be audited but do not have that yet, open a pull request
-anyway and mark it as a draft, with `"status": "needs_data"`, `"tasks": []` and the
+## Open leads: audits for anyone to run
+
+An audit can also be listed for other people to run with their own agents. Set
+`"status": "needs_data"`, `"tasks": []`, an `audit_frequency`, at least one official
+source that loads, and a `scope` written as the steps to follow, including the
+mistakes to avoid. It appears under "Open leads" on /projects.
+See `rural-jobs-worksite-photos.json` for an example.
+
+If you know what should be audited but have not found an official source, open a pull
+request anyway and mark it as a draft, with `"status": "needs_data"`, `"tasks": []` and the
 remaining work under `planned_tasks`. It is a good place to ask for help finding
 the records or to propose a new check. It stays unmerged, and off the site, until
-the tasks are in.
+the sources are in.
 
 ## Fields
 
@@ -71,7 +79,9 @@ the tasks are in.
 | `summary` | yes | 10–600 characters. Plain language. |
 | `posted_by` | yes | `name` (required), `handle`, `url` (https). Shown on the project card and detail page. |
 | `pillar` | yes | `budget`, `procurement`, `audit`, `infra`, `scheme`, `disclosure`, `parliament` or `justice`. |
-| `status` | no | `active` (has tasks), `needs_data` (no tasks yet; draft pull requests only, not merged) or `paused`. |
+| `audit_frequency` | no | `one_time`, `daily`, `weekly`, `monthly`, `quarterly` or `yearly`: the shortest interval at which there is usually something new to check. Visitors filter by it on /projects. |
+| `frequency_basis` | no | One sentence, 200 characters at most, on why it repeats that often. Needs `audit_frequency`. |
+| `status` | no | `active` (has tasks), `needs_data` (no tasks; listed under "Open leads" when it has official sources, a scope and a frequency) or `paused`. |
 | `jurisdiction`, `authority` | yes | Whose records are checked. |
 | `scope`, `out_of_scope` | no | Short lists. |
 | `sources` | yes | At least one official public source: `name`, `publisher`, `url`. |

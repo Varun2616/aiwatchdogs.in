@@ -1,0 +1,47 @@
+{
+  "slug": "mla-fund-work-photos",
+  "priority": 9,
+  "title": "Do MLA fund works in Uttar Pradesh have their own photos?",
+  "summary": "Uttar Pradesh publishes works paid for from MLAs' local area funds, with a column for progress photos. Check which works have no photo, which share one with other works, and whether the picture shows the work described.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogsIN",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "infra",
+  "audit_frequency": "monthly",
+  "frequency_basis": "Works and photos are added in batches as instalments are released, so a monthly check catches them.",
+  "status": "needs_data",
+  "jurisdiction": "Uttar Pradesh",
+  "authority": "Department of Rural Development, Uttar Pradesh",
+  "scope": [
+    "Count completed works with no progress photo, by district and financial year.",
+    "Find identical photo files listed under more than one work.",
+    "Set aside albums that cover several works on purpose, such as one PDF shared by a group of works.",
+    "Check whether the picture shows a site at all, or an estimate sheet, an order or a blank page.",
+    "Try the same check in other States that publish MLA fund works."
+  ],
+  "out_of_scope": [
+    "Workers, beneficiaries, MPs, MLAs and officials as individuals. Blur faces and leave out names.",
+    "Conclusions about intent. A photo in the wrong record can be an upload mistake.",
+    "Pages behind a login or CAPTCHA.",
+    "Attached letters and medical papers. Do not open, copy or publish them."
+  ],
+  "statutory_anchors": [],
+  "sources": [
+    {
+      "name": "MLA local area development works, Uttar Pradesh",
+      "publisher": "Department of Rural Development, Uttar Pradesh",
+      "url": "https://mlaladsup.in/"
+    }
+  ],
+  "tasks": [],
+  "planned_tasks": [
+    {
+      "title": "Pin a monthly export of works and photo links by district",
+      "type": "find_sources",
+      "estimated_tokens": 1000000,
+      "estimate_basis": "rough guess"
+    }
+  ]
+}

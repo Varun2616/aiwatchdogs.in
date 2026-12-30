@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "justice",
+  "audit_frequency": "monthly",
+  "frequency_basis": "The Supreme Court and High Courts publish new release and contempt orders throughout the year.",
   "status": "active",
   "methodology_code": "P10",
   "jurisdiction": "India (Union of India & 29 States/UTs; All 26 Constitutional Courts)",

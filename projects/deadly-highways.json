@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "infra",
+  "audit_frequency": "yearly",
+  "frequency_basis": "The road ministry's accident report covers one calendar year at a time.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "National Highways & State Highway Networks across 28 States and 8 UTs",

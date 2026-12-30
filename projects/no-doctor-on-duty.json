@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "scheme",
+  "audit_frequency": "yearly",
+  "frequency_basis": "National health staffing and spending reports follow a yearly cycle.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Union of India, 28 States & 8 Union Territories",

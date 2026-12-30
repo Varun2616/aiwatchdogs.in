@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "disclosure",
+  "audit_frequency": "daily",
+  "frequency_basis": "Official release feeds are checked for new reports, datasets and Bills every day.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Union of India, States and Union Territories",

@@ -9,6 +9,7 @@
   "url": "https://github.com/so309dnskn"
  },
  "pillar": "parliament",
+ "audit_frequency": "one_time",
  "status": "active",
  "methodology_code": "S1",
  "jurisdiction": "Union of India: every State and UT, all Lok Sabha and assembly constituencies",

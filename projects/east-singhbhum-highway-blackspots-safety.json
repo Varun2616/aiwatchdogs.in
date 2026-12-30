@@ -10,6 +10,8 @@
     "url": "https://github.com/gietabhi10"
   },
   "pillar": "infra",
+  "audit_frequency": "yearly",
+  "frequency_basis": "The road ministry's accident report covers one calendar year at a time.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "East Singhbhum, Jharkhand",

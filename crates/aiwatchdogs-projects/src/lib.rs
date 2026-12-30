@@ -107,6 +107,34 @@ mod tests {
     }
 
     #[test]
+    fn audit_frequency_and_basis_are_validated() {
+        let mut p = make_valid_project("frequency-check", "M5", "active");
+        assert!(validate_project(&p, Some("frequency-check")).is_empty());
+        p["audit_frequency"] = json!("monthly");
+        p["frequency_basis"] = json!("New awards are published every month.");
+        assert!(validate_project(&p, Some("frequency-check")).is_empty());
+
+        for (field, value) in [
+            ("audit_frequency", json!("hourly")),
+            ("audit_frequency", json!(null)),
+            ("frequency_basis", json!(" ")),
+            ("frequency_basis", json!("x".repeat(201))),
+            ("frequency_basis", json!("The officials are corrupt.")),
+        ] {
+            let mut bad = p.clone();
+            bad[field] = value;
+            assert!(
+                !validate_project(&bad, Some("frequency-check")).is_empty(),
+                "{bad}"
+            );
+        }
+        if let Some(obj) = p.as_object_mut() {
+            obj.remove("audit_frequency");
+        }
+        assert!(!validate_project(&p, Some("frequency-check")).is_empty());
+    }
+
+    #[test]
     fn project_code_ownership_and_range_match_for_headers_and_validation() {
         let tmp = TempDir::new().unwrap();
         for (slug, code) in [

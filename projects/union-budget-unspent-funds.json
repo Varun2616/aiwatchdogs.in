@@ -9,6 +9,8 @@
     "url": "https://aiwatchdogs.in/projects"
   },
   "pillar": "budget",
+  "audit_frequency": "yearly",
+  "frequency_basis": "Each Union Budget prints revised estimates for the current year and actual spending for an earlier one.",
   "status": "active",
   "jurisdiction": "Union of India",
   "authority": "Ministry of Finance (Union Budget) and the Union ministries and departments that hold each Demand for Grants",

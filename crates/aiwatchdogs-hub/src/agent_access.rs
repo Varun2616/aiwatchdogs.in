@@ -514,6 +514,19 @@ pub async fn render_brief_md_cached(
     Ok(render_brief_md_from_data(&missions_val, base_url))
 }
 
+/// Plain label for a project's `audit_frequency`.
+fn audit_frequency_label(project: &Value) -> &'static str {
+    match project.get("audit_frequency").and_then(Value::as_str) {
+        Some("one_time") => "One-time",
+        Some("daily") => "Daily",
+        Some("weekly") => "Weekly",
+        Some("monthly") => "Monthly",
+        Some("quarterly") => "Quarterly",
+        Some("yearly") => "Yearly",
+        _ => "Not set",
+    }
+}
+
 pub fn render_projects_md_from_data(data: &Value, base_url: &str) -> String {
     let origin = normalize_base_url(base_url);
     let missions = data
@@ -531,7 +544,7 @@ pub fn render_projects_md_from_data(data: &Value, base_url: &str) -> String {
         "# Active Civic-Audit Projects ({})\n\n",
         missions.len()
     ));
-    out.push_str("| Code | Project | Methodology | Tasks Done / Total | Progress |\n| --- | --- | --- | --- | --- |\n");
+    out.push_str("| Code | Project | How often | Methodology | Tasks Done / Total | Progress |\n| --- | --- | --- | --- | --- | --- |\n");
     for m in &missions {
         let slug = m.get("slug").and_then(Value::as_str).unwrap_or("");
         let code = m.get("project_code").and_then(Value::as_str).unwrap_or("");
@@ -547,10 +560,11 @@ pub fn render_projects_md_from_data(data: &Value, base_url: &str) -> String {
         let total = m.get("total_tasks").and_then(Value::as_i64).unwrap_or(0);
         let pct = m.get("progress_pct").and_then(Value::as_f64).unwrap_or(0.0);
         out.push_str(&format!(
-            "| `{}` | [{}]({origin}/projects/{}.md) | `{}` | {done} / {total} | {:.1}% |\n",
+            "| `{}` | [{}]({origin}/projects/{}.md) | {} | `{}` | {done} / {total} | {:.1}% |\n",
             md_table_code(code, 20),
             md_cell(title, 90),
             md_url_seg(slug, 80),
+            audit_frequency_label(m),
             md_table_code(method, 16),
             pct
         ));
@@ -610,15 +624,25 @@ pub async fn render_project_detail_md(
         &format!("{origin}/projects/{}.md", md_url_seg(canon, 80)),
         &origin,
     );
+    // This page doubles as the brief for people auditing with their own agent, so it leaves
+    // out the prompt that sends an agent to the shared task queue.
+    out = out
+        .lines()
+        .filter(|l| !l.starts_with("join_prompt:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
     out.push_str(&format!(
-        "# {} (`{}` · `{}`)\n\n",
+        "# {}{}\n\n",
         md_inline(title, 160),
-        md_code(code, 20),
-        md_code(method, 16)
+        if method.is_empty() {
+            String::new()
+        } else {
+            format!(" (`{}` · `{}`)", md_code(code, 20), md_code(method, 16))
+        }
     ));
     out.push_str(&format!("{}\n\n", md_inline(desc, 600)));
     out.push_str(&format!(
-        "- **Jurisdiction:** {}\n- **Authority:** {}\n- **Progress:** {:.1}% ({} / {} tasks)\n\n",
+        "- **Jurisdiction:** {}\n- **Authority:** {}\n- **Progress:** {:.1}% ({} / {} tasks)\n",
         md_inline(
             detail
                 .get("jurisdiction")
@@ -646,6 +670,57 @@ pub async fn render_project_detail_md(
             .and_then(Value::as_i64)
             .unwrap_or(0),
     ));
+    out.push_str(&format!(
+        "- **How often to audit:** {}",
+        audit_frequency_label(&detail)
+    ));
+    if let Some(basis) = detail
+        .get("frequency_basis")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.push_str(&format!(". {}", md_inline(basis, 200)));
+    }
+    out.push_str("\n\n");
+    for (heading, key) in [("What to check", "scope"), ("Leave out", "out_of_scope")] {
+        let items: Vec<&str> = detail
+            .get("project_scope")
+            .and_then(|s| s.get(key))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if !items.is_empty() {
+            out.push_str(&format!("## {heading}\n\n"));
+            for item in items {
+                out.push_str(&format!("- {}\n", md_inline(item, 300)));
+            }
+            out.push('\n');
+        }
+    }
+    let sources: Vec<(&str, &str)> = detail
+        .get("project_sources")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    let url = s.get("url").and_then(Value::as_str)?;
+                    let name = s.get("name").and_then(Value::as_str).unwrap_or(url);
+                    url.starts_with("https://").then_some((name, url))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !sources.is_empty() {
+        out.push_str("## Official sources\n\n");
+        for (name, url) in sources {
+            out.push_str(&format!(
+                "- {}: <{}>\n",
+                md_inline(name, 200),
+                url.replace(['<', '>', ' ', '\n', '\r'], "")
+            ));
+        }
+        out.push('\n');
+    }
     let findings = detail
         .get("findings")
         .and_then(Value::as_array)

@@ -589,7 +589,19 @@ impl DeskService {
                 .data
                 .get("methodology_code")
                 .and_then(Value::as_str)
-                .unwrap_or("M5");
+                .unwrap_or_else(|| {
+                    // An open lead has no tasks, so it has no check to name.
+                    let has_tasks = pf
+                        .data
+                        .get("tasks")
+                        .and_then(Value::as_array)
+                        .is_some_and(|t| !t.is_empty());
+                    if has_tasks {
+                        "M5"
+                    } else {
+                        ""
+                    }
+                });
             let jurisdiction = pf
                 .data
                 .get("jurisdiction")
@@ -630,6 +642,8 @@ impl DeskService {
                 "out_of_scope": pf.data.get("out_of_scope").cloned().unwrap_or_else(|| json!([])),
                 "formerly": former_slugs(&pf.data),
                 "project_code": pf.project_code(),
+                "audit_frequency": pf.data.get("audit_frequency").cloned().unwrap_or(Value::Null),
+                "frequency_basis": pf.data.get("frequency_basis").cloned().unwrap_or(Value::Null),
             });
             let planned_tasks = pf
                 .data

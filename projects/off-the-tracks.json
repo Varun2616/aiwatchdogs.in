@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "audit",
+  "audit_frequency": "yearly",
+  "frequency_basis": "The Commissioner of Railway Safety publishes an annual report.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Indian Railways (17 Zonal Railways & Ministry of Railways)",

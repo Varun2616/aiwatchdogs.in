@@ -13,6 +13,8 @@
     "url": "https://copwatchindia.org/volunteer"
   },
   "pillar": "budget",
+  "audit_frequency": "yearly",
+  "frequency_basis": "New Union and State budget papers come out once a year, mostly in February and March.",
   "status": "active",
   "jurisdiction": "All India: the Union, the States and the Union Territories",
   "authority": "Ministry of Home Affairs (central forces, Delhi, Jammu and Kashmir and Union Territory police) and the Home Departments of the States",

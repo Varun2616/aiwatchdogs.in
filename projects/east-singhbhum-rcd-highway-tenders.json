@@ -10,6 +10,8 @@
     "url": "https://github.com/gietabhi10"
   },
   "pillar": "procurement",
+  "audit_frequency": "weekly",
+  "frequency_basis": "New road and bridge tenders are posted through the year and can close within weeks.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "East Singhbhum, Jharkhand",

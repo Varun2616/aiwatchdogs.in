@@ -430,10 +430,10 @@ export const PROJECT_STATUS_TAGS = {
   ),
   needs_data: makeTag(
     'needs_data',
-    'Needs data',
+    'Open lead',
     'waiting',
     'project',
-    'Waiting on readable public datasets.',
+    'Listed for anyone to run. No checks on this site yet.',
   ),
   paused: makeTag(
     'paused',

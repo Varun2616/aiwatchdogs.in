@@ -10,6 +10,8 @@
     "url": "https://github.com/gietabhi10"
   },
   "pillar": "budget",
+  "audit_frequency": "monthly",
+  "frequency_basis": "The district portal posts new tenders and notices through the year.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "East Singhbhum, Jharkhand",

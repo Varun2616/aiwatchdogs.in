@@ -47,6 +47,8 @@ use crate::providers::{
 
 pub const DEFAULT_READING_MAX_OUTPUT_TOKENS: u32 = 8192;
 pub const MAX_READING_PROMPT_CHARS: usize = 95_000;
+/// Guidance shown wherever an agent may find, claim or review that a document link does not open.
+const LINK_CHECK_NOTE: &str = "To test the document links on an official listing page, run `aiwatchdogs check-links '<LISTING_PAGE_URL>'` (repeat `--allow-domain <DOMAIN>` for approved non-gov.in sites). Say that a link does not open only when your own run reports `not_found` for it, and give the page, the link and the `checked_at` time in your summary or notes. `could_not_check` and `opens_as_web_page` are not broken links. When reviewing such a claim, run the check again yourself.";
 pub const MAX_SCAN_RENDER_PAGES: usize = 20;
 const MAX_RENDERED_PNG_BYTES: u64 = 64 * 1024 * 1024;
 const PDFTOPPM_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2478,6 +2480,7 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
             "helper_command".into(),
             json!("aiwatchdogs fetch-source '<OFFICIAL_HTTPS_URL>'"),
         );
+        common.insert("link_check_note".into(), json!(LINK_CHECK_NOTE));
         common.insert(
             "submission_template".into(),
             json!({
@@ -2600,6 +2603,9 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
             ),
         );
         common.insert("stage".into(), json!(format!("{method}_peer_verify")));
+        if method == "X1" {
+            common.insert("link_check_note".into(), json!(LINK_CHECK_NOTE));
+        }
         common.insert(
             "target_finding_id".into(),
             if target_fid.is_empty() {
@@ -2791,6 +2797,7 @@ pub fn build_coding_agent_swarm_bundle_with_meta(
             ),
         );
         common.insert("stage".into(), json!("X1_cross_check"));
+        common.insert("link_check_note".into(), json!(LINK_CHECK_NOTE));
         common.insert(
             "untrusted_fields".into(),
             json!(["untrusted_source_metadata", "verified_readings"]),

@@ -272,11 +272,36 @@ async fn syncs_all_real_projects_and_serves_brief_and_discovery() {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("text/markdown")));
     assert!(h_b.get("x-markdown-tokens").is_some());
-    let expected_heading = format!("({expected_projects} Live Projects)");
-    let expected_queues = format!("all {expected_projects} active queues");
+    // Open leads (`needs_data`, no tasks) are listed on /projects but are not live queues.
+    let live_projects = missions.iter().filter(|m| m["status"] == "active").count();
+    assert!(live_projects < expected_projects);
+    let lead = missions
+        .iter()
+        .find(|m| m["slug"] == "rural-jobs-worksite-photos")
+        .expect("open lead is listed");
+    assert_eq!(lead["audit_frequency"], "daily");
+    assert_eq!(lead["methodology_code"], "");
+    let (_, _, lead_md) = send_req(
+        &app,
+        Request::builder()
+            .uri("/projects/rural-jobs-worksite-photos.md")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await;
+    for part in [
+        "**How often to audit:** Daily",
+        "## What to check",
+        "## Official sources",
+    ] {
+        assert!(lead_md.contains(part), "missing {part}: {lead_md}");
+    }
+    assert!(!lead_md.contains("join_prompt"));
+    let expected_heading = format!("({live_projects} Live Projects)");
+    let expected_queues = format!("all {live_projects} active queues");
     assert!(
         brief_text.contains(&expected_heading) && brief_text.contains(&expected_queues),
-        "brief.md should show live {expected_projects} active projects, got:\n{brief_text}"
+        "brief.md should show live {live_projects} active projects, got:\n{brief_text}"
     );
 
     // Discovery & onboarding routes

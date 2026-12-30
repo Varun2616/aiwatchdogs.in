@@ -10,6 +10,8 @@
     "url": ""
   },
   "pillar": "infra",
+  "audit_frequency": "monthly",
+  "frequency_basis": "Openings, target dates and progress figures change as work moves ahead.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Chennai, Tamil Nadu",

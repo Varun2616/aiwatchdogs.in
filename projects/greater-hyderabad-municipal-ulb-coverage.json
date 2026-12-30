@@ -9,6 +9,7 @@
     "url": "https://github.com/srikanthlogic"
   },
   "pillar": "disclosure",
+  "audit_frequency": "one_time",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Telangana, focused on Greater Hyderabad",

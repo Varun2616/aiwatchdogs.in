@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 49;
+pub const LATEST_SCHEMA_VERSION: i64 = 50;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -1090,13 +1090,16 @@ impl Database {
                     if current_ver < 49 {
                         apply_v49_quarantine_robots_blocked_readings(&mut tx, &now_up).await?;
                     }
+                    if current_ver < 50 {
+                        apply_v50_correct_p7_process_gap_titles(&mut tx).await?;
+                    }
                     tx.execute(
                         "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
                          VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
                         &[
                             DbValue::Int(LATEST_SCHEMA_VERSION),
-                            DbValue::from("v49_quarantine_robots_blocked_readings"),
-                            DbValue::from("rust-schema-v49"),
+                            DbValue::from("v50_correct_p7_process_gap_titles"),
+                            DbValue::from("rust-schema-v50"),
                             DbValue::from(utc_now_iso()),
                         ],
                     )
@@ -1427,14 +1430,26 @@ impl Database {
             let now_v49 = utc_now_iso();
             apply_v49_quarantine_robots_blocked_readings(&mut tx, &now_v49).await?;
         }
+        // v50 migration (issue #468): correct stored P7 titles that claim an unrecorded short window.
+        let already_v50 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 50 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v50 {
+            schema_mutated = true;
+            apply_v50_correct_p7_process_gap_titles(&mut tx).await?;
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v49_quarantine_robots_blocked_readings"),
-                DbValue::from("rust-schema-v49"),
+                DbValue::from("v50_correct_p7_process_gap_titles"),
+                DbValue::from("rust-schema-v50"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -3286,6 +3301,56 @@ async fn apply_v49_quarantine_robots_blocked_readings(
     Ok(())
 }
 
+const OLD_P7_GAP_TITLE: &str = "Procurement Pattern Lead: Short Bid Window / Process Gap — ";
+
+/// Corrected title for a stored P7 finding, or `None` when a short window did fire, or when the
+/// recorded rules do not show why the finding was raised.
+fn corrected_p7_gap_title(title: &str, metrics: &Value) -> Option<String> {
+    let authority = title.strip_prefix(OLD_P7_GAP_TITLE)?;
+    let rules = metrics.get("triggered_rules")?.as_array()?;
+    let fired = |rule: &str| rules.iter().any(|r| r.as_str() == Some(rule));
+    if fired("P7-SHORT-BID-WINDOW") || !fired("P7-UNRECORDED-BID-COUNT-REPEAT-WINNER") {
+        return None;
+    }
+    let wins = metrics.get("winner_total_wins")?.as_u64()?;
+    // Same wording as `run_p7` in aiwatchdogs-engines.
+    Some(format!(
+        "Procurement Pattern Lead: Repeat Winner, Bid Count Not Recorded ({wins} awards) — {authority}"
+    ))
+}
+
+/// Schema v50 migration (issue #468): correct only the `title` of stored P7 findings that say
+/// "Short Bid Window" although no short window was recorded. Status, votes, figures and open
+/// reviews are untouched. To undo, replace the new prefix with `OLD_P7_GAP_TITLE`.
+async fn apply_v50_correct_p7_process_gap_titles(tx: &mut DbTx<'_>) -> Result<(), DbError> {
+    let rows = tx
+        .query_all(
+            "SELECT id, title, anomaly_metrics_json FROM findings \
+             WHERE methodology_code = 'P7' AND title LIKE ?",
+            &[DbValue::from(format!("{OLD_P7_GAP_TITLE}%"))],
+        )
+        .await?;
+    for row in rows {
+        let old = row.get_str("title");
+        let metrics = loads_json(
+            row.get_opt_str("anomaly_metrics_json").as_deref(),
+            serde_json::json!({}),
+        );
+        if let Some(new) = corrected_p7_gap_title(&old, &metrics) {
+            tx.execute(
+                "UPDATE findings SET title = ? WHERE id = ? AND title = ?",
+                &[
+                    DbValue::from(new.as_str()),
+                    DbValue::from(row.get_str("id").as_str()),
+                    DbValue::from(old.as_str()),
+                ],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn get_table_columns(tx: &mut DbTx<'_>, table: &str) -> Result<HashSet<String>, DbError> {
     if tx.is_postgres() {
         let rows = tx
@@ -4926,6 +4991,69 @@ mod tests {
             .unwrap();
         assert_eq!(pv_task.get_str("status"), "retired");
         assert!(pv_task.get_opt_str("lease_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn v50_corrects_only_titles_that_claim_an_unrecorded_short_window() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("v50.db");
+        drop(
+            Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db"),
+        );
+        let old = format!("{OLD_P7_GAP_TITLE}PWD — Circle 1");
+        let fixed =
+            "Procurement Pattern Lead: Repeat Winner, Bid Count Not Recorded (4 awards) — PWD — Circle 1";
+        let unrecorded = r#"{"triggered_rules":["P7-PROCESS-GAP","P7-UNRECORDED-BID-COUNT-REPEAT-WINNER"],"winner_total_wins":4}"#;
+        let cases = [
+            ("f-gap", unrecorded, fixed),
+            (
+                "f-short",
+                r#"{"triggered_rules":["P7-PROCESS-GAP","P7-SHORT-BID-WINDOW","P7-UNRECORDED-BID-COUNT-REPEAT-WINNER"],"winner_total_wins":4}"#,
+                old.as_str(),
+            ),
+            ("f-no-rules", r#"{"winner_total_wins":4}"#, old.as_str()),
+        ];
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 50;
+                 INSERT INTO schema_migrations (version, name, checksum, applied_at)
+                   VALUES (49, 'v49', 'v49', '2026-12-01T00:00:00Z') ON CONFLICT(version) DO NOTHING;
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('m-50', 'm-50', 'M50', 'd', 'procurement', 'P7', 'State', 'PWD', '2026-12-01T00:00:00Z');",
+            )
+            .expect("simulate v49 db");
+            for (id, metrics, _) in &cases {
+                conn.execute(
+                    "INSERT INTO findings (id, mission_id, mission_slug, pillar, title, summary, methodology_code, entity_name, jurisdiction, fiscal_year, anomaly_metrics_json, status, confirm_count, submitted_by, created_at) \
+                     VALUES (?1, 'm-50', 'm-50', 'procurement', ?2, 'summary', 'P7', 'PWD', 'State', 'FY2024-25', ?3, 'peer_review', 1, 'alice', '2026-12-01T00:00:00Z')",
+                    rusqlite::params![id, old, metrics],
+                )
+                .expect("insert finding");
+            }
+        }
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("v49 -> v50 upgrade");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+        let read = db.read().await;
+        for (id, metrics, expected) in &cases {
+            let row = read
+                .query_opt(
+                    "SELECT title, summary, status, confirm_count, anomaly_metrics_json FROM findings WHERE id = ?",
+                    &[DbValue::from(*id)],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.get_str("title"), *expected, "{id}");
+            assert_eq!(row.get_str("summary"), "summary");
+            assert_eq!(row.get_str("status"), "peer_review");
+            assert_eq!(row.get_i64("confirm_count"), 1);
+            assert_eq!(row.get_str("anomaly_metrics_json"), *metrics);
+        }
     }
 
     #[tokio::test]

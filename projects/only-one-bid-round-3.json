@@ -6,6 +6,7 @@
   "jurisdiction": "India (Assam, Himachal Pradesh, Odisha, Uttar Pradesh)",
   "authority": "State procuring departments of Assam, Himachal Pradesh, Odisha, Uttar Pradesh",
   "pillar": "procurement",
+  "audit_frequency": "one_time",
   "methodology_code": "P7",
   "priority": 7,
   "status": "active",

@@ -10,6 +10,13 @@ import {
   ProjectProgressWidget,
   ProjectResultsVisualizer,
 } from '../components/ProjectVisuals';
+import {
+  FREQUENCY_LABELS,
+  RECURRING_FREQUENCIES,
+  matchesSchedule,
+  parseScheduleParam,
+  type ScheduleFilter,
+} from '../lib/schedule';
 import { getProjectStatusTag, getTaskTag, getWorkTypeTag } from '../lib/tags';
 import { Link, useRouter } from '../router';
 import type {
@@ -23,7 +30,7 @@ import {
   METHODOLOGY_DESCRIPTIONS,
   formatSeconds,
   formatTokens,
-  isAutoListedMission,
+  isProposalMission,
   nextProjectCode,
   pillarLabel,
   projectCodeFor,
@@ -147,36 +154,6 @@ function webMcpFieldAttrs(toolparamdescription: string): Record<string, string> 
   return { toolparamdescription };
 }
 
-export type ListingSourceFilter = 'all' | 'manual' | 'auto';
-
-const SOURCE_FILTER_OPTIONS: ReadonlyArray<{
-  id: ListingSourceFilter;
-  label: string;
-  title: string;
-}> = [
-  {
-    id: 'all',
-    label: 'All',
-    title: 'Show all audit projects',
-  },
-  {
-    id: 'manual',
-    label: 'Manually listed',
-    title: 'Show manually curated and community-submitted projects',
-  },
-  {
-    id: 'auto',
-    label: 'Auto-listed',
-    title: 'Show projects auto-enlisted from live Union and State government feeds',
-  },
-];
-
-export function parseListingSourceParam(search: string): ListingSourceFilter {
-  const raw = (new URLSearchParams(search).get('source') || '').trim().toLowerCase();
-  if (raw === 'manual' || raw === 'auto') return raw;
-  return 'all';
-}
-
 interface MissionsPageProps {
   slug?: string;
   initialMissions?: MissionItem[];
@@ -195,8 +172,8 @@ export function MissionsPage({
   const [missions, setMissions] = useState<MissionItem[]>([]);
   const [detail, setDetail] = useState<MissionItem | null>(null);
   const [resolvedForSlug, setResolvedForSlug] = useState<string | null>(null);
-  const [sourceFilter, setSourceFilter] = useState<ListingSourceFilter>(() =>
-    parseListingSourceParam(search),
+  const [scheduleFilter, setScheduleFilter] = useState<ScheduleFilter>(() =>
+    parseScheduleParam(search),
   );
   const [pillarFilter, setPillarFilter] = useState('all');
   const [projectSearch, setProjectSearch] = useState('');
@@ -214,19 +191,19 @@ export function MissionsPage({
     if (slug) return;
     if (search !== prevSearchRef.current) {
       prevSearchRef.current = search;
-      setSourceFilter(parseListingSourceParam(search));
+      setScheduleFilter(parseScheduleParam(search));
     }
   }, [slug, search]);
 
-  const handleSelectSource = useCallback(
-    (nextSource: ListingSourceFilter) => {
-      setSourceFilter(nextSource);
+  const handleSelectSchedule = useCallback(
+    (next: ScheduleFilter) => {
+      setScheduleFilter(next);
       if (slug) return;
       const sp = new URLSearchParams(search);
-      if (nextSource === 'all') {
-        sp.delete('source');
+      if (next === 'all') {
+        sp.delete('schedule');
       } else {
-        sp.set('source', nextSource);
+        sp.set('schedule', next);
       }
       const nextQs = sp.toString();
       const nextSearch = nextQs ? `?${nextQs}` : '';
@@ -408,7 +385,9 @@ export function MissionsPage({
             {/* 1. CLEAN COMPACT HEADER */}
             <header className="card card-pad project-detail-header">
               <div className="project-detail-tags">
-                <span className="tag-mono tag-method">{projectCodeFor(detail)}</span>
+                {!isProposalMission(detail) && (
+                  <span className="tag-mono tag-method">{projectCodeFor(detail)}</span>
+                )}
                 {(detail.methodology_code || detail.status !== 'needs_data') && (
                   <span className={getWorkTypeTag(undefined, detail.methodology_code).badgeClass}>
                     {getWorkTypeTag(undefined, detail.methodology_code).label}
@@ -418,6 +397,9 @@ export function MissionsPage({
                   <span className={getProjectStatusTag('needs_data').badgeClass}>
                     {getProjectStatusTag('needs_data').label}
                   </span>
+                )}
+                {detail.audit_frequency && (
+                  <span className="tag-mono">{FREQUENCY_LABELS[detail.audit_frequency]}</span>
                 )}
                 <span className="tag-mono">{pillarLabel(detail.pillar)}</span>
                 <span className="tag-mono">{detail.jurisdiction}</span>
@@ -637,19 +619,39 @@ export function MissionsPage({
               </div>
             </header>
 
+            {detail.audit_frequency && (
+              <section className="card card-pad project-schedule-note" aria-label="Audit schedule">
+                <h2>
+                  {detail.audit_frequency === 'one_time'
+                    ? 'One-time audit'
+                    : `Recurring audit: ${FREQUENCY_LABELS[detail.audit_frequency].toLowerCase()}`}
+                </h2>
+                <p>
+                  {detail.frequency_basis ||
+                    'This audit covers a fixed set of records and does not need repeating.'}
+                </p>
+              </section>
+            )}
+
             {/* Mobile quick-jump navigation for long project pages */}
             <nav className="mobile-jump-bar" aria-label="Jump to project section">
-              <a href="#project-progress">Progress</a>
-              <a href="#project-results">Results</a>
+              {!isProposalMission(detail) && (
+                <>
+                  <a href="#project-progress">Progress</a>
+                  <a href="#project-results">Results</a>
+                </>
+              )}
               {!isWebsiteAudit && allFindings.length > 0 && <a href="#project-findings">Findings</a>}
               {(hasScopeContent || projectSourcesCount > 0) && <a href="#project-sources">Sources</a>}
-              {(detail.tasks_truncated ||
+              {!isProposalMission(detail) && (detail.tasks_truncated ||
                 (detail.tasks ?? []).length > 0 ||
                 (detail.planned_tasks ?? []).length > 0) && (
                 <a href={`#${PROJECT_TASKS_SECTION_ID}`}>Tasks</a>
               )}
             </nav>
 
+            {!isProposalMission(detail) && (
+              <>
             {/* 2. INTERACTIVE PROGRESS VISUALISATION (DONUT + 100-TASK MOSAIC) */}
             <div id="project-progress" className="mobile-jump-target">
               <ProjectProgressWidget
@@ -699,6 +701,8 @@ export function MissionsPage({
               </section>
             )}
             </div>
+              </>
+            )}
 
             {/* 5. FINDINGS & AUDIT LEADS (P1 / Budget Audits when findings exist) */}
             {!isWebsiteAudit && allFindings.length > 0 && (
@@ -747,7 +751,7 @@ export function MissionsPage({
             {(hasScopeContent || projectSourcesCount > 0) && (
               <div id="project-sources" className="mobile-jump-target">
                 {hasScopeContent && (
-                  <details className="project-disclosure">
+                  <details className="project-disclosure" open={isProposalMission(detail)}>
                     <summary>
                       <span>Scope, methodology &amp; statutory basis</span>
                     </summary>
@@ -764,7 +768,7 @@ export function MissionsPage({
 
                       {detail.project_scope && detail.project_scope.scope.length > 0 && (
                         <div className="project-detail-scope">
-                          <h3>What the swarm checks</h3>
+                          <h3>What to check</h3>
                           <ul>
                             {detail.project_scope.scope.map((x) => (
                               <li key={x}>{x}</li>
@@ -799,7 +803,7 @@ export function MissionsPage({
                 )}
 
                 {projectSourcesCount > 0 && (
-                  <details className="project-disclosure">
+                  <details className="project-disclosure" open={isProposalMission(detail)}>
                     <summary>
                       <span>Official sources &amp; public portals ({projectSourcesCount})</span>
                     </summary>
@@ -890,11 +894,13 @@ export function MissionsPage({
             )}
 
             {/* 7. TASKS TABLE (6 INITIALLY + SHOW ALL) */}
-            <ProjectCompute
-              key={detail.slug}
-              detail={detail}
-              filterRequest={taskFilterRequest}
-            />
+            {!isProposalMission(detail) && (
+              <ProjectCompute
+                key={detail.slug}
+                detail={detail}
+                filterRequest={taskFilterRequest}
+              />
+            )}
           </div>
         )}
       </div>
@@ -905,24 +911,20 @@ export function MissionsPage({
   // PROJECTS INDEX VIEW (/projects)
   // =========================================================================
   const orderedMissions = sortProjectsDescending(missions);
-  const autoMissions = orderedMissions.filter(isAutoListedMission);
-  const manualMissions = orderedMissions.filter((m) => !isAutoListedMission(m));
-  const sourceCounts: Record<ListingSourceFilter, number> = {
-    all: orderedMissions.length,
-    manual: manualMissions.length,
-    auto: autoMissions.length,
-  };
-  const showSourceCounts = (!loading && !error) || orderedMissions.length > 0;
-  const sourceFilteredMissions =
-    sourceFilter === 'all'
-      ? orderedMissions
-      : sourceFilter === 'auto'
-        ? autoMissions
-        : manualMissions;
+  const showScheduleCounts = (!loading && !error) || orderedMissions.length > 0;
+  const countSchedule = (filter: ScheduleFilter) =>
+    orderedMissions.filter((m) => matchesSchedule(m, filter)).length;
+  const scheduledMissions = orderedMissions.filter((m) => matchesSchedule(m, scheduleFilter));
+  const scheduleOptions: Array<{ id: ScheduleFilter; label: string }> = [
+    { id: 'all', label: 'All' },
+    { id: 'recurring', label: 'Recurring' },
+    { id: 'one_time', label: 'One-time' },
+  ];
+  const showFrequencies = scheduleFilter !== 'all' && scheduleFilter !== 'one_time';
   const { active: activeMissions, proposals: proposalMissions } =
-    splitActiveAndProposalProjects(sourceFilteredMissions);
+    splitActiveAndProposalProjects(scheduledMissions);
   const nextCode = nextProjectCode(orderedMissions);
-  const pillars = ['all', ...Array.from(new Set(sourceFilteredMissions.map((m) => m.pillar)))];
+  const pillars = ['all', ...Array.from(new Set(scheduledMissions.map((m) => m.pillar)))];
   const effectivePillarFilter = pillars.includes(pillarFilter) ? pillarFilter : 'all';
   const query = projectSearch.trim().toLowerCase();
   const matchesProject = (mission: MissionItem) => {
@@ -936,9 +938,10 @@ export function MissionsPage({
   const visible = activeMissions.filter(matchesProject);
   const visibleProposals = proposalMissions.filter(matchesProject);
   const resultCount = visible.length + visibleProposals.length;
-  const filtering = Boolean(query || effectivePillarFilter !== 'all');
-  const showEnlistRow = sourceFilter !== 'auto' && !filtering;
-  const showAutoEmptyState = !loading && !error && sourceFilter === 'auto' && autoMissions.length === 0;
+  const filtering = Boolean(
+    query || effectivePillarFilter !== 'all' || scheduleFilter !== 'all',
+  );
+  const showEnlistRow = !filtering;
 
   return (
     <div>
@@ -948,7 +951,8 @@ export function MissionsPage({
           <h1>Active projects</h1>
           <div className="lb-sub-row">
             <p className="lb-sub">
-              Browse public audits, and check their progress.
+              Browse one-time and recurring audits of public records. Recurring audits say how often
+              there are new records to check.
             </p>
             <div className="project-head-links">
               <a
@@ -966,58 +970,42 @@ export function MissionsPage({
           </div>
         </div>
 
-        <div className="project-source-controls">
-          <div
-            className="segmented project-source-toggle"
-            role="tablist"
-            aria-label="Filter projects by listing source"
-          >
-            {SOURCE_FILTER_OPTIONS.map((opt, tabIdx) => {
-              const isSelected = sourceFilter === opt.id;
+        <div className="project-list-controls">
+          <div className="project-schedule-controls" role="group" aria-label="Filter projects by schedule">
+            {scheduleOptions.map((opt) => {
+              const selected =
+                opt.id === scheduleFilter || (opt.id === 'recurring' && showFrequencies);
               return (
                 <button
                   key={opt.id}
-                  id={`projects-source-tab-${opt.id}`}
                   type="button"
-                  role="tab"
-                  aria-selected={isSelected}
-                  aria-controls="projects-index-tabpanel"
-                  tabIndex={isSelected ? 0 : -1}
-                  title={opt.title}
-                  className={`segmented-btn${isSelected ? ' active' : ''}`}
-                  onClick={() => handleSelectSource(opt.id)}
-                  onKeyDown={(e) => {
-                    let nextIdx: number | null = null;
-                    if (e.key === 'ArrowRight') {
-                      nextIdx = (tabIdx + 1) % SOURCE_FILTER_OPTIONS.length;
-                    } else if (e.key === 'ArrowLeft') {
-                      nextIdx =
-                        (tabIdx - 1 + SOURCE_FILTER_OPTIONS.length) %
-                        SOURCE_FILTER_OPTIONS.length;
-                    } else if (e.key === 'Home') {
-                      nextIdx = 0;
-                    } else if (e.key === 'End') {
-                      nextIdx = SOURCE_FILTER_OPTIONS.length - 1;
-                    }
-                    if (nextIdx === null) return;
-                    e.preventDefault();
-                    handleSelectSource(SOURCE_FILTER_OPTIONS[nextIdx].id);
-                    const siblings =
-                      e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
-                        '[role="tab"]',
-                      );
-                    siblings?.[nextIdx]?.focus();
-                  }}
+                  aria-pressed={selected}
+                  className={`btn btn-sm ${selected ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => handleSelectSchedule(opt.id)}
                 >
-                  <span>{opt.label}</span>
-                  {showSourceCounts ? (
-                    <span className="project-source-count tabular">
-                      {sourceCounts[opt.id].toLocaleString('en-IN')}
-                    </span>
-                  ) : null}
+                  {opt.label}
+                  {showScheduleCounts && (
+                    <span className="project-schedule-count tabular">{countSchedule(opt.id)}</span>
+                  )}
                 </button>
               );
             })}
+            {showFrequencies && (
+              <div className="project-frequency-row">
+                {RECURRING_FREQUENCIES.map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    aria-pressed={scheduleFilter === f}
+                    className={`btn btn-xs ${scheduleFilter === f ? 'btn-primary' : 'btn-ghost'}`}
+                    onClick={() => handleSelectSchedule(scheduleFilter === f ? 'recurring' : f)}
+                  >
+                    {FREQUENCY_LABELS[f]}
+                    <span className="project-schedule-count tabular">{countSchedule(f)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
           <label className="pulse-search project-search">
             <Search size={17} aria-hidden="true" />
@@ -1045,11 +1033,7 @@ export function MissionsPage({
           )}
         </div>
 
-        <div
-          id="projects-index-tabpanel"
-          role="tabpanel"
-          aria-labelledby={`projects-source-tab-${sourceFilter}`}
-        >
+        <div>
         {pillars.length > 2 && (
           <div className="filter-bar project-pillar-filter" role="group" aria-label="Filter projects by area">
             {pillars.map((p) => (
@@ -1066,7 +1050,7 @@ export function MissionsPage({
           </div>
         )}
 
-        {!loading && !error && !showAutoEmptyState && filtering && (
+        {!loading && !error && filtering && (
           <div className="pulse-summary">
             <p className="pulse-count" role="status">
               {resultCount === 0 ? 'No matching projects' : `${resultCount} project${resultCount === 1 ? '' : 's'}`}
@@ -1077,6 +1061,7 @@ export function MissionsPage({
               onClick={() => {
                 setProjectSearch('');
                 setPillarFilter('all');
+                handleSelectSchedule('all');
                 projectSearchRef.current?.focus();
               }}
             >
@@ -1103,15 +1088,76 @@ export function MissionsPage({
           </div>
         )}
 
-        {showAutoEmptyState ? (
-          <div className="state-banner project-empty-state" role="status">
-            <p className="project-empty-state-title">No auto-listed projects yet</p>
-            <p className="project-empty-state-copy">
-              Live Union and State government feeds automatically enlist new audit projects here as
-              soon as the first feed scan populates auditable releases.
-            </p>
+        {!loading && !error && visibleProposals.length > 0 && (
+          <div id="proposals" style={{ marginTop: 28, marginBottom: 36 }}>
+            <div className="lb-head" style={{ marginBottom: 14 }}>
+              <h2 style={{ fontSize: 24, margin: 0 }}>Open leads</h2>
+              <div className="lb-sub-row">
+                <p className="lb-sub">
+                  Audits with official sources and a list of what to check, but no checks on this
+                  site yet. Use them as a starting point for your own.
+                </p>
+              </div>
+            </div>
+            <div className="project-index-list">
+              {visibleProposals.map((m) => {
+                const projectHref = `/projects/${encodeURIComponent(m.slug)}`;
+                return (
+                  <article
+                    key={m.slug}
+                    className="project-index-card"
+                    style={{ cursor: 'pointer' }}
+                    onClick={(e) => {
+                      if (window.getSelection?.()?.toString()) return;
+                      const target = e.target as HTMLElement | null;
+                      if (target?.closest('a, button')) return;
+                      navigate(projectHref);
+                    }}
+                  >
+                    <div className="project-index-main">
+                      <div className="project-index-pills">
+                        {m.audit_frequency && (
+                          <span className="tag-mono">{FREQUENCY_LABELS[m.audit_frequency]}</span>
+                        )}
+                        <span className="tag-mono">{pillarLabel(m.pillar)}</span>
+                      </div>
+                      <h3 className="project-index-title">
+                        <Link to={projectHref}>{m.title}</Link>
+                      </h3>
+                      <span className="project-index-meta">
+                        {m.jurisdiction}
+                        {m.posted_by?.name ? (
+                          <>
+                            {' · '}posted by {m.posted_by.name}
+                            {m.posted_by.handle ? ` (${m.posted_by.handle})` : ''}
+                          </>
+                        ) : null}
+                      </span>
+                    </div>
+
+                    <div className="project-index-progress">
+                      <span style={{ fontSize: 13.5, color: 'var(--ink-secondary)' }}>
+                        {m.frequency_basis || 'No checks on this site yet'}
+                      </span>
+                    </div>
+
+                    <div className="project-index-actions">
+                      <Link
+                        to={projectHref}
+                        className="btn btn-secondary btn-sm"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        View lead
+                      </Link>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
           </div>
-        ) : showEnlistRow || (!loading && !error && visible.length > 0) ? (
+        )}
+
+        {showEnlistRow || (!loading && !error && visible.length > 0) ? (
           <div className="project-index-list">
             {showEnlistRow && (
               <ListProjectRow nextCode={!loading && !error ? nextCode : undefined} variant="paper" buttonLabel="Copy listing prompt" />
@@ -1143,6 +1189,9 @@ export function MissionsPage({
                           <span className={getWorkTypeTag(undefined, m.methodology_code).badgeClass}>
                             {getWorkTypeTag(undefined, m.methodology_code).label}
                           </span>
+                        )}
+                        {m.audit_frequency && (
+                          <span className="tag-mono">{FREQUENCY_LABELS[m.audit_frequency]}</span>
                         )}
                         <span className="tag-mono">{pillarLabel(m.pillar)}</span>
                         {m.status !== 'active' && (
@@ -1202,76 +1251,6 @@ export function MissionsPage({
             : null}
           </div>
         ) : null}
-
-        {!loading && !error && visibleProposals.length > 0 && (
-          <div id="proposals" style={{ marginTop: 36 }}>
-            <div className="lb-head" style={{ marginBottom: 14 }}>
-              <h2 style={{ fontSize: 24, margin: 0 }}>Community proposals · Needs datasets</h2>
-              <div className="lb-sub-row">
-                <p className="lb-sub">
-                  Submitted audit ideas waiting on verified, SHA-256-pinned public datasets or a
-                  reusable reader PR before graduating to the active swarm queue.
-                </p>
-              </div>
-            </div>
-            <div className="project-index-list">
-              {visibleProposals.map((m) => {
-                const projectHref = `/projects/${encodeURIComponent(m.slug)}`;
-                return (
-                  <article
-                    key={m.slug}
-                    className="project-index-card"
-                    style={{ cursor: 'pointer' }}
-                    onClick={(e) => {
-                      if (window.getSelection?.()?.toString()) return;
-                      const target = e.target as HTMLElement | null;
-                      if (target?.closest('a, button')) return;
-                      navigate(projectHref);
-                    }}
-                  >
-                    <div className="project-index-main">
-                      <div className="project-index-pills">
-                        <span className="tag-mono tag-method">{projectCodeFor(m)}</span>
-                        <span className="tag-mono">{pillarLabel(m.pillar)}</span>
-                        <span className={getProjectStatusTag('needs_data').badgeClass}>
-                          {getProjectStatusTag('needs_data').label}
-                        </span>
-                      </div>
-                      <h3 className="project-index-title">
-                        <Link to={projectHref}>{m.title}</Link>
-                      </h3>
-                      <span className="project-index-meta">
-                        {m.jurisdiction}
-                        {m.posted_by?.name ? (
-                          <>
-                            {' · '}posted by {m.posted_by.name}
-                            {m.posted_by.handle ? ` (${m.posted_by.handle})` : ''}
-                          </>
-                        ) : null}
-                      </span>
-                    </div>
-
-                    <div className="project-index-progress">
-                      <span style={{ fontSize: 13.5, color: 'var(--ink-secondary)' }}>
-                        Waiting for verified datasets
-                      </span>
-                    </div>
-
-                    <div className="project-index-actions">
-                      <Link
-                        to={projectHref}
-                        className="btn btn-secondary btn-sm"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        View planned work
-                      </Link>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          </div>
-        )}
         </div>
 
         <p className="project-dash-note">

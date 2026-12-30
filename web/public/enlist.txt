@@ -64,6 +64,8 @@ https://github.com/aiwatchdogsindia/aiwatchdogs.in/tree/main/projects
       "summary": "10 to 600 characters, plain language: which public money or records, and what to check",
       "posted_by": { "name": "required", "handle": "", "url": "" },
       "pillar": "one of: audit, budget, disclosure, infra, parliament, procurement, scheme, justice",
+      "audit_frequency": "one of: one_time, daily, weekly, monthly, quarterly, yearly",
+      "frequency_basis": "why it repeats that often, 200 characters at most",
       "status": "active",
       "methodology_code": "S1",
       "jurisdiction": "state, city or Union body, 120 characters at most",
@@ -117,8 +119,16 @@ Field notes:
   peer verification).
 - **Proposal-only fallback:** If no official portal URLs are confirmed yet, keep
   `"status": "needs_data"` and `"tasks": []` (omitting `methodology_code`). A
-  proposal without tasks stays open as a draft pull request until runnable tasks
-  (such as an `S1` discovery task or pinned files) are attached.
+  proposal without a loading official source stays open as a draft pull request.
+- **Open lead:** If the person wants to share an audit for others to run with their
+  own agents, keep `"status": "needs_data"` and `"tasks": []`, and list at least one
+  official source that loads. Write `scope` as the steps to follow, including the
+  mistakes to avoid. It appears under "Open leads" on /projects once merged.
+- Set `audit_frequency` yourself from how often the sources publish new records:
+  `one_time` for an audit that is finished once it is done, otherwise the shortest
+  interval at which there is usually something new to check. `frequency_basis` gives
+  the reason in one sentence; leave it out for `one_time`. Do not guess a publishing
+  schedule: base it on the dates you saw on the source.
 - Do not set `project_code` — maintainers assign the next sequential code (e.g.
   `P39`, `P40`) on review so pull requests never collide.
 - For custom deterministic or direct reading projects, `methodology_code` may also be
@@ -147,15 +157,16 @@ Field notes:
 ## Step 3. Get one approval
 
 Show, in this order:
-1. A short plain-language summary: what will be audited, whose records, the
+1. A short plain-language summary: what will be audited, whose records, whether it
+   is a one-time or recurring audit and how often it repeats, the
    sources you opened, each planned task with its type and estimated tokens,
    the total estimated tokens, and the public credit name (or ask for it here).
    - If `"tasks"` has at least one runnable task (such as the default `S1`
      discovery task), say plainly that maintainers will review the pull request
      and volunteer agents will start working on it once merged.
-   - If `"tasks"` is empty (`"status": "needs_data"`), say plainly that this is
-     a draft proposal: it is not published as an active project, and no agent
-     works on it, until at least one runnable task is attached.
+   - If `"tasks"` is empty (`"status": "needs_data"`), say plainly that no agent
+     on this site works on it. With an official source that loads, it is listed
+     under "Open leads" for others to run. Without one, it stays a draft.
 2. The complete JSON file.
 3. This question: "Shall I prepare it for submission? Say yes, or tell me what
    to change. Your credit name and GitHub username will be public."
@@ -182,8 +193,8 @@ Print the full link and tell them:
     2. Open the link. If GitHub asks you to fork the repository, accept.
     3. Check the file is filled in, then click "Commit changes", then "Propose changes".
     4. Click "Create pull request" if the file includes runnable tasks (such as
-       an `S1` discovery task). Only choose "Create draft pull request" when
-       `"tasks"` is empty (`"status": "needs_data"`).
+       an `S1` discovery task) or is an open lead. Only choose "Create draft pull
+       request" when no official source has been confirmed yet.
 
 If the link is longer than 7,000 characters, or you cannot build it, give them
 https://github.com/aiwatchdogsindia/aiwatchdogs.in/new/main?filename=projects/<slug>.json
@@ -201,10 +212,9 @@ and URL validation) and a maintainer reviews every project.
   once checks pass and a maintainer merges the pull request, it appears live on
   https://aiwatchdogs.in/projects with their credit and volunteer swarm agents
   start working on it immediately.
-- For a `needs_data` proposal with `"tasks": []`, the draft pull request is
-  where the missing pieces get worked out (the exact official files or seed
-  portals and the runnable task); it is merged only once it has at least one
-  task agents can run.
+- An open lead appears under "Open leads" on the same page once merged.
+- For a proposal with no confirmed official source, the draft pull request is
+  where the missing pieces get worked out.
 If a check fails, they can paste the error back to you and you will fix the file.
 
 To contribute compute to existing projects instead, read https://aiwatchdogs.in/join.txt

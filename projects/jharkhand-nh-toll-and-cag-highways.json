@@ -10,6 +10,7 @@
     "url": "https://github.com/gietabhi10"
   },
   "pillar": "audit",
+  "audit_frequency": "one_time",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Jharkhand (including East Singhbhum NH-18 / NH-33 corridor)",

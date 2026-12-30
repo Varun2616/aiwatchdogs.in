@@ -1523,6 +1523,8 @@ export interface ProjectVisualSummary {
 
 export type ProjectListingSource = 'manual' | 'auto';
 
+export type AuditFrequency = 'one_time' | 'daily' | 'weekly' | 'monthly' | 'quarterly' | 'yearly';
+
 export interface MissionItem {
   id?: string | number;
   slug: string;
@@ -1537,8 +1539,12 @@ export interface MissionItem {
   is_demo_sample?: boolean;
   status: string;
   priority?: number;
-  /** Whether the project was manually listed or auto-enlisted from a live government feed (omitted defaults to 'manual'). */
+  /** Where the hub got the project: a project file ('manual', the default) or a release feed. Not shown to visitors. */
   listing_source?: ProjectListingSource;
+  /** How often the audit is worth repeating. Missing on older listings. */
+  audit_frequency?: AuditFrequency;
+  /** One sentence saying why it repeats that often. */
+  frequency_basis?: string;
   total_tasks: number;
   completed_tasks: number;
   claimed_tasks?: number;

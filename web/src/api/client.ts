@@ -1,3 +1,4 @@
+import { toAuditFrequency } from '../lib/schedule';
 import { countCurrentConfirms, countEditorialReviews, isRtiHeld } from '../lib/findingReview';
 import {
   DEFAULT_IDLE_WINDOW_SECONDS,
@@ -923,7 +924,10 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
   const workloadCr = optNum(raw.scan_workload_inr_crore ?? raw.scan_workload_inr_cr) ?? monetaryCr;
   const uniqueCr = optNum(raw.unique_coverage_inr_crore ?? raw.unique_coverage_inr_cr);
   const slug = String(raw.slug || '');
-  const methodologyCode = String(raw.methodology_code || 'P1');
+  // An open lead has no check attached, so it must not borrow the default one.
+  const methodologyCode = String(
+    raw.methodology_code || (raw.status === 'needs_data' ? '' : 'P1'),
+  );
   const explicitProjectCode = optStr(raw.project_code);
   const fallbackProjectCode = projectCodeFor({
     project_code: explicitProjectCode,
@@ -945,6 +949,8 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
     status: String(raw.status || 'active'),
     priority: Number(raw.priority ?? 1),
     listing_source: normalizeListingSource(raw.listing_source),
+    audit_frequency: toAuditFrequency(raw.audit_frequency),
+    frequency_basis: optStr(raw.frequency_basis) ?? undefined,
     total_tasks: Number(raw.total_tasks ?? 0),
     completed_tasks: Number(raw.completed_tasks ?? 0),
     claimed_tasks: optNum(raw.claimed_tasks) ?? undefined,

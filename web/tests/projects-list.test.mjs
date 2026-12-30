@@ -19,11 +19,11 @@ const mods = await loadWebModules([
 ]);
 
 const { RouterProvider } = mods['src/router.tsx'];
-const { isAutoListedMission, nextProjectCode, projectCodeFor } = mods['src/utils.ts'];
+const { nextProjectCode, projectCodeFor } = mods['src/utils.ts'];
 const { api, normalizeMission } = mods['src/api/client.ts'];
 const { ToastProvider } = mods['src/components/Toast.tsx'];
 const { AgentViewProvider } = mods['src/components/AgentView.tsx'];
-const { MissionsPage, parseListingSourceParam } = mods['src/pages/MissionsPage.tsx'];
+const { MissionsPage } = mods['src/pages/MissionsPage.tsx'];
 const { HomePage } = mods['src/pages/HomePage.tsx'];
 
 function wrapProviders(child) {
@@ -109,25 +109,13 @@ function makeAutoProjects(startCode = 30, count = 3) {
   });
 }
 
-test('normalizeMission, isAutoListedMission, and parseListingSourceParam handle manual, auto, and omitted values', async () => {
+test('normalizeMission handles manual, auto, and omitted listing sources', async () => {
   assert.equal(normalizeMission({ slug: 'police-finances' }).listing_source, 'manual');
   assert.equal(normalizeMission({ slug: 'police-finances', listing_source: null }).listing_source, 'manual');
   assert.equal(normalizeMission({ slug: 'police-finances', listing_source: 'manual' }).listing_source, 'manual');
   assert.equal(normalizeMission({ slug: 'sansad-ls-questions', listing_source: 'auto' }).listing_source, 'auto');
   assert.equal(normalizeMission({ slug: 'sansad-ls-questions', listing_source: '  AUTO ' }).listing_source, 'auto');
   assert.equal(normalizeMission({ slug: 'unknown-src', listing_source: 'something-else' }).listing_source, 'manual');
-
-  assert.equal(isAutoListedMission({ listing_source: 'auto' }), true);
-  assert.equal(isAutoListedMission({ listing_source: 'AUTO' }), true);
-  assert.equal(isAutoListedMission({ listing_source: 'manual' }), false);
-  assert.equal(isAutoListedMission({}), false);
-  assert.equal(isAutoListedMission(undefined), false);
-
-  assert.equal(parseListingSourceParam(''), 'all');
-  assert.equal(parseListingSourceParam('?source=manual'), 'manual');
-  assert.equal(parseListingSourceParam('?source=auto'), 'auto');
-  assert.equal(parseListingSourceParam('?source=AUTO'), 'auto');
-  assert.equal(parseListingSourceParam('?source=unknown'), 'all');
 
   // Verify api.getMissionDetail forwards listing_source from both nested and top-level payloads.
   const origFetch = globalThis.fetch;
@@ -157,170 +145,27 @@ test('normalizeMission, isAutoListedMission, and parseListingSourceParam handle 
   }
 });
 
-test('MissionsPage segmented toggle filters All / Manually listed / Auto-listed with counts, identical card layout, URL sync, keyboard navigation, and valid ARIA', async () => {
-  const manual = makeManualProjects(29);
-  const auto = makeAutoProjects(30, 3);
-  const allProjects = [...manual, ...auto];
-
-  const origGetMissions = api.getMissions;
+test('MissionsPage lists every project together and never says how it was listed', async () => {
+  const allProjects = [...makeManualProjects(29), ...makeAutoProjects(30, 3)];
+  const original = api.getMissions;
   api.getMissions = async () => allProjects;
-
   const mounted = await mountDom(
-    () =>
-      wrapProviders(
-        React.createElement(MissionsPage, {
-          onSelectFinding: () => {},
-          refreshTick: 0,
-        }),
-      ),
-    { url: 'https://aiwatchdogs.in/projects' },
-  );
-
-  try {
-    await flushAsync(mounted);
-
-    const tablist = mounted.container.querySelector('.project-source-toggle[role="tablist"]');
-    assert.ok(tablist, 'Expected segmented listing-source tablist on /projects');
-    const allTab = mounted.container.querySelector('#projects-source-tab-all');
-    const manualTab = mounted.container.querySelector('#projects-source-tab-manual');
-    const autoTab = mounted.container.querySelector('#projects-source-tab-auto');
-    const panel = mounted.container.querySelector('#projects-index-tabpanel');
-    assert.ok(allTab && manualTab && autoTab && panel, 'Expected all three tabs and tabpanel');
-
-    assert.match(allTab.textContent, /All\s*32/);
-    assert.match(manualTab.textContent, /Manually listed\s*29/);
-    assert.match(autoTab.textContent, /Auto-listed\s*3/);
-    assert.equal(allTab.getAttribute('aria-selected'), 'true');
-    assert.equal(panel.getAttribute('aria-labelledby'), 'projects-source-tab-all');
-
-    // All tab renders ListProjectRow (+ P33) plus 32 project cards.
-    const allCards = Array.from(mounted.container.querySelectorAll('.project-index-card'));
-    assert.equal(allCards.length, 33, 'All tab should render ListProjectRow + 32 project cards');
-    assert.ok(allCards[0].className.includes('project-index-card--enlist'));
-    assert.match(allCards[0].textContent, /\+ P33/);
-    assert.equal(nextProjectCode(allProjects), 'P33');
-    assertRenderedA11y(mounted.container.innerHTML, 'MissionsPage All tab', {
-      requireHeadingOrder: true,
-    });
-
-    // Click "Manually listed" -> 29 cards + ListProjectRow (still + P33), URL gets ?source=manual.
-    await mounted.act(() => {
-      manualTab.click();
-    });
-    assert.equal(manualTab.getAttribute('aria-selected'), 'true');
-    assert.equal(panel.getAttribute('aria-labelledby'), 'projects-source-tab-manual');
-    assert.equal(mounted.window.location.search, '?source=manual');
-    const manualCards = Array.from(mounted.container.querySelectorAll('.project-index-card'));
-    assert.equal(manualCards.length, 30, 'Manual tab should render ListProjectRow + 29 manual projects');
-    assert.match(manualCards[0].textContent, /\+ P33/);
-    const manualSampleCard = manualCards[1];
-    assert.match(manualSampleCard.textContent, /P29/);
-    assert.doesNotMatch(mounted.container.textContent, /Lok Sabha Questions Feed/);
-
-    // Select a manual-only pillar ("Courts & Custody") before switching to Auto-listed.
-    const pillarButtons = Array.from(mounted.container.querySelectorAll('.project-pillar-filter button'));
-    const justiceBtn = pillarButtons.find((b) => /Courts & Custody/.test(b.textContent));
-    assert.ok(justiceBtn, 'Expected Courts & Custody pillar button on Manually listed tab');
-    await mounted.act(() => {
-      justiceBtn.click();
-    });
-    assert.equal(justiceBtn.getAttribute('aria-pressed'), 'true');
-
-    // Switch to "Auto-listed" via keyboard ArrowRight from manualTab -> 3 auto cards, identical layout, URL ?source=auto.
-    manualTab.focus();
-    await mounted.act(() => {
-      manualTab.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }),
-      );
-    });
-    assert.equal(autoTab.getAttribute('aria-selected'), 'true');
-    assert.equal(mounted.document.activeElement, autoTab, 'ArrowRight must move focus to Auto-listed tab');
-    assert.equal(panel.getAttribute('aria-labelledby'), 'projects-source-tab-auto');
-    assert.equal(mounted.window.location.search, '?source=auto');
-
-    // Stale "justice" pillar must NOT hide auto-listed projects; all 3 auto-listed cards must appear.
-    const autoCards = Array.from(mounted.container.querySelectorAll('.project-index-card'));
-    assert.equal(autoCards.length, 3, 'Auto-listed tab should render all 3 auto-listed project cards');
-    assert.equal(
-      mounted.container.querySelector('.project-index-card--enlist'),
-      null,
-      'Auto-listed tab should not render manual enlist row',
-    );
-    assert.equal(mounted.container.querySelector('.project-empty-state'), null);
-
-    // Compare DOM structure of an auto-listed card with a manual card — must be identical layout!
-    const autoSampleCard = autoCards[0];
-    assert.equal(autoSampleCard.className, manualSampleCard.className);
-    assert.ok(autoSampleCard.querySelector('.project-index-main'));
-    assert.ok(autoSampleCard.querySelector('.project-index-pills .tag-mono.tag-method'));
-    assert.ok(autoSampleCard.querySelector('.project-index-pills .badge-work'));
-    assert.ok(autoSampleCard.querySelector('.project-index-title a'));
-    assert.ok(autoSampleCard.querySelector('.project-index-meta'));
-    assert.ok(autoSampleCard.querySelector('.project-index-progress .pv-compact'));
-    assert.ok(autoSampleCard.querySelector('.project-index-actions a'));
-    assert.match(autoSampleCard.textContent, /P32/);
-    assert.match(autoSampleCard.textContent, /Tamil Nadu Government Orders/);
-    assert.match(autoSampleCard.textContent, /Find sources/);
-    assertRenderedA11y(mounted.container.innerHTML, 'MissionsPage Auto-listed tab', {
-      requireHeadingOrder: true,
-    });
-
-    // Press Home key to jump back to All -> URL clears ?source=
-    await mounted.act(() => {
-      autoTab.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }),
-      );
-    });
-    assert.equal(allTab.getAttribute('aria-selected'), 'true');
-    assert.equal(mounted.document.activeElement, allTab);
-    assert.equal(mounted.window.location.search, '');
-  } finally {
-    api.getMissions = origGetMissions;
-    await mounted.cleanup();
-  }
-});
-
-test('MissionsPage shows crisp empty state ONLY on Auto-listed when no auto-listed projects exist yet, and honors ?source=auto deep link', async () => {
-  const manualOnly = makeManualProjects(29);
-  const origGetMissions = api.getMissions;
-  api.getMissions = async () => manualOnly;
-
-  const mounted = await mountDom(
-    () =>
-      wrapProviders(
-        React.createElement(MissionsPage, {
-          onSelectFinding: () => {},
-          refreshTick: 0,
-        }),
-      ),
+    () => wrapProviders(React.createElement(MissionsPage, { onSelectFinding: () => {}, refreshTick: 0 })),
+    // Old links to the removed filter still open the full list.
     { url: 'https://aiwatchdogs.in/projects?source=auto' },
   );
-
   try {
     await flushAsync(mounted);
-
-    const autoTab = mounted.container.querySelector('#projects-source-tab-auto');
-    const allTab = mounted.container.querySelector('#projects-source-tab-all');
-    assert.equal(autoTab.getAttribute('aria-selected'), 'true', 'Deep link ?source=auto must pre-select Auto-listed tab');
-    assert.match(autoTab.textContent, /Auto-listed\s*0/);
-
-    const empty = mounted.container.querySelector('.project-empty-state');
-    assert.ok(empty, 'Expected crisp empty state on Auto-listed when 0 auto projects exist');
-    assert.equal(empty.getAttribute('role'), 'status');
-    assert.match(empty.textContent, /No auto-listed projects yet/i);
-    assert.equal(mounted.container.querySelector('.project-index-card'), null);
-    assertRenderedA11y(mounted.container.innerHTML, 'MissionsPage Auto-listed empty state', {
-      requireHeadingOrder: true,
-    });
-
-    // Switching back to All removes the empty state and shows all 29 manual projects + enlist row.
-    await mounted.act(() => {
-      allTab.click();
-    });
-    assert.equal(mounted.container.querySelector('.project-empty-state'), null);
-    assert.equal(mounted.container.querySelectorAll('.project-index-card').length, 30);
+    const cards = Array.from(mounted.container.querySelectorAll('.project-index-card'));
+    assert.equal(cards.length, 33, 'the listing row and all 32 projects');
+    assert.ok(cards[0].className.includes('project-index-card--enlist'));
+    assert.match(cards[0].textContent, /\+ P33/);
+    assert.equal(nextProjectCode(allProjects), 'P33');
+    assert.doesNotMatch(mounted.container.innerHTML, /manually listed|auto-listed/i);
+    assert.equal(mounted.container.querySelector('[role="tablist"]'), null);
+    assertRenderedA11y(mounted.container.innerHTML, 'MissionsPage', { requireHeadingOrder: true });
   } finally {
-    api.getMissions = origGetMissions;
+    api.getMissions = original;
     await mounted.cleanup();
   }
 });
@@ -456,12 +301,12 @@ test('HomePage handles >29 projects (P1–P29 manual + P30–P34 auto-listed) cl
   }
 });
 
-test('Project search combines with source tabs and resets an empty result without changing source', async () => {
+test('Project search resets an empty result', async () => {
   const original = api.getMissions;
   api.getMissions = async () => [...makeManualProjects(2), ...makeAutoProjects()];
   const mounted = await mountDom(
     () => wrapProviders(React.createElement(MissionsPage, { onSelectFinding: () => {}, refreshTick: 0 })),
-    { url: 'https://aiwatchdogs.in/projects?source=auto' },
+    { url: 'https://aiwatchdogs.in/projects' },
   );
   try {
     await flushAsync(mounted);
@@ -473,20 +318,14 @@ test('Project search combines with source tabs and resets an empty result withou
     await setInputValue(mounted, input, 'P30');
     assert.equal(cards().length, 1);
     assert.match(cards()[0].textContent, /Lok Sabha/);
-    await setInputValue(mounted, input, 'Manual Audit');
+    await setInputValue(mounted, input, 'no matches');
     assert.equal(cards().length, 0);
     assert.match(mounted.container.textContent, /No matching projects/);
     await mounted.act(() => mounted.container.querySelector('.pulse-summary button').click());
     assert.equal(input.value, '');
     assert.equal(mounted.document.activeElement, input);
-    assert.equal(cards().length, 3);
-    assert.equal(mounted.window.location.search, '?source=auto');
+    assert.equal(cards().length, 6);
 
-    await mounted.act(() => mounted.container.querySelector('#projects-source-tab-manual').click());
-    await setInputValue(mounted, input, 'no matches');
-    assert.equal(mounted.container.querySelector('.project-index-list'), null);
-    assert.match(mounted.container.textContent, /No matching projects/);
-    await mounted.act(() => mounted.container.querySelector('.pulse-summary button').click());
     assert.ok(mounted.container.querySelector('.project-index-card--enlist'));
   } finally {
     await mounted.cleanup();

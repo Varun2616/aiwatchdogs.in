@@ -1,0 +1,46 @@
+{
+  "slug": "mp-fund-completion-photos",
+  "priority": 9,
+  "title": "Do MP fund completion photos show the finished work?",
+  "summary": "The MPLADS portal publishes a completion photo for works paid for from MPs' local area funds. Check whether each new photo shows the work described, at the right place and time, and whether the same picture appears under another work.",
+  "posted_by": {
+    "name": "AI Watchdogs India",
+    "handle": "@aiwatchdogsIN",
+    "url": "https://aiwatchdogs.in"
+  },
+  "pillar": "infra",
+  "audit_frequency": "daily",
+  "frequency_basis": "Newly completed works, with photos, appear on the MPLADS portal through the week.",
+  "status": "needs_data",
+  "jurisdiction": "All India",
+  "authority": "Ministry of Statistics and Programme Implementation",
+  "scope": [
+    "Start with Works Completed on the MPLADS dashboard and take the works completed since your last check.",
+    "Look for pictures of a screen, a printout or a paper file where a site photo should be.",
+    "Compare photos within a district for the same scene, sign or plaque under two different works.",
+    "Compare the time and coordinates printed on the photo with the completion date and place in the record.",
+    "Look up a photo by its own work record and confirm the match. The portal uses more than one number for the same work."
+  ],
+  "out_of_scope": [
+    "Workers, beneficiaries, MPs, MLAs and officials as individuals. Blur faces and leave out names.",
+    "Conclusions about intent. A photo in the wrong record can be an upload mistake.",
+    "Pages behind a login or CAPTCHA."
+  ],
+  "statutory_anchors": [],
+  "sources": [
+    {
+      "name": "MPLADS dashboard: works recommended, sanctioned and completed",
+      "publisher": "Ministry of Statistics and Programme Implementation",
+      "url": "https://mplads.mospi.gov.in/digigov/dashboard.html"
+    }
+  ],
+  "tasks": [],
+  "planned_tasks": [
+    {
+      "title": "Pin a daily export of completed works and their photos",
+      "type": "find_sources",
+      "estimated_tokens": 1000000,
+      "estimate_basis": "rough guess"
+    }
+  ]
+}

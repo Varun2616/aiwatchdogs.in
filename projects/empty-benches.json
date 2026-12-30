@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "justice",
+  "audit_frequency": "yearly",
+  "frequency_basis": "The Supreme Court's annual report updates sanctioned and working judge strength once a year.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Supreme Court of India, 25 High Courts & District Judiciary across 28 States and 8 UTs",

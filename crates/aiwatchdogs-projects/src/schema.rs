@@ -60,6 +60,19 @@ pub const VALID_PILLARS: &[&str] = &[
 
 pub const VALID_STATUSES: &[&str] = &["active", "needs_data", "paused"];
 
+/// How often a project's audit is worth repeating. `one_time` is a single, finished audit;
+/// every other value is recurring.
+pub const VALID_AUDIT_FREQUENCIES: &[&str] = &[
+    "one_time",
+    "daily",
+    "weekly",
+    "monthly",
+    "quarterly",
+    "yearly",
+];
+
+pub const MAX_FREQUENCY_BASIS_CHARS: usize = 200;
+
 pub const VALID_QUANTITY_TYPES: &[&str] = &[
     "awarded_contract_values",
     "budget_and_treasury_expenditure",
@@ -4550,6 +4563,31 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
         ));
     }
 
+    if let Some(val) = data.get("audit_frequency") {
+        if !val
+            .as_str()
+            .is_some_and(|f| VALID_AUDIT_FREQUENCIES.contains(&f))
+        {
+            errors.push(format!(
+                "'audit_frequency' must be one of: {}.",
+                VALID_AUDIT_FREQUENCIES.join(", ")
+            ));
+        }
+    }
+    if let Some(val) = data.get("frequency_basis") {
+        let ok = val.as_str().is_some_and(|s| {
+            !s.trim().is_empty() && s.chars().count() <= MAX_FREQUENCY_BASIS_CHARS
+        });
+        if !ok {
+            errors.push(format!(
+                "'frequency_basis' must be 1 to {MAX_FREQUENCY_BASIS_CHARS} characters saying why the audit repeats that often."
+            ));
+        }
+        if data.get("audit_frequency").is_none() {
+            errors.push("'frequency_basis' needs an 'audit_frequency'.".to_string());
+        }
+    }
+
     for key in ["scope", "out_of_scope", "statutory_anchors"] {
         if let Some(val) = data.get(key) {
             let ok = val.as_array().is_some_and(|arr| {
@@ -5712,7 +5750,13 @@ pub fn validate_project(value: &Value, filename_stem: Option<&str>) -> Vec<Strin
             ));
         }
     };
-    for key in ["title", "summary", "authority", "jurisdiction"] {
+    for key in [
+        "title",
+        "summary",
+        "authority",
+        "jurisdiction",
+        "frequency_basis",
+    ] {
         if let Some(s) = data.get(key).and_then(Value::as_str) {
             check_text(key, s, &mut errors);
         }

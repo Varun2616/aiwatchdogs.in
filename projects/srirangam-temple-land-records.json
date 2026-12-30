@@ -8,6 +8,7 @@
     "url": "https://github.com/kannanrajaram"
   },
   "pillar": "audit",
+  "audit_frequency": "one_time",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Srirangam, Tiruchirappalli district, Tamil Nadu",

@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "budget",
+  "audit_frequency": "yearly",
+  "frequency_basis": "Collection and spending are reported by financial year.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Union of India, 28 States & Mining-Affected Districts",

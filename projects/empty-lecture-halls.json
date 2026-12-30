@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "scheme",
+  "audit_frequency": "yearly",
+  "frequency_basis": "UGC annual reports and the higher education survey cover one year at a time.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Union of India (Central Universities, IITs, NITs, IIMs & State Public Universities)",

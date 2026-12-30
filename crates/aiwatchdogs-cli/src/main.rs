@@ -36,6 +36,7 @@ use aiwatchdogs_cli::identity::{
     detect_authoritative_github_handle_async, detect_fuzzy_git_name_async,
     detect_github_handle_async, fallback_handle, sanitize_handle,
 };
+use aiwatchdogs_cli::link_check::{check_links, LinkCheckOptions, DEFAULT_MAX_LINKS, MAX_LINKS};
 use aiwatchdogs_cli::protocol_exec::{
     atomic_write_json_no_follow, protocol_task, read_bounded_json_object, run_protocol_exec,
     ProtocolExecArgs, MAX_PROTOCOL_UNIT_BYTES,
@@ -146,6 +147,10 @@ enum Commands {
     /// Check relevance_quote against the publication before submission. A
     /// null value means the helper could not suggest a suitable excerpt.
     FetchSource(FetchSourceArgs),
+    /// Test whether the document links printed on one official web page open.
+    ///
+    /// Only links that return HTTP 404 or 410 on two passes are reported as `not_found`.
+    CheckLinks(CheckLinksArgs),
     /// Claim an S1/R1/X1 swarm task and save a self-contained coding-agent bundle JSON.
     SwarmClaim(SwarmClaimArgs),
     /// Submit a completed S1/R1/X1 swarm result JSON to the Coordinator Hub.
@@ -593,6 +598,18 @@ struct FetchSourceArgs {
     /// Extra maintainer-approved domain from the project's allowed_domains.
     #[arg(long = "allow-domain")]
     allow_domain: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct CheckLinksArgs {
+    /// Official public https:// page that lists the documents.
+    page_url: String,
+    /// Extra maintainer-approved domain from the project's allowed_domains.
+    #[arg(long = "allow-domain")]
+    allow_domain: Vec<String>,
+    /// Test at most this many document links, in page order.
+    #[arg(long, default_value_t = DEFAULT_MAX_LINKS as u64, value_parser = clap::value_parser!(u64).range(1..=MAX_LINKS as u64))]
+    max_links: u64,
 }
 
 #[derive(Debug, Args)]
@@ -4839,6 +4856,33 @@ async fn cmd_fetch_source(args: FetchSourceArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+async fn cmd_check_links(args: CheckLinksArgs) -> ExitCode {
+    let allowed: BTreeSet<String> = args
+        .allow_domain
+        .into_iter()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    let opts = LinkCheckOptions::new(allowed, args.max_links as usize);
+    match check_links(&args.page_url, &opts).await {
+        Ok(report) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e @ (ConnectorError::SsrfBlocked(_) | ConnectorError::InvalidUrl(_))) => {
+            eprintln!("ERROR: URL rejected: {e}");
+            ExitCode::from(2)
+        }
+        Err(e) => {
+            eprintln!("ERROR: Could not check this page: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// A discovery excerpt must be copyable from the source. Withhold a
 /// candidate if reporting it would require redaction or lossy decoding.
 fn discovery_excerpt(text: &str) -> Option<String> {
@@ -6349,6 +6393,7 @@ async fn main() -> ExitCode {
         Commands::ReadSubmit(args) => cmd_read_submit(args).await,
         Commands::VerifyReading(args) => cmd_verify_reading(args),
         Commands::FetchSource(args) => cmd_fetch_source(args).await,
+        Commands::CheckLinks(args) => cmd_check_links(args).await,
         Commands::SwarmClaim(args) => cmd_swarm_claim(args).await,
         Commands::SwarmSubmit(args) => cmd_swarm_submit(args).await,
         Commands::ReportUsage(args) => cmd_report_usage(args).await,

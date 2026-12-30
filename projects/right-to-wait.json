@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "disclosure",
+  "audit_frequency": "yearly",
+  "frequency_basis": "The Central Information Commission reports RTI requests, rejections and penalties once a year.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Union Ministries, Central Public Authorities & Information Commissions across India",

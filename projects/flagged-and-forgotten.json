@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "audit",
+  "audit_frequency": "quarterly",
+  "frequency_basis": "New CAG reports arrive as Parliament and the State legislatures sit.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Union of India, 28 States, Union Territories & Local Bodies",

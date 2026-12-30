@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "scheme",
+  "audit_frequency": "yearly",
+  "frequency_basis": "The Ministry of Education publishes one UDISE+ report for each school year.",
   "status": "active",
   "methodology_code": "P5",
   "jurisdiction": "All India: all 28 States and 8 Union Territories (UDISE+ 2023-24 to 2025-26)",

@@ -14024,50 +14024,64 @@ mod tests {
             (s2 << 16) | s1
         };
 
-        // 1. O(N) latency bound on 5 MiB adversarial inputs.
+        // 1. O(N) scan time on 5 MiB adversarial inputs, judged against a 16x smaller input on
+        // the same machine. A fixed limit in seconds measures the CI runner, not the algorithm.
+        const SIZE_RATIO: u32 = 16;
         let five_mib = 5 * 1024 * 1024;
-        let build_adv = |prefix: &[u8], pattern: &[u8]| -> Vec<u8> {
-            let mut buf = Vec::with_capacity(prefix.len() + five_mib + 64);
+        let build_adv = |prefix: &[u8], pattern: &[u8], size: usize| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(size + 64);
             buf.extend_from_slice(prefix);
-            while buf.len() < five_mib {
+            while buf.len() < size {
                 buf.extend_from_slice(pattern);
             }
             buf
         };
 
-        let adv_comment = build_adv(
-            b"%PDF-1.5\n% /Type /XRef\n1 0 obj << /A 1 >>\n",
-            b"% stream\n",
-        );
-        let adv_gt_stream = build_adv(
-            b"%PDF-1.5\n% /Type /XRef\n1 0 obj << /A 1 >>\n",
-            b">> stream\n",
-        );
-        let mut adv_obj_line = build_adv(b"%PDF-1.5\n% /Type /XRef\n( ", b"1 0 obj ");
-        adv_obj_line.extend_from_slice(b" >> stream\n");
-        let adv_nested_unclosed = build_adv(
-            b"%PDF-1.5\n% /Type /XRef\n1 0 obj << ( ",
-            b"2 0 obj << ( >> stream\n",
-        );
-
-        for (label, payload) in [
-            ("comment_stream", &adv_comment),
-            ("gt_stream", &adv_gt_stream),
-            ("obj_line", &adv_obj_line),
-            ("nested_unclosed", &adv_nested_unclosed),
-        ] {
+        let timed_scan = |label: &str, payload: &[u8]| -> Duration {
             let start = Instant::now();
             let res =
                 audit_xref_streams_before_load(payload, label, MAX_PDF_CUMULATIVE_DECOMPRESS_BYTES)
                     .expect("adversarial non-XRef scan must succeed");
-            assert_eq!(res, 0, "{label} should decompress 0 bytes");
             let elapsed = start.elapsed();
-            // Allow up to 5s to accommodate unoptimized debug + cargo-llvm-cov instrumentation
-            // on shared CI runners; any O(N^2) regression on 5 MiB takes minutes.
+            assert_eq!(res, 0, "{label} should decompress 0 bytes");
+            elapsed
+        };
+
+        let dict_prefix: &'static [u8] = b"%PDF-1.5\n% /Type /XRef\n1 0 obj << /A 1 >>\n";
+        // (label, prefix, repeated pattern, suffix)
+        type AdversarialCase = (&'static str, &'static [u8], &'static [u8], &'static [u8]);
+        let cases: [AdversarialCase; 4] = [
+            ("comment_stream", dict_prefix, b"% stream\n", b""),
+            ("gt_stream", dict_prefix, b">> stream\n", b""),
+            (
+                "obj_line",
+                b"%PDF-1.5\n% /Type /XRef\n( ",
+                b"1 0 obj ",
+                b" >> stream\n",
+            ),
+            (
+                "nested_unclosed",
+                b"%PDF-1.5\n% /Type /XRef\n1 0 obj << ( ",
+                b"2 0 obj << ( >> stream\n",
+                b"",
+            ),
+        ];
+        for (label, prefix, pattern, suffix) in cases {
+            let build = |size: usize| {
+                let mut buf = build_adv(prefix, pattern, size);
+                buf.extend_from_slice(suffix);
+                buf
+            };
+            let small = build(five_mib / SIZE_RATIO as usize);
+            let small_time = (0..3).map(|_| timed_scan(label, &small)).min().unwrap();
+            let full_time = timed_scan(label, &build(five_mib));
+            // Linear work takes about 16x as long on the full input and quadratic work about
+            // 256x. 64x sits between them; the 1s floor absorbs pauses in very fast scans.
+            let limit = (small_time * SIZE_RATIO * 4).max(Duration::from_secs(1));
             assert!(
-                elapsed < Duration::from_secs(5),
-                "{label} took {:?}, expected strictly linear < 5s",
-                elapsed
+                full_time < limit,
+                "{label} is not linear: 5 MiB took {full_time:?} (limit {limit:?}), \
+                 a {SIZE_RATIO}x smaller input took {small_time:?}"
             );
         }
 

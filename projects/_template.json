@@ -9,6 +9,8 @@
     "url": "https://your-site-or-profile.example"
   },
   "pillar": "budget",
+  "audit_frequency": "monthly",
+  "frequency_basis": "Why it is worth repeating that often, such as: the portal adds new records every month.",
   "status": "needs_data",
   "jurisdiction": "Which state, city or Union body",
   "authority": "The department or authority whose records are checked",

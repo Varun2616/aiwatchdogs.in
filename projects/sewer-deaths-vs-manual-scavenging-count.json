@@ -10,6 +10,8 @@
     "url": ""
   },
   "pillar": "scheme",
+  "audit_frequency": "quarterly",
+  "frequency_basis": "Updated counts usually appear in answers given while Parliament is in session.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "Union of India",

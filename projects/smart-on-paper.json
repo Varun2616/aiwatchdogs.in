@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "scheme",
+  "audit_frequency": "yearly",
+  "frequency_basis": "Mission spending and completion are reported by financial year.",
   "status": "active",
   "methodology_code": "S1",
   "jurisdiction": "100 Smart Cities, AMRUT Cities & Urban Local Bodies across 28 States and 8 UTs",

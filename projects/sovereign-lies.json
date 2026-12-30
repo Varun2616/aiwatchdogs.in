@@ -10,6 +10,8 @@
     "url": "https://aiwatchdogs.in"
   },
   "pillar": "scheme",
+  "audit_frequency": "yearly",
+  "frequency_basis": "Scheme terms and tax rules change most often in the annual Union and State budgets.",
   "status": "active",
   "methodology_code": "P8",
   "jurisdiction": "India (Union of India & All 36 States/UTs)",
