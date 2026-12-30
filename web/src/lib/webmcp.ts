@@ -95,6 +95,7 @@ const ALLOWED_STATIC_MD_PATHS = new Set([
   '/changelog.md',
   '/graveyard.md',
   '/releases.md',
+  '/get-involved.md',
   '/back.md',
   '/sponsors.md',
   '/ledger.md',
@@ -196,6 +197,7 @@ export function routeToMarkdownPath(pathname: string, search?: string): string {
   if (normalized === '/changelog') return '/changelog.md';
   if (normalized === '/graveyard') return '/graveyard.md';
   if (normalized === '/releases') return '/releases.md';
+  if (normalized === '/get-involved') return '/get-involved.md';
   if (normalized === '/back') return '/back.md';
   if (normalized === '/sponsors') return '/sponsors.md';
   if (normalized === '/ledger') return '/ledger.md';

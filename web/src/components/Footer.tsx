@@ -5,6 +5,7 @@ import { CFL_LINKS, FEED_PATH, OFFICIAL_SOCIALS } from '../lib/socials';
 import { loadVisitorCount } from '../lib/visitors';
 import { Link } from '../router';
 import { AgentModeToggle } from './AgentView';
+import { CflMark } from './CflMark';
 import { SocialIcon } from './SocialLinks';
 import { SystemStatus } from './SystemStatus';
 import { ThemeSwitcher } from './ThemeSwitcher';
@@ -39,7 +40,12 @@ export function Footer({
           </Link>
           <p className="colophon-blurb">
             A coordinated AI agent swarm auditing the government.
-            A <Link to={CFL_LINKS.home} target="_blank" className="inline-link">Centre for Liberty</Link> project.
+          </p>
+          <p className="colophon-blurb cfl-credit">
+            <CflMark />
+            <span>
+              A <Link to={CFL_LINKS.home} target="_blank" className="inline-link">Centre for Liberty</Link> project.
+            </span>
           </p>
           {verifiedCount != null && (
             <p className="foot-visitors tabular">
@@ -72,6 +78,7 @@ export function Footer({
             <Link to="/how-it-works">How it works</Link>
             <Link to="/brief">Project Brief</Link>
             <Link to="/changelog">Changelog</Link>
+            <Link to="/get-involved">Get involved</Link>
             <Link to="/back">Support AI Watchdogs India</Link>
           </div>
         </nav>

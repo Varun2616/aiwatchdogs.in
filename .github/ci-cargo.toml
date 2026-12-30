@@ -1,0 +1,16 @@
+# Cargo settings for the CI test jobs only (`cargo --config .github/ci-cargo.toml test ...`).
+#
+# The tests parse about 100 MB of project JSON several times over, which takes many minutes in a
+# fully unoptimized build. Optimizing the dependencies and the two crates that do that parsing
+# removes most of the wait. Debug assertions and integer overflow checks stay on, as in any dev build.
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.aiwatchdogs-core]
+opt-level = 1
+
+[profile.dev.package.aiwatchdogs-projects]
+opt-level = 1

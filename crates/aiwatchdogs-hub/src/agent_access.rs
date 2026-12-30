@@ -290,6 +290,7 @@ pub fn resolve_spa_markdown_path(norm_path: &str) -> Option<String> {
         "changelog" => Some("/changelog.md".to_string()),
         "graveyard" => Some("/graveyard.md".to_string()),
         "releases" => Some("/releases.md".to_string()),
+        "get-involved" => Some("/get-involved.md".to_string()),
         "back" | "sponsors" | "ledger" => Some("/back.md".to_string()),
         _ => {
             if let Some(slug) = p
@@ -1153,6 +1154,33 @@ pub async fn render_contributor_md(
     Ok(out)
 }
 
+/// Markdown twin of `web/src/pages/GetInvolvedPage.tsx`.
+pub fn render_get_involved_md(base_url: &str) -> String {
+    let origin = normalize_base_url(base_url);
+    let mut out = frontmatter(
+        "Get involved — AI Watchdogs India",
+        &format!("{origin}/get-involved"),
+        &format!("{origin}/get-involved.md"),
+        &origin,
+    );
+    out.push_str("# Get involved\n\n");
+    out.push_str(&format!(
+        "- **List an audit**: suggest what the government should be audited on, using [the instructions for AI coding agents]({origin}/enlist.txt).\n"
+    ));
+    out.push_str(&format!(
+        "- **File an RTI**: open a [verified finding]({origin}/findings?view=records&status=verified), generate a draft RTI application, check it and file it yourself.\n"
+    ));
+    out.push_str("- **Report a mistake**: email corrections@aiwatchdogs.in with the finding number and a link to the official document.\n");
+    out.push_str("- **Join the conversation**: [Discord](https://discord.gg/8K33UYGWY4), [Telegram](https://t.me/aiwatchdogsin), [X](https://x.com/aiwatchdogsin) or [Instagram](https://www.instagram.com/aiwatchdogs.in/).\n");
+    out.push_str(
+        "- **Improve the code**: [GitHub](https://github.com/aiwatchdogsindia/aiwatchdogs.in).\n",
+    );
+    out.push_str(&format!(
+        "- **Support the work**: [donate]({origin}/back).\n"
+    ));
+    out
+}
+
 pub fn render_how_it_works_md(base_url: &str) -> String {
     let origin = normalize_base_url(base_url);
     let mut out = frontmatter(
@@ -1550,6 +1578,7 @@ pub async fn render_markdown_for_path(
         "/live.md" => render_live_md(desk, base_url).await?,
         "/leaderboard.md" => render_leaderboard_md(desk, base_url).await?,
         "/how-it-works.md" => render_how_it_works_md(base_url),
+        "/get-involved.md" => render_get_involved_md(base_url),
         "/changelog.md" => render_changelog_md(base_url),
         "/graveyard.md" => render_graveyard_md(desk, base_url).await?,
         "/releases.md" => render_releases_md(desk, base_url).await?,

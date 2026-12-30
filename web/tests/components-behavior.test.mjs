@@ -270,6 +270,8 @@ test('C-L12 (behavioral + rendered): Header matches valid single-segment routes 
   assert.equal(isHeaderNavActive('releases', '/releases/extra'), false);
   assert.equal(isHeaderNavActive('how-it-works', '/how-it-works'), true);
   assert.equal(isHeaderNavActive('how-it-works', '/how-it-works/extra'), false);
+  assert.equal(isHeaderNavActive('get-involved', '/get-involved'), true);
+  assert.equal(isHeaderNavActive('get-involved', '/get-involved/extra'), false);
 
   // Verify real rendered aria-current="page" on a valid route vs multi-segment 404
   const validHtml = renderHtml(

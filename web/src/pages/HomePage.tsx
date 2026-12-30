@@ -3,6 +3,7 @@ import { ReportPreview } from '../components/ReportPreview';
 import { RECORDS_PATH, reports } from '../lib/reports';
 import { useMemo } from 'react';
 import { ChangelogCard } from '../components/ChangelogCard';
+import { CflMark } from '../components/CflMark';
 import { CFL_LINKS } from '../lib/socials';
 import { FINDING_TAGS, getFindingDisplayTag } from '../lib/tags';
 import '../styles/home.css';
@@ -20,22 +21,12 @@ const HOME_CHANGELOG_ITEMS = 6;
 
 // Both layers use the same cached file. The dark theme preserves the original flag colours.
 const PARLIAMENT_ART = {
-  src: '/media/parliament-yellow.webp',
-  srcSet: '/media/parliament-yellow-small.webp 768w, /media/parliament-yellow.webp 1536w',
+  src: '/media/parliament-watchdog.webp',
+  srcSet: '/media/parliament-watchdog-small.webp 768w, /media/parliament-watchdog.webp 1536w',
   sizes: '(max-width: 480px) 100vw, (max-width: 760px) 480px, (min-width: 1608px) 900px, 56vw',
   width: 1536,
   height: 1024,
 };
-
-function Sunburst() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 20 20" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">
-      {Array.from({ length: 6 }, (_, i) => (
-        <path key={i} d="M10 0v20" transform={`rotate(${30 * i} 10 10)`} />
-      ))}
-    </svg>
-  );
-}
 
 // The pipeline in four steps, matching /how-it-works.
 const METHOD_STEPS = [
@@ -107,7 +98,7 @@ export function HomePage({
       <section className="hp-hero" aria-labelledby="hp-hero-title">
         <div className="hp-hero-main">
           <p className="hp-hero-kicker">
-            <Sunburst />
+            <CflMark />
             <Link to={CFL_LINKS.home} target="_blank" className="inline-link">
               A Centre for Liberty project
             </Link>

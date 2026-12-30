@@ -1,4 +1,5 @@
 import { ArrowUpRight, ShieldCheck } from 'lucide-react';
+import { CflMark } from '../components/CflMark';
 import { CFL_LINKS } from '../lib/socials';
 import { Link } from '../router';
 
@@ -7,8 +8,11 @@ export function SupportPage() {
     <div className="container treasury-page">
       <header className="support-hero">
         <div>
-          <p className="kicker">
-            A <Link to={CFL_LINKS.home} target="_blank" className="inline-link">Centre for Liberty</Link> project
+          <p className="kicker cfl-credit">
+            <CflMark />
+            <span>
+              A <Link to={CFL_LINKS.home} target="_blank" className="inline-link">Centre for Liberty</Link> project
+            </span>
           </p>
           <h1 className="page-head-title">Support AI Watchdogs India</h1>
           <Link to={CFL_LINKS.donate} target="_blank" className="btn btn-primary">

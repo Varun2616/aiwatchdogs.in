@@ -15,8 +15,12 @@ const NAV_ITEMS = [
   { to: '/projects', label: 'Projects', key: 'projects' },
   { to: '/releases', label: 'New releases', key: 'releases' },
   { to: '/how-it-works', label: 'How it works', key: 'how-it-works' },
+  { to: '/get-involved', label: 'Get involved', key: 'get-involved' },
   { to: '/back', label: 'Support', key: 'support' },
 ] as const;
+
+/** Support is a button at the end of the bar, so the text menu leaves it out. */
+const BAR_LINKS = NAV_ITEMS.filter((item) => item.key !== 'support');
 
 const SINGLE_SEGMENT_PROJECT_RE = /^\/(?:projects|missions)\/[^/\\]+$/;
 const SINGLE_SEGMENT_FINDING_RE = /^\/findings\/[^/\\]+$/;
@@ -38,6 +42,7 @@ export function isHeaderNavActive(key: string, pathname: string): boolean {
   }
   if (key === 'releases') return cleanPath === '/releases';
   if (key === 'how-it-works') return cleanPath === '/how-it-works';
+  if (key === 'get-involved') return cleanPath === '/get-involved';
   if (key === 'support') return cleanPath === '/back';
   return false;
 }
@@ -76,6 +81,7 @@ export function Header() {
 
   const isActive = (item: (typeof NAV_ITEMS)[number]) => isHeaderNavActive(item.key, pathname);
   const cleanPath = pathname.replace(/\/+$/, '') || '/';
+  const supportActive = isHeaderNavActive('support', pathname);
   const briefActive = cleanPath === '/brief';
   const graveyardActive = cleanPath === '/graveyard';
   const changelogActive = cleanPath === '/changelog';
@@ -91,7 +97,7 @@ export function Header() {
         </Link>
 
         <nav className="masthead-nav" aria-label="Primary navigation">
-          {NAV_ITEMS.map((item) => {
+          {BAR_LINKS.map((item) => {
             const active = isActive(item);
             return (
               <Link
@@ -109,6 +115,14 @@ export function Header() {
         <div className="masthead-tools">
           <ThemeToggle />
           <AgentModeToggle variant="header" />
+          <Link
+            to="/back"
+            aria-current={supportActive ? 'page' : undefined}
+            className={`masthead-support ${supportActive ? 'active' : ''}`}
+            onClick={closeMobile}
+          >
+            Support
+          </Link>
           <button
             type="button"
             className="mobile-menu-btn"

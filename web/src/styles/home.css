@@ -69,10 +69,6 @@
   letter-spacing: 0.115em;
 }
 
-.hp-hero-kicker svg {
-  color: var(--signal);
-}
-
 .hp-hero-kicker .inline-link {
   font-size: inherit;
 }
@@ -504,11 +500,6 @@
   .hp-hero-kicker {
     font-size: 0.6875rem;
     margin-bottom: 15px;
-  }
-
-  .hp-hero-kicker svg {
-    width: 17px;
-    height: 17px;
   }
 
   .hp-hero-title {

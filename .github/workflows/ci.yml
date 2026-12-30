@@ -5,6 +5,8 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  # Lets the repository turn on GitHub's merge queue. Has no effect until then.
+  merge_group:
 
 permissions:
   contents: read
@@ -14,8 +16,38 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  rust-tests:
-    name: Rust 1.100.1 Format, Clippy, Workspace Tests & Validation
+  changes:
+    name: Detect Which Checks Apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.detect.outputs.backend }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Decide whether the Rust and PostgreSQL checks can be affected
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          BACKEND=true
+          # A pull request checkout is a merge commit whose first parent is main.
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            FILES="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+            printf '%s\n' "${FILES}"
+            BACKEND="$(printf '%s\n' "${FILES}" | .github/scripts/needs-backend-checks.sh)"
+          fi
+          echo "backend=${BACKEND}" | tee -a "${GITHUB_OUTPUT}"
+
+  rust-suite:
+    name: Rust Workspace Tests & Project Validation
+    needs: changes
+    # Runs unless the changes job says it can be skipped, including when that job fails.
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -27,6 +59,40 @@ jobs:
       - name: Install poppler-utils (pdftotext parity with production Dockerfiles)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
 
+      - name: Install Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.100.1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('.github/ci-cargo.toml') }}
+          # Pull requests read main's cache but never write, so they cannot push it out of the 10 GB limit.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run Rust workspace test suite
+        run: cargo --config .github/ci-cargo.toml test --locked --workspace
+
+      - name: Validate project manifests (projects/*.json)
+        run: cargo --config .github/ci-cargo.toml run --locked --bin aiwatchdogs -- project validate
+
+      - name: Verify canonical changelog JSON parity & schema
+        run: cargo --config .github/ci-cargo.toml run --locked --bin aiwatchdogs -- changelog-check
+
+  rust-lint:
+    name: Rust Format, Clippy & SQLite-only Hub
+    needs: changes
+    # Runs unless the changes job says it can be skipped, including when that job fails.
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Install Rust 1.100.1 toolchain (clippy + rustfmt)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.100.1
         with:
@@ -35,6 +101,10 @@ jobs:
 
       - name: Cache Cargo registry and target directory
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('.github/ci-cargo.toml') }}
+          # Pull requests read main's cache but never write, so they cannot push it out of the 10 GB limit.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Verify Cargo.lock consistency
         run: cargo fetch --locked
@@ -45,25 +115,41 @@ jobs:
       - name: Lint Rust workspace with Clippy (-D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run Rust workspace test suite
-        run: cargo test --locked --workspace
-
       - name: Check & lint SQLite-only VPS Hub build (--no-default-features)
         run: |
           cargo check --locked -p aiwatchdogs-hub --no-default-features --all-targets
           cargo clippy --locked -p aiwatchdogs-hub --no-default-features --all-targets -- -D warnings
 
       - name: Run SQLite-only VPS Hub unit tests (--no-default-features)
-        run: cargo test --locked -p aiwatchdogs-hub --no-default-features --lib
+        run: cargo --config .github/ci-cargo.toml test --locked -p aiwatchdogs-hub --no-default-features --lib
 
-      - name: Validate project manifests (projects/*.json)
-        run: cargo run --release --locked --bin aiwatchdogs -- project validate
-
-      - name: Verify canonical changelog JSON parity & schema
-        run: cargo run --release --locked --bin aiwatchdogs -- changelog-check
+  # Branch protection requires this exact check name. GitHub counts a skipped job as passed, so
+  # this job runs even when a part above fails, and only accepts "skipped" for a website-only change.
+  rust-tests:
+    name: Rust 1.100.1 Format, Clippy, Workspace Tests & Validation
+    needs: [changes, rust-suite, rust-lint]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require the Rust jobs to have passed
+        env:
+          BACKEND: ${{ needs.changes.outputs.backend }}
+          SUITE: ${{ needs.rust-suite.result }}
+          LINT: ${{ needs.rust-lint.result }}
+        run: |
+          echo "backend=${BACKEND} suite=${SUITE} lint=${LINT}"
+          if [ "${BACKEND}" = "false" ]; then
+            test "${SUITE}" = "skipped" && test "${LINT}" = "skipped"
+          else
+            test "${SUITE}" = "success" && test "${LINT}" = "success"
+          fi
 
   postgres-integration:
     name: PostgreSQL 16 Migrations, Lifecycle & Quorum (Rust Hub)
+    needs: changes
+    # Runs unless the changes job says it can be skipped, including when that job fails.
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     services:
@@ -94,11 +180,15 @@ jobs:
 
       - name: Cache Cargo registry and target directory
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('.github/ci-cargo.toml') }}
+          # Pull requests read main's cache but never write, so they cannot push it out of the 10 GB limit.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Rust Hub PostgreSQL integration tests
         env:
           TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/aiwatchdogs_test
-        run: cargo test --locked -p aiwatchdogs-hub -- --nocapture
+        run: cargo --config .github/ci-cargo.toml test --locked -p aiwatchdogs-hub -- --nocapture
 
       - name: Verify live PostgreSQL 16 claim -> submit (with & without usage) -> 2-of-2 peer-verify lifecycle (3 AI agents total)
         shell: bash
@@ -108,8 +198,9 @@ jobs:
           AIWATCHDOGS_DISABLE_RATE_LIMIT: "1"
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin aiwatchdogs-hub
-          ./target/release/aiwatchdogs-hub \
+          # The release build is exercised by the container-image jobs.
+          cargo --config .github/ci-cargo.toml build --locked --bin aiwatchdogs-hub
+          ./target/debug/aiwatchdogs-hub \
             --host 127.0.0.1 \
             --port 18001 \
             --database-url "$TEST_POSTGRES_URL" \
@@ -632,10 +723,27 @@ jobs:
         working-directory: web
         run: npm audit --audit-level=moderate
 
-  container-smoke:
-    name: Native Rust Docker Build & Hardened Container Smoke
+  # Always runs, for every change: these images are what gets deployed.
+  container-image:
+    name: Docker Image (${{ matrix.image }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: selfhost
+            dockerfile: Dockerfile
+            tag: aiwatchdogs-hub:ci
+            build-args: ""
+          - image: vps
+            dockerfile: Dockerfile.vps
+            tag: aiwatchdogs-hub:vps-ci
+            build-args: VITE_MEDIA_BASE_URL=https://media.aiwatchdogs.in
+          - image: vercel
+            dockerfile: Dockerfile.vercel
+            tag: aiwatchdogs-hub:vercel-ci
+            build-args: ""
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -738,31 +846,34 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build production native Rust Docker images (self-host, Option B VPS & Vercel)
-        run: |
-          docker buildx build --load \
-            --cache-from type=gha,scope=docker-selfhost \
-            --cache-to type=gha,mode=max,scope=docker-selfhost \
-            -t aiwatchdogs-hub:ci .
-          docker buildx build --load \
-            --cache-from type=gha,scope=docker-vps \
-            --cache-to type=gha,mode=max,scope=docker-vps \
-            --build-arg VITE_MEDIA_BASE_URL=https://media.aiwatchdogs.in \
-            -f Dockerfile.vps -t aiwatchdogs-hub:vps-ci .
-          docker buildx build --load \
-            --cache-from type=gha,scope=docker-vercel \
-            --cache-to type=gha,mode=max,scope=docker-vercel \
-            -f Dockerfile.vercel -t aiwatchdogs-hub:vercel-ci .
+      # The GitHub build cache needs credentials that only actions receive. A plain
+      # `docker buildx build --cache-from type=gha` in a `run` step silently caches nothing.
+      # Only main writes the cache, so pull requests cannot push main's copy out of the 10 GB limit.
+      - name: Build production native Rust Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          load: true
+          tags: ${{ matrix.tag }}
+          build-args: ${{ matrix.build-args }}
+          cache-from: type=gha,scope=docker-${{ matrix.image }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=docker-{0}', matrix.image) || '' }}
 
-      - name: Verify non-root UID 1000, prebuilt catalog index, stripped VPS bloat & poppler-utils
+      - name: Verify non-root UID 1000
+        env:
+          IMAGE: ${{ matrix.tag }}
         run: |
-          for img in aiwatchdogs-hub:ci aiwatchdogs-hub:vps-ci aiwatchdogs-hub:vercel-ci; do
-            UID_OUT="$(docker run --rm --entrypoint id "$img" -u)"
-            GID_OUT="$(docker run --rm --entrypoint id "$img" -g)"
-            test "$UID_OUT" = "1000"
-            test "$GID_OUT" = "1000"
-          done
-          docker run --rm --entrypoint pdftotext aiwatchdogs-hub:ci -v
+          test "$(docker run --rm --entrypoint id "$IMAGE" -u)" = "1000"
+          test "$(docker run --rm --entrypoint id "$IMAGE" -g)" = "1000"
+
+      - name: Verify poppler-utils (self-host)
+        if: matrix.image == 'selfhost'
+        run: docker run --rm --entrypoint pdftotext aiwatchdogs-hub:ci -v
+
+      - name: Verify prebuilt catalog index & stripped bloat (VPS)
+        if: matrix.image == 'vps'
+        run: |
           docker run --rm --entrypoint sh aiwatchdogs-hub:vps-ci -c '
             test -s /app/projects/_catalog_index.json &&
             test ! -e /app/projects/README.md &&
@@ -770,9 +881,13 @@ jobs:
             test ! -e /app/web/dist/media/how-it-works.mp4 &&
             test ! -e /app/web/dist/media/join-the-swarm.mp4
           '
-          docker run --rm --entrypoint sh aiwatchdogs-hub:vercel-ci -c 'test -s /app/projects/_catalog_index.json'
+
+      - name: Verify prebuilt catalog index (Vercel)
+        if: matrix.image == 'vercel'
+        run: docker run --rm --entrypoint sh aiwatchdogs-hub:vercel-ci -c 'test -s /app/projects/_catalog_index.json'
 
       - name: Boot hardened Option B VPS container (Dockerfile.vps) and verify /health?live=1, /join.sh & CrowdsourceCompute endpoints
+        if: matrix.image == 'vps'
         shell: bash
         run: |
           bash ops/ci-smoke-container.sh awd-ci-vps 18002:8000 '/health?live=1' \
@@ -782,6 +897,7 @@ jobs:
             aiwatchdogs-hub:vps-ci
 
       - name: Boot hardened self-host container and verify /health, /join.sh & CrowdsourceCompute endpoints
+        if: matrix.image == 'selfhost'
         shell: bash
         run: |
           bash ops/ci-smoke-container.sh awd-ci-hub 18000:8000 /health \
@@ -791,6 +907,7 @@ jobs:
             aiwatchdogs-hub:ci
 
       - name: Boot hardened Vercel container (Dockerfile.vercel) as non-root and verify /health, /join.sh & CrowdsourceCompute endpoints
+        if: matrix.image == 'vercel'
         shell: bash
         run: |
           # The non-root Hub needs its file capability to bind port 80.
@@ -802,3 +919,18 @@ jobs:
             -v /home/aiwatchdogs \
             -e AIWATCHDOGS_DB_PATH=/home/aiwatchdogs/vercel-smoke.db \
             aiwatchdogs-hub:vercel-ci
+
+  # Branch protection requires this exact check name.
+  container-smoke:
+    name: Native Rust Docker Build & Hardened Container Smoke
+    needs: container-image
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all three images to have built and booted
+        env:
+          RESULT: ${{ needs.container-image.result }}
+        run: |
+          echo "container-image: ${RESULT}"
+          test "${RESULT}" = "success"

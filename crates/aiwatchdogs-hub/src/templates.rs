@@ -994,6 +994,7 @@ pub fn render_sitemap_xml(
         "/changelog",
         "/graveyard",
         "/releases",
+        "/get-involved",
         "/back",
         "/llms.txt",
         "/index.md",

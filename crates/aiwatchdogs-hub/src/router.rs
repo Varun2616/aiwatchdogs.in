@@ -7,10 +7,10 @@ use crate::agent_access::{
     handle_mcp_post_value, is_mcp_http_enabled, markdown_response,
     markdown_response_with_cdn_policy, mcp_parse_error_response, prefers_markdown,
     query_requests_markdown, render_back_md, render_brief_md_cached, render_changelog_md,
-    render_contributor_md, render_finding_detail_md, render_findings_md, render_graveyard_md,
-    render_how_it_works_md, render_index_md_cached, render_leaderboard_md, render_live_md_cached,
-    render_markdown_for_path_cached, render_mcp_discovery, render_mcp_markdown,
-    render_project_detail_md, render_projects_md_cached, render_releases_md,
+    render_contributor_md, render_finding_detail_md, render_findings_md, render_get_involved_md,
+    render_graveyard_md, render_how_it_works_md, render_index_md_cached, render_leaderboard_md,
+    render_live_md_cached, render_markdown_for_path_cached, render_mcp_discovery,
+    render_mcp_markdown, render_project_detail_md, render_projects_md_cached, render_releases_md,
     resolve_spa_markdown_path, MCP_MAX_BATCH_SIZE,
 };
 use crate::cache::{
@@ -3984,6 +3984,15 @@ async fn md_leaderboard(
     Ok(markdown_response(md, "/leaderboard.md"))
 }
 
+async fn md_get_involved(
+    State(state): State<HubState>,
+    OptPeerAddr(peer): OptPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let base = state.resolve_public_url_with_peer(&headers, peer);
+    markdown_response(render_get_involved_md(&base), "/get-involved.md")
+}
+
 async fn md_how_it_works(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
@@ -4692,6 +4701,7 @@ fn is_known_spa_route(norm_path: &str) -> bool {
             | "how-it-works"
             | "ledger"
             | "sponsors"
+            | "get-involved"
             | "back"
     ) {
         return true;
@@ -5496,6 +5506,7 @@ pub fn build_router(state: HubState) -> Router {
         .route("/changelog.md", get(md_changelog))
         .route("/graveyard.md", get(md_graveyard))
         .route("/releases.md", get(md_releases))
+        .route("/get-involved.md", get(md_get_involved))
         .route("/back.md", get(md_back))
         .route("/sponsors.md", get(md_back))
         .route("/ledger.md", get(md_back))

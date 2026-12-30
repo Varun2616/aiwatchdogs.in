@@ -261,6 +261,23 @@
   line-height: 1.5;
 }
 
+/* Get involved: each section is a sentence or two and where to go next. */
+.involved-page .how-section > p {
+  margin: 0;
+  max-width: 62ch;
+  color: var(--ink-2);
+  font-size: var(--t-body);
+  line-height: 1.55;
+}
+
+.involved-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-top: 18px;
+}
+
 .support-independence {
   margin-top: 24px;
 }
@@ -671,6 +688,11 @@ a.pulse-entity:hover {
     flex-direction: column;
     gap: 20px;
     text-align: center;
+  }
+
+  .support-hero .cfl-credit {
+    justify-content: center;
+    flex-wrap: wrap;
   }
 
   .support-reference {

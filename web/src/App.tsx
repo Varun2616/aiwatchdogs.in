@@ -40,6 +40,9 @@ const ContributorsPage = lazy(() =>
 const HowItWorksPage = lazy(() =>
   import('./pages/HowItWorksPage').then((m) => ({ default: m.HowItWorksPage })),
 );
+const GetInvolvedPage = lazy(() =>
+  import('./pages/GetInvolvedPage').then((m) => ({ default: m.GetInvolvedPage })),
+);
 const SupportPage = lazy(() =>
   import('./pages/SupportPage').then((m) => ({ default: m.SupportPage })),
 );
@@ -110,6 +113,7 @@ export function resolveRouteTitle(
   if (cleanPath === '/releases') return `Releases — ${siteSuffix}`;
   if (cleanPath === '/changelog') return `Changelog — ${siteSuffix}`;
   if (cleanPath === '/how-it-works') return `How It Works — ${siteSuffix}`;
+  if (cleanPath === '/get-involved') return `Get involved — ${siteSuffix}`;
   if (cleanPath === '/back') return `Support ${siteSuffix}`;
   return `Page Not Found — ${siteSuffix}`;
 }
@@ -163,6 +167,9 @@ export function resolveRouteDescription(
   }
   if (cleanPath === '/how-it-works') {
     return 'How AI Watchdogs India audits public government data using deterministic Rust rule engines, SHA-256 verification, and 3-agent cross-model & cross-harness verification.';
+  }
+  if (cleanPath === '/get-involved') {
+    return 'List an audit, file an RTI from a verified finding, report a mistake or support AI Watchdogs India.';
   }
   if (cleanPath === '/back') {
     return 'Support AI Watchdogs India by donating to the Centre for Liberty.';
@@ -549,6 +556,14 @@ function AppShell() {
       return (
         <Suspense fallback={<PageFallback />}>
           <HowItWorksPage />
+        </Suspense>
+      );
+    }
+
+    if (cleanPath === '/get-involved') {
+      return (
+        <Suspense fallback={<PageFallback />}>
+          <GetInvolvedPage />
         </Suspense>
       );
     }
