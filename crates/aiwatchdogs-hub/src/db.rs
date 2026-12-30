@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 48;
+pub const LATEST_SCHEMA_VERSION: i64 = 49;
 pub const PG_SCHEMA_ADVISORY_LOCK_KEY: i64 = 84_729_104;
 pub const PG_PROJECT_SYNC_ADVISORY_LOCK_KEY: i64 = 84_729_106;
 pub const PG_RELEASE_SCAN_ADVISORY_LOCK_KEY: i64 = 84_729_107;
@@ -1087,13 +1087,16 @@ impl Database {
                         apply_v48_null_instance_index_and_agent_cleanup_migration(&mut tx, &now_up)
                             .await?;
                     }
+                    if current_ver < 49 {
+                        apply_v49_quarantine_robots_blocked_readings(&mut tx, &now_up).await?;
+                    }
                     tx.execute(
                         "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
                          VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
                         &[
                             DbValue::Int(LATEST_SCHEMA_VERSION),
-                            DbValue::from("v48_null_instance_claim_index_and_agent_cleanup"),
-                            DbValue::from("rust-schema-v48"),
+                            DbValue::from("v49_quarantine_robots_blocked_readings"),
+                            DbValue::from("rust-schema-v49"),
                             DbValue::from(utc_now_iso()),
                         ],
                     )
@@ -1411,14 +1414,27 @@ impl Database {
             let now_v48 = utc_now_iso();
             apply_v48_null_instance_index_and_agent_cleanup_migration(&mut tx, &now_v48).await?;
         }
+        // v49 migration (issue #469): stop offering readings whose host fails the robots.txt check.
+        let already_v49 = tx
+            .query_opt(
+                "SELECT 1 AS ok FROM schema_migrations WHERE version >= 49 LIMIT 1",
+                &[],
+            )
+            .await?
+            .is_some();
+        if !already_v49 {
+            schema_mutated = true;
+            let now_v49 = utc_now_iso();
+            apply_v49_quarantine_robots_blocked_readings(&mut tx, &now_v49).await?;
+        }
         // 4. Record schema version idempotently
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT(version) DO NOTHING",
             &[
                 DbValue::Int(LATEST_SCHEMA_VERSION),
-                DbValue::from("v48_null_instance_claim_index_and_agent_cleanup"),
-                DbValue::from("rust-schema-v48"),
+                DbValue::from("v49_quarantine_robots_blocked_readings"),
+                DbValue::from("rust-schema-v49"),
                 DbValue::from(utc_now_iso()),
             ],
         )
@@ -3205,6 +3221,71 @@ async fn apply_v48_null_instance_index_and_agent_cleanup_migration(
     Ok(())
 }
 
+/// Why the connector's fail-closed robots.txt check refuses `raw_url`, for official hosts known to
+/// answer `/robots.txt` with something other than directives (issue #469). `static.pib.gov.in` is a
+/// separate host and is not affected.
+fn robots_blocked_reason(raw_url: &str) -> Option<&'static str> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    match host.as_str() {
+        "pib.gov.in" | "www.pib.gov.in" => {
+            Some("robots.txt on www.pib.gov.in returns an HTML page instead of directives")
+        }
+        "ncsk.nic.in" | "www.ncsk.nic.in" => {
+            Some("robots.txt on ncsk.nic.in returns HTTP 403 (reported in issue #469)")
+        }
+        _ => None,
+    }
+}
+
+/// Schema v49 migration (issue #469): reversibly quarantine queued R1 readings that have already
+/// failed repeatedly on a host whose robots.txt response makes the connector fail closed, so
+/// contributors stop retrying them. The robots.txt check itself is unchanged.
+async fn apply_v49_quarantine_robots_blocked_readings(
+    tx: &mut DbTx<'_>,
+    now: &str,
+) -> Result<(), DbError> {
+    let rows = tx
+        .query_all(
+            "SELECT id, payload_json FROM tasks WHERE status = 'queued' \
+             AND methodology_code = 'R1' AND task_type != 'peer_verify' AND attempt_count >= 5",
+            &[],
+        )
+        .await?;
+    for row in rows {
+        let payload = loads_json(
+            row.get_opt_str("payload_json").as_deref(),
+            serde_json::json!({}),
+        );
+        let Some(reason) = [
+            "/retrieval_url",
+            "/source_url",
+            "/context/reading/source_url",
+        ]
+        .iter()
+        .find_map(|ptr| payload.pointer(ptr).and_then(Value::as_str))
+        .and_then(robots_blocked_reason) else {
+            continue;
+        };
+        let note =
+            format!("[v49-hygiene: reversibly quarantined pending manual review ({reason})]");
+        tx.execute(
+            "UPDATE tasks SET status = 'quarantined', last_release_note = ?, updated_at = ? \
+             WHERE id = ? AND status = 'queued'",
+            &[
+                DbValue::from(note.as_str()),
+                DbValue::from(now),
+                DbValue::from(row.get_str("id").as_str()),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn get_table_columns(tx: &mut DbTx<'_>, table: &str) -> Result<HashSet<String>, DbError> {
     if tx.is_postgres() {
         let rows = tx
@@ -3659,7 +3740,7 @@ mod tests {
             .await
             .expect("upgrade v32 -> v33");
         assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, 48);
+        const { assert!(LATEST_SCHEMA_VERSION >= 48) };
 
         // Verify agent_instances table exists and accepts inserts linked to pre-existing agent.
         let mut tx = db.tx().await.expect("tx");
@@ -4848,8 +4929,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v49_quarantines_only_repeatedly_failed_readings_on_robots_blocked_hosts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("v49.db");
+        drop(
+            Database::open(Some(&db_path), None, false, false)
+                .await
+                .expect("init db"),
+        );
+        let cases = [
+            (
+                "t-pib",
+                "https://www.pib.gov.in/PressReleasePage.aspx?PRID=1",
+                22,
+                "quarantined",
+            ),
+            (
+                "t-ncsk",
+                "https://ncsk.nic.in/report.pdf",
+                23,
+                "quarantined",
+            ),
+            (
+                "t-pib-new",
+                "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2",
+                0,
+                "queued",
+            ),
+            (
+                "t-pib-static",
+                "https://static.pib.gov.in/doc.pdf",
+                22,
+                "queued",
+            ),
+            (
+                "t-msje",
+                "https://socialjustice.gov.in/report.pdf",
+                27,
+                "queued",
+            ),
+        ];
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 49;
+                 INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, created_at)
+                   VALUES ('m-49', 'm-49', 'M49', 'd', 'scheme', 'S1', 'Union', 'MSJE', '2026-12-01T00:00:00Z');
+                 INSERT INTO schema_migrations (version, name, checksum, applied_at)
+                   VALUES (48, 'v48', 'v48', '2026-12-01T00:00:00Z') ON CONFLICT(version) DO NOTHING;",
+            )
+            .expect("simulate v48 db");
+            for (id, url, attempts, _) in &cases {
+                conn.execute(
+                    "INSERT INTO tasks (id, mission_id, mission_slug, methodology_code, task_type, title, instructions, status, attempt_count, payload_json, created_at, updated_at) \
+                     VALUES (?1, 'm-49', 'm-49', 'R1', 'ingest_parse', 'Read', 'i', 'queued', ?2, ?3, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                    rusqlite::params![
+                        id,
+                        attempts,
+                        serde_json::json!({"retrieval_url": url}).to_string()
+                    ],
+                )
+                .expect("insert task");
+            }
+        }
+        let db = Database::open(Some(&db_path), None, false, false)
+            .await
+            .expect("v48 -> v49 upgrade");
+        assert_eq!(db.schema_version().await, LATEST_SCHEMA_VERSION);
+        let read = db.read().await;
+        for (id, _, _, expected) in &cases {
+            let row = read
+                .query_opt(
+                    "SELECT status FROM tasks WHERE id = ?",
+                    &[DbValue::from(*id)],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.get_str("status"), *expected, "{id}");
+        }
+    }
+
+    #[tokio::test]
     async fn hub45_null_instance_unique_index_drops_redundant_agent_index_and_bumps_generation() {
-        assert_eq!(LATEST_SCHEMA_VERSION, 48);
+        const { assert!(LATEST_SCHEMA_VERSION >= 48) };
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("hub45_v47.db");
         {

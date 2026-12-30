@@ -3424,9 +3424,15 @@ pub fn run_p7(records: &[Record], ctx: &Context) -> Result<EngineOutput, EngineE
         "repeat_winner_concentration" => format!(
             "Procurement Pattern Lead: Repeat-Winner Concentration ({winner_total_wins} awards) — {safe_authority}"
         ),
-        _ => format!(
-            "Procurement Pattern Lead: Short Bid Window / Process Gap — {safe_authority}"
+        // `short_window_or_process_gap` also covers repeat winners whose bid count is unrecorded,
+        // so the title may only claim a short window when that rule actually fired.
+        _ if triggered_rules.contains(&"P7-SHORT-BID-WINDOW") => {
+            format!("Procurement Pattern Lead: Short Bid Window — {safe_authority}")
+        }
+        _ if triggered_rules.contains(&"P7-UNRECORDED-BID-COUNT-REPEAT-WINNER") => format!(
+            "Procurement Pattern Lead: Repeat Winner, Bid Count Not Recorded ({winner_total_wins} awards) — {safe_authority}"
         ),
+        _ => format!("Procurement Pattern Lead: Process Gap — {safe_authority}"),
     };
 
     let mut share_bits: Vec<String> = Vec::new();
@@ -5733,6 +5739,46 @@ mod tests {
             out_sib.engine_meta["reason"],
             json!("non_finite_award_total")
         );
+    }
+
+    /// Issue #468: a process-gap title claims a short bid window only when one was recorded.
+    #[test]
+    fn process_gap_title_names_only_the_rule_that_fired() {
+        let award = |i: usize, window: Option<i64>| {
+            let mut row = rec(json!({
+                "tender_id": format!("T-GAP-{i}"),
+                "buyer_name": "PWD",
+                "vendor_name": "Alpha Infra",
+                "procurement_method": "open",
+                "award_value_inr": 20_000_000.0
+            }));
+            if let Some(days) = window {
+                row.insert("bid_window_days".into(), json!(days));
+            }
+            row
+        };
+        let title_for = |window: Option<i64>| {
+            let rows: Vec<Record> = (1..=3).map(|i| award(i, window)).collect();
+            let ctx = base_ctx(json!({
+                "case_key": "gap-title",
+                "audit_mode": "both",
+                "record_selector": {"match_field": "tender_id", "match_value": "T-GAP-1"}
+            }));
+            let out = run_p7(&rows, &ctx).expect("p7 process gap");
+            assert_eq!(out.leads.len(), 1);
+            assert_eq!(out.leads[0].rule_triggered, "P7-PROCESS-GAP");
+            out.leads[0].title.clone()
+        };
+
+        let unrecorded = title_for(None);
+        assert!(!unrecorded.contains("Short Bid Window"), "{unrecorded}");
+        assert!(
+            unrecorded.contains("Repeat Winner, Bid Count Not Recorded (3 awards)"),
+            "{unrecorded}"
+        );
+
+        let short = title_for(Some(3));
+        assert!(short.contains("Short Bid Window —"), "{short}");
     }
 
     #[test]

@@ -2136,6 +2136,32 @@ fn row_values_agree(
     }
 }
 
+/// True when both readers' own quotes print `value`, so a column only one reader named differs in
+/// field name, not in evidence (issue #467).
+fn figure_in_both_quotes(row1: &Map<String, Value>, row2: &Map<String, Value>, value: f64) -> bool {
+    [row1, row2].iter().all(|row| {
+        row.get("verbatim_quote")
+            .and_then(Value::as_str)
+            .is_some_and(|quote| {
+                extract_numeric_token_spans(quote)
+                    .iter()
+                    .any(|&(_, _, printed)| printed == value)
+            })
+    })
+}
+
+/// Text columns that qualify a row's figures (outcome, unit or year), so one reader omitting them
+/// is a real disagreement.
+fn changes_row_meaning(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "status", "recover", "verdict", "unit", "currency", "year", "scale",
+    ]
+    .iter()
+    .any(|part| key.contains(part))
+        || key.split('_').any(|part| part == "fy")
+}
+
 /// Compare two independent AI models' extractions for a Stage 2 R1 task.
 pub fn verify_generalized_reading_agreement(
     r1: &Value,
@@ -2915,8 +2941,12 @@ pub fn verify_generalized_reading_agreement(
                         ));
                     }
                 }
-                _ => {
-                    if is_required_schema_field(&nk) {
+                (one, other) => {
+                    let renamed_only = !has_explicit_schema
+                        && one
+                            .or(other)
+                            .is_some_and(|&v| figure_in_both_quotes(row1, row2, v));
+                    if is_required_schema_field(&nk) && !renamed_only {
                         row_ok = false;
                         row_field_mismatches.push(format!(
                             "row '{lbl_preview}' missing numeric field '{nk}' on one reader"
@@ -2946,7 +2976,13 @@ pub fn verify_generalized_reading_agreement(
             }
             let req_key = is_required_schema_field(sk);
             if is_blank_or_null_val(v1) != is_blank_or_null_val(v2) {
-                if req_key {
+                // Without a declared schema, a descriptive column only one reader added is
+                // dropped. Columns that change what a shared figure means still fail the row.
+                let extra_description = !has_explicit_schema
+                    && clean_type != "union_budget_sbe"
+                    && v1.or(v2).is_some_and(Value::is_string)
+                    && !changes_row_meaning(sk);
+                if req_key && !extra_description {
                     row_ok = false;
                     row_field_mismatches.push(format!(
                         "row '{lbl_preview}'.{sk} present on only one reader"
@@ -7466,6 +7502,70 @@ mod tests {
         let null =
             json!({"rows":[{"label":"District A","district":"A","count":null,"unrelated":14}]});
         assert!(!verify_generalized_reading_agreement(&null, &null, &ctx).accepted);
+    }
+
+    /// Issue #467: with no declared schema, readers who name the same printed figure differently
+    /// agree; figures, outcomes and units that differ still fail.
+    #[test]
+    fn schemaless_readings_agree_despite_different_field_names() {
+        let quote = "762 Senior Citizen Homes and 17 Mobile Medicare Units";
+        let read = |fields: Value, quote: &str| {
+            let mut row =
+                json!({"page": 2, "label": "AVYAY homes supported", "verbatim_quote": quote});
+            row.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            json!({"rows": [row]})
+        };
+        let first = read(
+            json!({"senior_citizen_homes": 762, "scope": "India"}),
+            quote,
+        );
+        let renamed = read(json!({"value": 762, "medicare_units": 17}), quote);
+        let ok = verify_generalized_reading_agreement(&first, &renamed, &json!({}));
+        assert!(ok.accepted, "{:?}", ok.errors);
+        // Columns only one reader named never reach the cross-check.
+        for rows in ["corroborated_rows", "corroborated_rows_r2"] {
+            let row = ok.sanitized[rows][0].as_object().unwrap();
+            assert!(row.contains_key("verbatim_quote"));
+            for key in ["senior_citizen_homes", "value", "medicare_units", "scope"] {
+                assert!(!row.contains_key(key), "{rows} kept {key}");
+            }
+        }
+
+        for (bad, why) in [
+            (
+                read(json!({"value": 999}), quote),
+                "figure not in the quotes",
+            ),
+            (
+                read(
+                    json!({"value": 726}),
+                    "726 Senior Citizen Homes and 17 Mobile Medicare Units",
+                ),
+                "quotes print different figures",
+            ),
+            (
+                read(json!({"senior_citizen_homes": 726}), quote),
+                "same field, different figure",
+            ),
+            (read(json!({"unit": "crore"}), quote), "one-sided unit"),
+            (
+                read(json!({"status": "unrecovered"}), quote),
+                "one-sided outcome",
+            ),
+            (
+                read(json!({"financial_year": "2025-26"}), quote),
+                "one-sided year",
+            ),
+        ] {
+            assert!(
+                !verify_generalized_reading_agreement(&first, &bad, &json!({})).accepted,
+                "{why}"
+            );
+        }
+        let schema = json!({"numeric_fields": ["senior_citizen_homes"]});
+        assert!(!verify_generalized_reading_agreement(&first, &renamed, &schema).accepted);
     }
 
     #[test]
