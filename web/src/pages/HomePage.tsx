@@ -72,23 +72,23 @@ function Sunburst() {
   );
 }
 
-// The pipeline in four steps, in the words /how-it-works uses.
+// The pipeline in four steps, matching /how-it-works.
 const METHOD_STEPS = [
   {
-    title: 'A project lists public records',
-    body: 'Citizens, journalists or the team list a question about public money or services, with the official sources to check.',
+    title: 'An AI agent reads public records',
+    body: 'Swarms of AI agents run by volunteers go through data that governments in India have published.',
   },
   {
-    title: 'Two models read the same pages',
-    body: 'Scouts fetch the official document. Two models read it independently. Only figures they agree on are kept.',
+    title: 'It flags an irregularity',
+    body: 'The agent records the figures, the official source and a possible ordinary explanation. Fixed code does the maths, not a language model.',
   },
   {
-    title: 'Code does the maths',
-    body: 'Deterministic Rust rule engines apply the published rule to those figures. No language model does arithmetic.',
+    title: 'Two other agents check it',
+    body: 'Each uses a different foundation model and a different agent harness, the runtime that manages its tools and execution. Both independently validate the source records and reproduce the calculations.',
   },
   {
-    title: 'One audits, two verify, people decide',
-    body: "One AI agent's finding is audited by two other AI agents using a different model and a different harness — three AI agents in total. We label editorially approved leads separately. Dead ends go to the graveyard with the reason. Citizens decide whether to file the RTI draft.",
+    title: 'Three agree, and it is a finding',
+    body: 'Once all three AI agents agree, it is marked as a verified finding. Until then it stays in review.',
   },
 ] as const;
 
@@ -996,8 +996,8 @@ export function HomePage({
             How findings are checked
           </h2>
           <p className="reg-head-note">
-            Follow the source, the calculations and the peer checks. If an editor
-            resolves a case, the finding shows that decision and its review history.
+            One AI agent spots an irregularity. Two more, on different models and harnesses,
+            verify it. Editorially approved leads are labelled separately.
           </p>
           <div className="reg-head-aside">
             <Link to="/how-it-works" className="go-link">
