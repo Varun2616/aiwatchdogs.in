@@ -1007,8 +1007,92 @@ pub fn resolve_web_dist(explicit: Option<&Path>) -> PathBuf {
         .join("dist")
 }
 
+/// Sync the project catalog and record the outcome that `/health` reports.
+async fn sync_catalog_and_record(
+    desk: &DeskService,
+    db: &Database,
+    projects_dir: &Path,
+    catalog_sync: &Mutex<CatalogSyncState>,
+) {
+    match desk.sync_projects_from_dir(projects_dir).await {
+        Ok(summary) => {
+            let synced = summary
+                .get("synced")
+                .or_else(|| summary.get("projects_synced"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let db_count = db
+                .read()
+                .await
+                .query_opt(
+                    "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND status != 'archived'",
+                    &[],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get_i64("c").max(0) as u64)
+                .unwrap_or(0);
+            let total_loaded = synced.max(db_count);
+            let mut st = catalog_sync.lock();
+            if total_loaded == 0 {
+                let msg = format!(
+                    "Project catalog sync loaded 0 valid projects from {}.",
+                    projects_dir.display()
+                );
+                tracing::error!(projects_dir = %projects_dir.display(), "{msg}");
+                st.ok = false;
+                st.synced_count = 0;
+                st.last_error = Some(msg);
+            } else {
+                st.ok = true;
+                st.synced_count = total_loaded;
+                st.last_error = None;
+                tracing::info!(
+                    projects_dir = %projects_dir.display(),
+                    synced,
+                    total_loaded,
+                    "Synced project catalog into Hub database"
+                );
+            }
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            tracing::error!(
+                projects_dir = %projects_dir.display(),
+                error = %msg,
+                "Project catalog sync failed during startup"
+            );
+            let mut st = catalog_sync.lock();
+            st.ok = false;
+            st.synced_count = 0;
+            st.last_error = Some(msg);
+        }
+    }
+}
+
 /// Initialize database, broker, desk, cache, project sync, and complete Axum `Router`.
+///
+/// Waits for the project catalog sync. The server binary uses [`create_hub_for_serving`].
 pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubError> {
+    create_hub_inner(config, false).await
+}
+
+/// Like [`create_hub`], but when the database already holds a catalog, return at once and sync
+/// changed manifests in the background.
+///
+/// A changed manifest takes minutes to sync on the production VPS, and nothing listens on the
+/// port until this returns. Until the sync succeeds the Hub serves the previous catalog and
+/// `/health` stays `degraded`, so a deploy still waits for the new catalog and still fails if it
+/// cannot be loaded.
+pub async fn create_hub_for_serving(config: HubConfig) -> Result<(Router, HubState), HubError> {
+    create_hub_inner(config, true).await
+}
+
+async fn create_hub_inner(
+    config: HubConfig,
+    serve_during_sync: bool,
+) -> Result<(Router, HubState), HubError> {
     validate_hub_production_secrets(false).map_err(HubError::internal)?;
     if !is_release_watch_configured() {
         if is_production_env() {
@@ -1133,62 +1217,20 @@ pub async fn create_hub(config: HubConfig) -> Result<(Router, HubState), HubErro
                         }
                     }
                 });
+            } else if serve_during_sync && existing_mission_count > 0 {
+                desk.hydrate_project_headers(&projects_dir);
+                let bg_desk = Arc::clone(&desk);
+                let bg_db = db.clone();
+                let bg_dir = projects_dir.clone();
+                let bg_sync = Arc::clone(&catalog_sync);
+                let bg_read_cache = Arc::clone(&read_cache);
+                let bg_spa_meta_cache = Arc::clone(&spa_meta_cache);
+                tokio::spawn(async move {
+                    sync_catalog_and_record(&bg_desk, &bg_db, &bg_dir, &bg_sync).await;
+                    invalidate_catalog_sync_caches(&bg_read_cache, &bg_spa_meta_cache);
+                });
             } else {
-                match desk.sync_projects_from_dir(&projects_dir).await {
-                    Ok(summary) => {
-                        let synced = summary
-                            .get("synced")
-                            .or_else(|| summary.get("projects_synced"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let db_count = db
-                            .read()
-                            .await
-                            .query_opt(
-                                "SELECT COUNT(*) AS c FROM missions WHERE is_community_project = 1 AND status != 'archived'",
-                                &[],
-                            )
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|r| r.get_i64("c").max(0) as u64)
-                            .unwrap_or(0);
-                        let total_loaded = synced.max(db_count);
-                        let mut st = catalog_sync.lock();
-                        if total_loaded == 0 {
-                            let msg = format!(
-                                "Project catalog sync loaded 0 valid projects from {}.",
-                                projects_dir.display()
-                            );
-                            tracing::error!(projects_dir = %projects_dir.display(), "{msg}");
-                            st.ok = false;
-                            st.synced_count = 0;
-                            st.last_error = Some(msg);
-                        } else {
-                            st.ok = true;
-                            st.synced_count = total_loaded;
-                            st.last_error = None;
-                            tracing::info!(
-                                projects_dir = %projects_dir.display(),
-                                synced,
-                                total_loaded,
-                                "Synced project catalog into Hub database"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        tracing::error!(
-                            projects_dir = %projects_dir.display(),
-                            error = %msg,
-                            "Project catalog sync failed during startup"
-                        );
-                        let mut st = catalog_sync.lock();
-                        st.ok = false;
-                        st.synced_count = 0;
-                        st.last_error = Some(msg);
-                    }
-                }
+                sync_catalog_and_record(&desk, &db, &projects_dir, &catalog_sync).await;
             }
         }
     }

@@ -871,7 +871,11 @@ async fn health(State(state): State<HubState>, Query(query): Query<HealthQuery>)
             if !catalog_ok {
                 m.insert(
                     "catalog_warning".into(),
-                    json!("Project catalog failed to initialize; check hub startup logs."),
+                    json!(if catalog.last_error.is_some() {
+                        "Project catalog failed to initialize; check hub startup logs."
+                    } else {
+                        "Project catalog is still loading; serving the previous catalog."
+                    }),
                 );
             }
             if !release_watch_configured {

@@ -94,6 +94,9 @@ services:
     cpus: "1.5"
     environment:
       AIWATCHDOGS_ENV: production
+      # The hub now serves visitors while it loads ~100 MB of project JSON. Two malloc arenas keep
+      # that peak near 760 MB instead of 910 MB, well inside mem_limit.
+      MALLOC_ARENA_MAX: "2"
       AIWATCHDOGS_SINGLE_NODE: ${AIWATCHDOGS_SINGLE_NODE:-1}
       AIWATCHDOGS_SQLITE_SYNCHRONOUS: ${AIWATCHDOGS_SQLITE_SYNCHRONOUS:-FULL}
       AIWATCHDOGS_SQLITE_READ_CONNECTIONS: ${AIWATCHDOGS_SQLITE_READ_CONNECTIONS:-4}

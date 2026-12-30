@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Native `aiwatchdogs-hub` server binary (Axum + Tokio + dual PostgreSQL/SQLite WAL).
 
-use aiwatchdogs_hub::{create_hub, HubConfig, HUB_VERSION};
+use aiwatchdogs_hub::{create_hub_for_serving, HubConfig, HUB_VERSION};
 use clap::Parser;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -193,7 +193,7 @@ async fn main() -> anyhow::Result<()> {
         sync_projects_on_start: !cli.no_sync,
     };
 
-    let (app, state) = create_hub(cfg)
+    let (app, state) = create_hub_for_serving(cfg)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start Hub: {e}"))?;
 

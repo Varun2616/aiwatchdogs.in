@@ -6,7 +6,7 @@ use common::EnvGuard;
 use aiwatchdogs_hub::db::Database;
 use aiwatchdogs_hub::sse::SSEBroker;
 use aiwatchdogs_hub::templates::normalize_base_url;
-use aiwatchdogs_hub::{create_hub, HubConfig};
+use aiwatchdogs_hub::{create_hub, create_hub_for_serving, HubConfig};
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
@@ -396,4 +396,71 @@ fn meta_every_test_in_file_holds_env_lock() {
         include_str!("audit_round2_fixes.rs"),
         "audit_round2_fixes.rs",
     );
+}
+
+/// A deploy that changes a project file must not keep the port closed while the catalog syncs.
+#[tokio::test]
+async fn restart_serves_previous_catalog_while_changed_manifests_sync() {
+    let mut env = EnvGuard::write().await;
+    env.remove("VERCEL");
+    let tmp = TempDir::new().expect("tempdir");
+    let pdir = tmp.path().join("projects");
+    std::fs::create_dir_all(&pdir).expect("mkdir");
+    let url = "https://raw.githubusercontent.com/org/repo/1e12e516748130c15398b2501fb092bfa7413941/data/b1.csv";
+    write_test_project(&pdir, "before-restart", url);
+    let config = || HubConfig {
+        db_path: Some(tmp.path().join("restart.db")),
+        database_url: None,
+        projects_dir: Some(pdir.clone()),
+        web_dist: None,
+        public_url: None,
+        read_only: false,
+        require_postgres: false,
+        sync_projects_on_start: true,
+    };
+    let slugs = |body: &Value| body.to_string().contains("added-by-deploy");
+
+    // An empty database has nothing to serve, so the first start waits for the sync.
+    let (_, first) = create_hub_for_serving(config()).await.expect("first start");
+    assert!(first.catalog_health().ok);
+    drop(first);
+
+    // The test runtime has one thread, so the background sync cannot run before the next await.
+    write_test_project(&pdir, "added-by-deploy", url);
+    let (app, state) = create_hub_for_serving(config()).await.expect("restart");
+    assert!(
+        !state.catalog_health().ok,
+        "returned before the sync finished"
+    );
+    for _ in 0..200 {
+        if state.catalog_health().ok {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(state.catalog_health().ok, "background sync must finish");
+    let (st, _, projects) = get_json(&app, "/v1/projects").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(slugs(&projects), "new project is served after the sync");
+    drop((app, state));
+
+    // A broken catalog keeps serving the old projects but never reports healthy.
+    for name in ["before-restart", "added-by-deploy"] {
+        std::fs::write(pdir.join(format!("{name}.json")), "{ broken").expect("break manifest");
+    }
+    let (app, state) = create_hub_for_serving(config())
+        .await
+        .expect("broken restart");
+    for _ in 0..200 {
+        if state.catalog_health().last_error.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(state.catalog_health().last_error.is_some());
+    let (st, _, _) = get_json(&app, "/health?live=1").await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let (st, _, projects) = get_json(&app, "/v1/projects").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(slugs(&projects), "old projects stay up");
 }

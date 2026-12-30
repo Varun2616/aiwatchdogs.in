@@ -55,11 +55,12 @@ https://aiwatchdogs.in {
 	}
 
 	# Unbuffered Server-Sent Events streams (do not gzip-buffer live SSE chunks)
+	# Hold requests for up to 30s while a deploy replaces the hub container, instead of answering 502.
 	@sse_streams path /api/stream /v1/events/stream
 	handle @sse_streams {
 		reverse_proxy hub:8000 {
 			flush_interval -1
-			lb_try_duration 3s
+			lb_try_duration 30s
 			lb_try_interval 250ms
 			header_up -X-Vercel-Forwarded-For
 			header_up X-Forwarded-Proto https
@@ -78,7 +79,7 @@ https://aiwatchdogs.in {
 		}
 		encode zstd gzip
 		reverse_proxy hub:8000 {
-			lb_try_duration 3s
+			lb_try_duration 30s
 			lb_try_interval 250ms
 			header_up -X-Vercel-Forwarded-For
 			header_up X-Forwarded-Proto https
@@ -97,7 +98,7 @@ https://aiwatchdogs.in {
 		}
 		encode zstd gzip
 		reverse_proxy hub:8000 {
-			lb_try_duration 3s
+			lb_try_duration 30s
 			lb_try_interval 250ms
 			header_up -X-Vercel-Forwarded-For
 			header_up X-Forwarded-Proto https

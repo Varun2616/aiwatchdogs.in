@@ -51,11 +51,12 @@ http://www.aiwatchdogs.in:8080 {
 		Cross-Origin-Resource-Policy "cross-origin"
 	}
 
+	# Hold requests for up to 30s while a deploy replaces the hub container, instead of answering 502.
 	@sse_streams path /api/stream /v1/events/stream
 	handle @sse_streams {
 		reverse_proxy hub:8000 {
 			flush_interval -1
-			lb_try_duration 3s
+			lb_try_duration 30s
 			lb_try_interval 250ms
 			header_up -X-Vercel-Forwarded-For
 			header_up -CF-Connecting-IP
@@ -74,7 +75,7 @@ http://www.aiwatchdogs.in:8080 {
 		}
 		encode zstd gzip
 		reverse_proxy hub:8000 {
-			lb_try_duration 3s
+			lb_try_duration 30s
 			lb_try_interval 250ms
 			header_up -X-Vercel-Forwarded-For
 			header_up -CF-Connecting-IP
@@ -93,7 +94,7 @@ http://www.aiwatchdogs.in:8080 {
 		}
 		encode zstd gzip
 		reverse_proxy hub:8000 {
-			lb_try_duration 3s
+			lb_try_duration 30s
 			lb_try_interval 250ms
 			header_up -X-Vercel-Forwarded-For
 			header_up -CF-Connecting-IP
