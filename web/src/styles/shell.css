@@ -942,6 +942,11 @@
     column-gap: 16px;
   }
 
+  .colophon-social-handle {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
   .colophon-legal {
     grid-template-columns: minmax(0, 1fr);
   }

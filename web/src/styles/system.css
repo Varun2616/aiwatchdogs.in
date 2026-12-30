@@ -218,6 +218,12 @@ code, pre, kbd, samp {
   transition: color 0.12s ease, border-color 0.12s ease, gap 0.12s ease;
 }
 
+@media (max-width: 760px) {
+  .go-link {
+    min-height: 44px;
+  }
+}
+
 .go-link svg {
   flex-shrink: 0;
   transition: transform 0.14s ease;

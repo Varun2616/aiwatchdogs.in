@@ -77,8 +77,8 @@ test('Mobile UX #1 & #4 & #9 & #10: CSS fixes pillar filter width, iOS >=16px in
   assert.match(hermesSvg, /^<svg\b[^>]*viewBox="0 0 24 24"/);
   assert.doesNotMatch(hermesSvg, /000000/, 'hermes-agent.svg must not contain corrupted zero-stripped path data');
 
-  // #9.3: Leaderboard mobile handle uses ellipsis and timestamp stays right-aligned
-  assert.match(globalCss, /\.contrib-mobile-handle\s*\{[^}]*text-overflow:\s*ellipsis/s);
+  // #9.3: Leaderboard mobile handle wraps inside its card and timestamp stays right-aligned
+  assert.match(globalCss, /\.contrib-mobile-handle\s*\{[^}]*overflow-wrap:\s*anywhere/s);
   assert.match(globalCss, /\.contrib-mobile-beat\s*\{[^}]*margin-left:\s*auto/s);
 
   // #9.4: Hero mobile title line-height avoids descender collisions
@@ -311,4 +311,13 @@ test('Home changelog list shows in full on phones instead of running over the li
   assert.match(rule[1], /overflow:\s*visible/);
   // global.css caps .timeline-card .timeline at 300px on small screens.
   assert.match(rule[1], /max-height:\s*none/);
+});
+
+test('Phones show contributor handles and profile finding titles in full, not cut to an ellipsis', () => {
+  const handle = readCss('src/styles/global.css').match(/\.contrib-mobile-handle \{([^}]*)\}/);
+  assert.ok(handle);
+  assert.doesNotMatch(handle[1], /nowrap|ellipsis/);
+  const profile = readCss('src/styles/profile.css');
+  const phone = profile.slice(profile.lastIndexOf('@media (max-width: 760px)'));
+  assert.match(phone, /\.pf-findings button \{[^}]*white-space:\s*normal/);
 });

@@ -718,6 +718,7 @@ export function PublicLeaderboard({
                       rel="noopener noreferrer"
                       title={`Open @${cleanHandle} on GitHub`}
                       aria-label={`Open @${cleanHandle} on GitHub`}
+                      className="lb-peq-gh"
                       style={{ display: 'inline-flex', color: 'var(--ink-3)', flexShrink: 0 }}
                     >
                       <ExternalLink size={11} className="lb-peq-ext" aria-hidden="true" />

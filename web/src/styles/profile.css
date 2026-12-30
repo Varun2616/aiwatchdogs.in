@@ -533,3 +533,44 @@
     align-items: center;
   }
 }
+
+/* Phones: badge and date share the first line, so the title gets the full width instead of an ellipsis. */
+@media (max-width: 760px) {
+  .pf-reviews li,
+  .pf-findings li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+  }
+
+  .pf-reviews .pf-when,
+  .pf-findings .pf-when {
+    order: 1;
+    margin-left: auto;
+  }
+
+  .pf-reviews button,
+  .pf-findings button {
+    order: 2;
+    flex: 1 0 100%;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+  }
+
+  .pf-bars {
+    gap: 14px;
+  }
+
+  .pf-bars li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 10px;
+  }
+
+  .pf-bar-label {
+    grid-column: 1 / -1;
+    white-space: normal;
+    line-height: 1.35;
+  }
+}

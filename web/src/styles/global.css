@@ -3631,7 +3631,9 @@ html:has(.overlay-backdrop) {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 10px;
+    /* A long handle keeps its line; the score moves under it. */
+    flex-wrap: wrap;
+    gap: 4px 10px;
     min-width: 0;
   }
 
@@ -3654,9 +3656,9 @@ html:has(.overlay-backdrop) {
     font-size: 17.5px;
     font-weight: 600;
     color: var(--ink);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    /* Wrap long handles: cut short, several contributors look the same. */
+    overflow-wrap: anywhere;
+    line-height: 1.25;
     min-width: 0;
   }
 
@@ -3665,6 +3667,7 @@ html:has(.overlay-backdrop) {
     align-items: baseline;
     gap: 4px;
     flex-shrink: 0;
+    margin-left: auto;
     color: var(--ink);
   }
 
@@ -4193,6 +4196,19 @@ html:has(.overlay-backdrop) {
   overflow-wrap: anywhere;
   color: var(--ink);
   text-decoration: none;
+}
+
+/* Larger tap areas on phones; the negative margin keeps the row height. */
+@media (max-width: 760px) {
+  .lb-peq-handle--link {
+    padding-block: 10px;
+    margin-block: -10px;
+  }
+
+  .lb-peq-gh {
+    padding: 14px 16px 14px 6px;
+    margin: -14px -16px -14px -6px;
+  }
 }
 
 .lb-peq-handle--link:hover {

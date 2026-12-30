@@ -582,14 +582,17 @@
   transition: background-color 0.12s ease, color 0.12s ease, transform 0.12s ease;
 }
 
-.hp-open-card:hover .hp-open-card-title {
-  color: var(--saffron-ink);
-}
+/* Hover-capable pointers only: on touch the style would stay on after a tap. */
+@media (hover: hover) {
+  .hp-open-card:hover .hp-open-card-title {
+    color: var(--saffron-ink);
+  }
 
-.hp-open-card:hover .hp-open-card-go {
-  background: var(--ink);
-  color: var(--paper);
-  transform: translateX(3px);
+  .hp-open-card:hover .hp-open-card-go {
+    background: var(--ink);
+    color: var(--paper);
+    transform: translateX(3px);
+  }
 }
 
 /* -------------------------------------------------------------------------
