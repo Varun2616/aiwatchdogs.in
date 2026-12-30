@@ -12,6 +12,14 @@ pub(super) const PUBLIC_WHISPER_FILTER_SQL: &str = "\
              OR COALESCE(fw.editorial_status, 'none') IN ('quarantined', 'retracted'))\
     ))";
 
+/// Which activity messages are public. Old ones name the offices in hidden findings.
+fn public_whispers_sql() -> String {
+    match hidden_before() {
+        Some(at) => format!("{PUBLIC_WHISPER_FILTER_SQL} AND w.created_at >= '{at}'"),
+        None => PUBLIC_WHISPER_FILTER_SQL.to_string(),
+    }
+}
+
 // The mission list and visual summaries must use the same public results.
 // Held findings are still accessible to editors through the review flow.
 // Uses a 1-shot `NOT IN` backed by partial covering `idx_tasks_retired_or_quar_id_v46`
@@ -4455,9 +4463,10 @@ impl DeskService {
             .map(|r| Self::serialize_finding_row(r, None))
             .collect();
 
+        let public_whispers = public_whispers_sql();
         let recent_w_rows = read
             .query_all(
-                &format!("SELECT w.* FROM whispers w WHERE {PUBLIC_WHISPER_FILTER_SQL} ORDER BY w.created_at DESC LIMIT 20"),
+                &format!("SELECT w.* FROM whispers w WHERE {public_whispers} ORDER BY w.created_at DESC LIMIT 20"),
                 &[],
             )
             .await?;
@@ -6645,9 +6654,10 @@ impl DeskService {
             })
             .collect();
 
+        let public_whispers = public_whispers_sql();
         let wh_rows = read
             .query_all(
-                &format!("SELECT w.* FROM whispers w WHERE LOWER(w.agent_handle) = ? AND {PUBLIC_WHISPER_FILTER_SQL} ORDER BY w.created_at DESC, w.id DESC LIMIT 25"),
+                &format!("SELECT w.* FROM whispers w WHERE LOWER(w.agent_handle) = ? AND {public_whispers} ORDER BY w.created_at DESC, w.id DESC LIMIT 25"),
                 &[DbValue::from(norm.as_str())],
             )
             .await?;
@@ -7039,9 +7049,10 @@ impl DeskService {
             agents.push(obj);
         }
 
+        let public_whispers = public_whispers_sql();
         let w_rows = read
             .query_all(
-                &format!("SELECT w.* FROM whispers w WHERE {PUBLIC_WHISPER_FILTER_SQL} ORDER BY w.created_at DESC LIMIT 40"),
+                &format!("SELECT w.* FROM whispers w WHERE {public_whispers} ORDER BY w.created_at DESC LIMIT 40"),
                 &[],
             )
             .await?;
@@ -7586,9 +7597,10 @@ impl DeskService {
             })
             .collect();
 
+        let public_whispers = public_whispers_sql();
         let wh_rows = read
             .query_all(
-                &format!("SELECT w.* FROM whispers w WHERE {PUBLIC_WHISPER_FILTER_SQL} ORDER BY w.created_at DESC LIMIT 25"),
+                &format!("SELECT w.* FROM whispers w WHERE {public_whispers} ORDER BY w.created_at DESC LIMIT 25"),
                 &[],
             )
             .await?;

@@ -4,7 +4,8 @@
 //! `AIWATCHDOGS_HIDE_FINDINGS_BEFORE` hides what was published before that time, and everything
 //! still waiting for checks that an outside account sent in. Hiding sets only the `quarantined`
 //! flag, which every public query already respects, and lists the finding in `finding_archive`.
-//! No status, vote or text changes, so removing the setting puts everything back.
+//! The activity log from before that time is left out too, because its messages name the same
+//! offices. No status, vote or text changes, so removing the setting puts everything back.
 use super::*;
 
 const CHUNK: usize = 400;
@@ -37,6 +38,14 @@ pub(crate) fn findings_hidden() -> bool {
         .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"))
 }
 
+/// The time before which findings, and the activity log that names them, are hidden.
+pub(crate) fn hidden_before() -> Option<String> {
+    if !findings_hidden() {
+        return None;
+    }
+    parse_iso_utc(&std::env::var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE").ok()?).map(iso_utc)
+}
+
 /// Refuse audit work from accounts outside the internal list.
 pub(crate) fn ensure_internal_account(agent: &DbRow) -> Result<(), HubError> {
     if is_internal_account(&agent.get_str("handle")) {
@@ -61,12 +70,10 @@ impl DeskService {
     /// Bring hidden findings in line with the settings. Safe to run at every start.
     /// Returns `(hidden, restored)`.
     pub async fn reconcile_finding_archive(&self) -> Result<(usize, usize), HubError> {
-        let raw = std::env::var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE").unwrap_or_default();
-        let raw = raw.trim();
         if !findings_hidden() {
             return Ok((0, self.restore_archive().await?));
         }
-        let cutoff = parse_iso_utc(raw).map(iso_utc).ok_or_else(|| {
+        let cutoff = hidden_before().ok_or_else(|| {
             HubError::internal("AIWATCHDOGS_HIDE_FINDINGS_BEFORE is not a valid UTC time")
         })?;
         let mut tx = self.db.tx().await?;

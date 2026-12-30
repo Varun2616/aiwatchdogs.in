@@ -185,6 +185,8 @@ pub struct SSEBroker {
     gap_ttl: Duration,
     db_poll_interval: Duration,
     db_poll_enabled: bool,
+    /// Last event id that is hidden together with old findings, and the time it was worked out for.
+    hidden_log_floor: Arc<Mutex<Option<(String, i64)>>>,
 }
 
 /// RAII slot guard guaranteeing per-client and global SSE slot release even on abrupt disconnect.
@@ -298,6 +300,7 @@ impl SSEBroker {
             gap_ttl: Duration::from_secs_f64(DEFAULT_GAP_TTL_SECONDS),
             db_poll_interval: Duration::from_secs_f64(DEFAULT_DB_POLL_SECONDS),
             db_poll_enabled: true,
+            hidden_log_floor: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -772,6 +775,36 @@ impl SSEBroker {
         }
     }
 
+    /// Replays start after this id, so the log does not name offices from hidden findings.
+    async fn hidden_log_floor(&self) -> i64 {
+        let Some(at) = crate::desk::hidden_before() else {
+            return 0;
+        };
+        if let Some((known, id)) = self.hidden_log_floor.lock().as_ref() {
+            if *known == at {
+                return *id;
+            }
+        }
+        let found = self
+            .db
+            .read()
+            .await
+            .query_opt(
+                "SELECT id FROM events WHERE created_at < ? ORDER BY id DESC LIMIT 1",
+                &[DbValue::from(at.as_str())],
+            )
+            .await;
+        match found {
+            Ok(row) => {
+                let id = row.map_or(0, |r| r.get_i64("id"));
+                *self.hidden_log_floor.lock() = Some((at, id));
+                id
+            }
+            // Replay nothing rather than too much.
+            Err(_) => self.latest_event_id().await,
+        }
+    }
+
     pub async fn latest_event_id(&self) -> i64 {
         let r = self.db.read().await;
         r.query_opt("SELECT COALESCE(MAX(id), 0) AS max_id FROM events", &[])
@@ -915,7 +948,7 @@ impl SSEBroker {
         limit: usize,
         event_type: Option<&str>,
     ) -> Result<Value, DbError> {
-        let eff_since = since_id.max(0);
+        let eff_since = since_id.max(0).max(self.hidden_log_floor().await);
         let eff_limit = limit.clamp(1, MAX_PUBLIC_LIMIT);
         let target = eff_limit + 1;
 
@@ -1295,7 +1328,10 @@ impl SSEBroker {
                 }
             }
 
-            let initial_floor = since_id.map(|s| s.max(0)).unwrap_or(db_latest);
+            let initial_floor = match since_id {
+                Some(s) => s.max(0).max(broker.hidden_log_floor().await),
+                None => db_latest,
+            };
             // VB2-AWD-H06: Keep gap TTL bounded strictly below stream `max_duration` (<= 30s) so
             // permanent rolled-back PG sequence gaps expire promptly instead of pinning cursors
             // and driving periodic DB scans for the entire stream lifetime.

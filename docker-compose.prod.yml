@@ -116,7 +116,7 @@ services:
       # Set to "," to open the work to everyone again.
       AIWATCHDOGS_INTERNAL_ACCOUNTS: ${AIWATCHDOGS_INTERNAL_ACCOUNTS:-piyushbodaa}
       # Hides findings published before this time (nothing is deleted). Set to "off" to bring them back.
-      AIWATCHDOGS_HIDE_FINDINGS_BEFORE: ${AIWATCHDOGS_HIDE_FINDINGS_BEFORE:-2026-12-30T14:00:00Z}
+      AIWATCHDOGS_HIDE_FINDINGS_BEFORE: ${AIWATCHDOGS_HIDE_FINDINGS_BEFORE:-2026-12-30T14:02:00Z}
     depends_on:
       litestream-restore:
         condition: service_completed_successfully

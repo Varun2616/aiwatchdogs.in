@@ -72,6 +72,41 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
     add(&db, "withdrawn", "outsider", "retracted", old).await;
     add(&db, "legal-hold", "outsider", "quarantined", old).await;
 
+    let mut tx = db.tx().await.unwrap();
+    for (id, at) in [("w-old", old), ("w-new", new)] {
+        let text = format!("Submitting lead for Secret office {id}");
+        tx.execute(
+            "INSERT INTO whispers(id,agent_handle,message,created_at) VALUES (?,'outsider',?,?)",
+            &[id, text.as_str(), at].map(DbValue::from),
+        )
+        .await
+        .unwrap();
+        let payload = json!({"message": text}).to_string();
+        tx.execute(
+            "INSERT INTO events(event_type,payload_json,created_at) VALUES ('whisper',?,?)",
+            &[payload.as_str(), at].map(DbValue::from),
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    // The activity log, everywhere it is public: (old message shown, new message shown).
+    let log = || async {
+        let feeds = [
+            desk.get_head().await.unwrap()["whispers"].to_string(),
+            desk.get_live().await.unwrap()["whispers"].to_string(),
+            desk.get_swarm_live().await.unwrap()["live_whispers"].to_string(),
+            desk.get_contributor_profile("outsider").await.unwrap()["recent_whispers"].to_string(),
+            SSEBroker::new(db.clone())
+                .list_events_page(0, 100, None)
+                .await
+                .unwrap()["events"]
+                .to_string(),
+        ];
+        feeds.map(|f| (f.contains("w-old"), f.contains("w-new")))
+    };
+    assert_eq!(log().await, [(true, true); 5]);
+
     // Settings off: nothing moves.
     assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (0, 0));
 
@@ -99,6 +134,8 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
     };
     assert_eq!(list(None).await, Some(2));
     assert_eq!(list(Some("retracted")).await, Some(1));
+
+    assert_eq!(log().await, [(false, true); 5]);
 
     // An old link says so, and gives nothing else away.
     let detail = desk.get_finding_detail("old-theirs").await.unwrap();
@@ -152,6 +189,7 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
     std::env::set_var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE", "off");
     assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (0, 3));
     assert!(hidden(&db).await.is_empty());
+    assert_eq!(log().await, [(true, true); 5]);
     assert_eq!(
         desk.get_finding_detail("old-theirs").await.unwrap()["title"],
         "Secret title"
