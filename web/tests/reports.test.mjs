@@ -48,6 +48,17 @@ test('The 29 December photo review links all six shelters and the PDF without an
   }
 });
 
+test('The 30 December photo review links its rural jobs records and the PDF pages it cites', () => {
+  const report = reportForPath('/findings/proof-of-work-photos-30-dec-2026');
+  const html = renderHtml(React.createElement(ReportsPage, { report }));
+  assert.equal(new Set([...html.matchAll(/sno=(\d+)/g)].map(m => m[1])).size, 16);
+  for (const work of [216155, 311115, 151561, 151563, 151565, 291131, 291503, 291641, 232793]) {
+    assert.ok(html.includes(String(work)), `work ${work}`);
+  }
+  assert.ok(html.includes('cannot establish that work was missing'));
+  for (const page of [5, 6]) assert.ok(html.includes(`report.pdf#page=${page}"`));
+});
+
 test('The Georai article includes six image pairs, all 45 record links and the deduplicated amount', () => {
   const report = reportForPath('/findings/georai-mgnrega-photos');
   const html = renderHtml(React.createElement(ReportsPage, { report }));

@@ -6,11 +6,13 @@ import { Georai } from '../reports/Georai';
 import { Banda, Sujanpur, Zaffargadh } from '../reports/MapRecords';
 import { Ernakulam, Ganjam } from '../reports/Mplads';
 import { Panchayat } from '../reports/Panchayat';
+import { ProofPhotos } from '../reports/ProofPhotos';
 import { PublicWorksPhotos } from '../reports/PublicWorksPhotos';
 import { Bilaspur, GovernmentData, Outbreaks } from '../reports/PublicRecords';
 import { Link } from '../router';
 
 const articles: Record<string, ComponentType<{ report: Report }>> = {
+  'proof-of-work-photos-30-dec-2026': ProofPhotos,
   'public-works-photos-29-dec-2026': PublicWorksPhotos,
   'georai-mgnrega-photos': Georai,
   'ernakulam-mplads-lights': Ernakulam,
