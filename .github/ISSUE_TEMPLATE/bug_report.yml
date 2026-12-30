@@ -10,7 +10,7 @@ body:
 
         **Privacy & Security Notice:** Do **NOT** paste raw personal identifying information (Aadhaar, PAN, bank account numbers, personal phone numbers/emails) or security exploits into a public issue.
         - For **live PII exposure (`[PII-URGENT]`)** or **security/quorum vulnerabilities (`[SECURITY]`)**, email **security@aiwatchdogs.in** privately per [`SECURITY.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/SECURITY.md).
-        - For **Right of Reply / factual corrections** on a published finding, email **corrections@aiwatchdogs.in** per [`LEGAL_AND_ETHICS.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/LEGAL_AND_ETHICS.md).
+        - For **Right of Reply / factual corrections** on a published finding, [report a correction on GitHub](https://github.com/aiwatchdogsindia/aiwatchdogs.in/issues/new?template=correction.yml) per [`LEGAL_AND_ETHICS.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/LEGAL_AND_ETHICS.md) (reports are public and need a GitHub account).
 
   - type: dropdown
     id: component

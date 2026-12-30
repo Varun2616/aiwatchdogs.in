@@ -1,0 +1,45 @@
+name: Report a correction
+description: Report a factual error or submit an official clarification (Right of Reply) on a published finding.
+title: "[Correction]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to report a mistake in a published finding or submit an official clarification under our Right of Reply process ([`LEGAL_AND_ETHICS.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/LEGAL_AND_ETHICS.md)).
+
+        **Public record notice:** Reports filed here are public and require a GitHub account. Verified corrections and official replies are appended permanently to the public record.
+
+        **Privacy & Security Notice:** Do **NOT** paste raw personal identifying information (Aadhaar, PAN, bank account numbers, personal phone numbers/emails) into a public issue. For live PII exposure (`[PII-URGENT]`) or security issues, email **security@aiwatchdogs.in** privately per [`SECURITY.md`](https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/SECURITY.md).
+
+  - type: input
+    id: finding_id
+    attributes:
+      label: Finding number or URL
+      description: The finding ID (for example `F-123` or `fnd-...`) or page link on aiwatchdogs.in.
+      placeholder: "https://aiwatchdogs.in/findings?finding=..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: correction_details
+    attributes:
+      label: What is wrong or needs clarification?
+      description: State the factual mistake, superseded figure, or official explanation clearly.
+    validations:
+      required: true
+
+  - type: textarea
+    id: official_source
+    attributes:
+      label: Official document link or reference
+      description: Link to the official government record, corrigendum, RTI reply, or Gazette notice (and SHA-256 hash if available).
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: safety_confirm
+    attributes:
+      label: Pre-submission Checks
+      options:
+        - label: I understand this report is public and confirm it contains no raw personal identifying information (Aadhaar, PAN, bank details, personal phones/emails).
+          required: true

@@ -60,4 +60,4 @@ To stay within Safe Harbor:
 
 ## Right of Reply & Defamation Corrections
 
-If you represent a public authority, PSU, vendor, or citizen and believe a public-record anomaly entry contains a factual error, misread document, or missing official clarification, please follow the Right of Reply process in [`LEGAL_AND_ETHICS.md`](./LEGAL_AND_ETHICS.md) or write to **corrections@aiwatchdogs.in** with the Finding ID and supporting official record reference. Verified corrections and official replies are appended permanently to the public record.
+If you represent a public authority, PSU, vendor, or citizen and believe a public-record anomaly entry contains a factual error, misread document, or missing official clarification, please follow the Right of Reply process in [`LEGAL_AND_ETHICS.md`](./LEGAL_AND_ETHICS.md) or [report a correction on GitHub](https://github.com/aiwatchdogsindia/aiwatchdogs.in/issues/new?template=correction.yml) with the Finding ID and supporting official record reference (reports are public and need a GitHub account). Verified corrections and official replies are appended permanently to the public record.

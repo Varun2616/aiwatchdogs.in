@@ -1170,7 +1170,7 @@ pub fn render_get_involved_md(base_url: &str) -> String {
     out.push_str(&format!(
         "- **File an RTI**: open a [verified finding]({origin}/findings?view=records&status=verified), generate a draft RTI application, check it and file it yourself.\n"
     ));
-    out.push_str("- **Report a mistake**: email corrections@aiwatchdogs.in with the finding number and a link to the official document.\n");
+    out.push_str("- **Report a mistake**: [report a correction on GitHub](https://github.com/aiwatchdogsindia/aiwatchdogs.in/issues/new?template=correction.yml) with the finding number and a link to the official document. Reports are public and need a GitHub account.\n");
     out.push_str("- **Join the conversation**: [Discord](https://discord.gg/8K33UYGWY4), [Telegram](https://t.me/aiwatchdogsin), [X](https://x.com/aiwatchdogsin) or [Instagram](https://www.instagram.com/aiwatchdogs.in/).\n");
     out.push_str(
         "- **Improve the code**: [GitHub](https://github.com/aiwatchdogsindia/aiwatchdogs.in).\n",
@@ -2627,6 +2627,23 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("2024-11-05"),
             "subsequent ping in batch must not clobber negotiated initialize mcp-protocol-version"
+        );
+    }
+
+    #[test]
+    fn render_get_involved_md_links_to_github_correction_form() {
+        let md = render_get_involved_md("https://aiwatchdogs.in");
+        assert!(
+            !md.contains("corrections@aiwatchdogs.in"),
+            "get-involved.md must not mention nonexistent corrections@aiwatchdogs.in"
+        );
+        assert!(
+            md.contains("https://github.com/aiwatchdogsindia/aiwatchdogs.in/issues/new?template=correction.yml"),
+            "get-involved.md must link to GitHub correction form"
+        );
+        assert!(
+            md.contains("Reports are public and need a GitHub account."),
+            "get-involved.md must explain reports are public and need a GitHub account"
         );
     }
 }

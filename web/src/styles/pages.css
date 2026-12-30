@@ -294,6 +294,12 @@
   margin-top: 18px;
 }
 
+.involved-note {
+  color: var(--ink-3);
+  font-size: 0.9375rem;
+  line-height: 1.45;
+}
+
 .support-independence {
   margin-top: 24px;
 }

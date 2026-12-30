@@ -60,6 +60,7 @@ const mods = await loadWebModules([
   'src/components/visuals/ParliamentsToDoListVisualizer.tsx',
   'src/pages/NotFoundPage.tsx',
   'src/pages/ChangelogPage.tsx',
+  'src/pages/GetInvolvedPage.tsx',
 ]);
 
 const { RouterProvider } = mods['src/router.tsx'];
@@ -96,6 +97,7 @@ const { OneTeacherFiveGradesVisualizer } = mods['src/components/visuals/OneTeach
 const { ParliamentsToDoListVisualizer } = mods['src/components/visuals/ParliamentsToDoListVisualizer.tsx'];
 const { NotFoundPage } = mods['src/pages/NotFoundPage.tsx'];
 const { ChangelogPage } = mods['src/pages/ChangelogPage.tsx'];
+const { GetInvolvedPage } = mods['src/pages/GetInvolvedPage.tsx'];
 
 function wrapProviders(child) {
   return React.createElement(
@@ -511,4 +513,16 @@ test('B-TEST-2 coverage sweep: previously untested UI components, pages, and lib
     assert.ok(html.length > 20, `Expected non-empty rendered markup for ${name}`);
     assertRenderedA11y(html, name);
   }
+});
+
+test('GetInvolvedPage links correction reports to GitHub with public and account notice', () => {
+  const html = renderHtml(wrapProviders(React.createElement(GetInvolvedPage)));
+  assertRenderedA11y(html, 'GetInvolvedPage');
+  assert.doesNotMatch(html, /corrections@aiwatchdogs\.in/i);
+  assert.doesNotMatch(html, /mailto:/i);
+  assert.match(
+    html,
+    /href="https:\/\/github\.com\/aiwatchdogsindia\/aiwatchdogs\.in\/issues\/new\?template=correction\.yml"/,
+  );
+  assert.match(html, /Reports are public and need a GitHub account\./);
 });

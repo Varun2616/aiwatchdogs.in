@@ -5,7 +5,8 @@ import { OFFICIAL_SOCIALS } from '../lib/socials';
 import { Link } from '../router';
 import { buildEnlistPrompt, copyToClipboard } from '../utils';
 
-const CORRECTIONS_EMAIL = 'corrections@aiwatchdogs.in';
+const CORRECTIONS_URL =
+  'https://github.com/aiwatchdogsindia/aiwatchdogs.in/issues/new?template=correction.yml';
 const GITHUB = OFFICIAL_SOCIALS.find((s) => s.id === 'github')!;
 const COMMUNITY = OFFICIAL_SOCIALS.filter((s) => s.id !== 'github');
 
@@ -61,13 +62,19 @@ export function GetInvolvedPage() {
       <section className="how-section">
         <h2>Report a mistake</h2>
         <p>
-          If a finding is wrong, or there is an official explanation, email us the finding number
-          and a link to the official document. Corrections stay on the public record.
+          If a finding is wrong, or there is an official explanation, report it on GitHub with the
+          finding number and a link to the official document. Corrections stay on the public record.
         </p>
         <div className="involved-actions">
-          <a href={`mailto:${CORRECTIONS_EMAIL}`} className="btn btn-secondary">
-            {CORRECTIONS_EMAIL}
+          <a
+            href={CORRECTIONS_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-secondary"
+          >
+            <SocialIcon id="github" size={17} /> Report a correction on GitHub
           </a>
+          <span className="involved-note">Reports are public and need a GitHub account.</span>
         </div>
       </section>
 

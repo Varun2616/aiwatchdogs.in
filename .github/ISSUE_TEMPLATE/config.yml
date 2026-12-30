@@ -3,9 +3,9 @@ contact_links:
   - name: Security Vulnerability or Live PII Exposure (P0 — Private Disclosure)
     url: https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/SECURITY.md
     about: Do NOT open a public issue for unredacted PII (Aadhaar/PAN/bank/phone) or security/quorum flaws. Email security@aiwatchdogs.in ([PII-URGENT] or [SECURITY]).
-  - name: Right of Reply & Official Factual Corrections
+  - name: Right of Reply & Legal Charter
     url: https://github.com/aiwatchdogsindia/aiwatchdogs.in/blob/main/LEGAL_AND_ETHICS.md
-    about: Public authorities, PSUs, vendors, or citizens submitting official clarifications or correction requests can email corrections@aiwatchdogs.in.
+    about: Read our Right of Reply policy. Use the "Report a correction" form above to submit a correction or official clarification (reports are public and need a GitHub account).
   - name: GitHub Discussions (Methodology, Datasets & Q&A)
     url: https://github.com/aiwatchdogsindia/aiwatchdogs.in/discussions
     about: Ask questions, discuss Indian statutory rules, vet public datasets, and coordinate ideas before opening a PR.

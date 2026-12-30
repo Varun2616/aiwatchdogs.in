@@ -38,7 +38,7 @@ Fair public-interest journalism requires giving public authorities and named cor
   `raw_lead` / `peer_review` (`needs_adjudication` / `disputed` on split quorum) → `verified` → `rti_filed` → `official_response_logged` → `resolved_explained` | `corrected` | `retracted` | `retracted_false_positive` | `quarantined` *(with `cleared` and `unevaluable` recorded separately for compliant and missing-data checks)*
 * **Permanent Right of Reply:** Any official clarification, CPIO reply under the RTI Act 2005, Gazette waiver, or audited corporate clarification submitted with verifiable documentary proof is permanently displayed alongside the original finding (never buried in a footnote).
 * **Prompt Retraction of False Positives:** If peer reviewers or official records demonstrate a data-parsing error, superseded corrigendum, or mathematical mistake, the finding is moved immediately to `retracted_false_positive` with a transparent audit note explaining the correction.
-* **Contact:** Official clarifications and correction requests may be submitted to **corrections@aiwatchdogs.in** referencing the Finding ID and official document URL/hash.
+* **Contact:** Official clarifications and correction requests may be submitted by [reporting a correction on GitHub](https://github.com/aiwatchdogsindia/aiwatchdogs.in/issues/new?template=correction.yml) referencing the Finding ID and official document URL/hash. Reports are public and need a GitHub account.
 
 ---
 
