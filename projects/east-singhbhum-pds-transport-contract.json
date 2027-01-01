@@ -1,0 +1,71 @@
+{
+  "slug": "east-singhbhum-pds-transport-contract",
+  "title": "East Singhbhum: Foodgrain transport tender and award terms",
+  "summary": "Trace the 2026-27 district foodgrain transport notice through amendments and any published award. Compare lot, route, rate unit and contract period on matching records.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "procurement",
+  "audit_frequency": "one_time",
+  "frequency_basis": "Establish a dated baseline from the latest comparable published records.",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum district, Jharkhand",
+  "authority": "East Singhbhum District District Supply Office",
+  "scope": [
+    "Trace the 2026-27 district foodgrain transport notice through amendments and any published award. Compare lot, route, rate unit and contract period on matching records."
+  ],
+  "out_of_scope": [
+    "Individual applicant, pupil, patient or household records.",
+    "Statewide figures without a district breakdown."
+  ],
+  "sources": [
+    {
+      "name": "District Supply Office district foodgrain transport notice",
+      "publisher": "East Singhbhum District Administration",
+      "url": "https://jamshedpur.nic.in/notice/short-term-tender-notice-for-transportation-and-delivery-of-foodgrains-and-other-commodities-to-fair-price-shops-under-public-distribution-system-pds-in-east-singhbhum-district-for-the-year-2026/"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "east-singhbhum-pds-transport-contract-sources",
+      "title": "Find official records for foodgrain transport tender and award terms",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "dataset_key": "east-singhbhum-pds-transport-contract-records",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn.",
+      "instructions": "Start with the district source. Trace the 2026-27 district foodgrain transport notice through amendments and any published award. Compare lot, route, rate unit and contract period on matching records. Locate dated official documents containing aggregate or institutional data. Record the URL, SHA-256 and page or table. Mark unavailable figures as missing.",
+      "payload": {
+        "official_publisher": "East Singhbhum District Administration",
+        "source_landing_page": "https://jamshedpur.nic.in/notice/short-term-tender-notice-for-transportation-and-delivery-of-foodgrains-and-other-commodities-to-fair-price-shops-under-public-distribution-system-pds-in-east-singhbhum-district-for-the-year-2026/",
+        "context": {
+          "discovery": {
+            "audit_question": "Trace the 2026-27 district foodgrain transport notice through amendments and any published award. Compare lot, route, rate unit and contract period on matching records.",
+            "seed_urls": [
+              "https://jamshedpur.nic.in/notice/short-term-tender-notice-for-transportation-and-delivery-of-foodgrains-and-other-commodities-to-fair-price-shops-under-public-distribution-system-pds-in-east-singhbhum-district-for-the-year-2026/"
+            ],
+            "max_sources": 5,
+            "extraction_schema": {
+              "document_type": "public_record",
+              "extraction_goal": "Trace the 2026-27 district foodgrain transport notice through amendments and any published award. Compare lot, route, rate unit and contract period on matching records.",
+              "required_fields": [
+                "label",
+                "notice_id",
+                "lot",
+                "route",
+                "rate_unit",
+                "contract_period",
+                "document_stage"
+              ],
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}
