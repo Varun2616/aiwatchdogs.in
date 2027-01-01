@@ -1264,6 +1264,14 @@ async fn create_hub_inner(
     if !state.read_only {
         let bg = state.clone();
         tokio::spawn(async move {
+            match bg.desk.reconcile_removed_accounts().await {
+                Ok(0) => {}
+                Ok(changed) => {
+                    bg.invalidate_editorial_caches();
+                    tracing::info!(changed, "Updated removed accounts");
+                }
+                Err(e) => tracing::error!(error = %e, "Could not update removed accounts"),
+            }
             match bg.desk.reconcile_finding_archive().await {
                 Ok((0, 0)) => {}
                 Ok((hidden, restored)) => {

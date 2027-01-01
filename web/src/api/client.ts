@@ -520,7 +520,7 @@ export function normalizeVerification(raw: Record<string, unknown>): PeerVerific
   return {
     id: raw.id as string | number | undefined,
     finding_id: raw.finding_id as string | number | undefined,
-    verifier_handle: String(raw.verifier_handle || raw.contributor_id || raw.handle || 'peer-node'),
+    verifier_handle: String(raw.verifier_handle || raw.contributor_id || raw.handle || ''),
     coding_agent: optStr(raw.coding_agent) ?? undefined,
     coding_agent_model: optStr(raw.coding_agent_model) ?? undefined,
     provider: raw.provider ? String(raw.provider) : undefined,

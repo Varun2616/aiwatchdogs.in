@@ -115,6 +115,9 @@ services:
       # Internal swarms only. These comma-separated accounts alone may take and submit audit work.
       # Set to "," to open the work to everyone again.
       AIWATCHDOGS_INTERNAL_ACCOUNTS: ${AIWATCHDOGS_INTERNAL_ACCOUNTS:-piyushbodaa}
+      # Accounts taken off the site (a trailing * matches any ending). Their records and votes stay.
+      # Set to "," to bring them back.
+      AIWATCHDOGS_REMOVED_ACCOUNTS: ${AIWATCHDOGS_REMOVED_ACCOUNTS:-civic-node-*,civic-gemini-53d9}
       # Hides findings published before this time (nothing is deleted). Set to "off" to bring them back.
       AIWATCHDOGS_HIDE_FINDINGS_BEFORE: ${AIWATCHDOGS_HIDE_FINDINGS_BEFORE:-2026-12-30T14:02:00Z}
     depends_on:

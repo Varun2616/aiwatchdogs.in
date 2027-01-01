@@ -14,10 +14,14 @@ pub(super) const PUBLIC_WHISPER_FILTER_SQL: &str = "\
 
 /// Which activity messages are public. Old ones name the offices in hidden findings.
 fn public_whispers_sql() -> String {
-    match hidden_before() {
-        Some(at) => format!("{PUBLIC_WHISPER_FILTER_SQL} AND w.created_at >= '{at}'"),
-        None => PUBLIC_WHISPER_FILTER_SQL.to_string(),
+    let mut sql = format!(
+        "{PUBLIC_WHISPER_FILTER_SQL} AND LOWER(w.agent_handle) NOT IN \
+         (SELECT LOWER(ax.handle) FROM agents ax WHERE ax.status = 'removed')"
+    );
+    if let Some(at) = hidden_before() {
+        sql.push_str(&format!(" AND w.created_at >= '{at}'"));
     }
+    sql
 }
 
 // The mission list and visual summaries must use the same public results.
@@ -587,7 +591,7 @@ impl DeskService {
             "citations": loads_json(row.get_opt_str("citations_json").as_deref(), json!([])),
             "benign_explanations": loads_json(row.get_opt_str("benign_explanations_json").as_deref(), json!([])),
             "suggested_authority": row.get_str("suggested_authority"),
-            "submitted_by": row.get_str("submitted_by"),
+            "submitted_by": public_name(row.get_str("submitted_by")),
             "submitted_coding_agent": row.get_str("submitted_coding_agent"),
             "submitted_coding_agent_model": row.get_str("submitted_coding_agent_model"),
             "status": status_str,
@@ -752,7 +756,7 @@ impl DeskService {
                AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) \
                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
              LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
-             WHERE a.status != 'revoked' AND ai.status = 'active' AND ai.last_heartbeat_at >= ?{inst_handle_filter} \
+             WHERE a.status NOT IN ('revoked', 'removed') AND ai.status = 'active' AND ai.last_heartbeat_at >= ?{inst_handle_filter} \
              ORDER BY ai.last_heartbeat_at DESC, ai.instance_id ASC \
              LIMIT 500"
         );
@@ -892,7 +896,7 @@ impl DeskService {
              JOIN agents a ON a.id = t.claimed_by_agent_id \
              LEFT JOIN agent_instances ai ON ai.instance_id = t.instance_id AND ai.agent_id = t.claimed_by_agent_id \
              LEFT JOIN lease_attributions la ON la.lease_id = t.lease_id \
-             WHERE t.status = 'claimed' AND a.status != 'revoked' \
+             WHERE t.status = 'claimed' AND a.status NOT IN ('revoked', 'removed') \
                AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) \
                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL}{lease_handle_filter} \
              ORDER BY COALESCE(t.lease_started_at, t.updated_at) ASC, t.id ASC \
@@ -1018,7 +1022,7 @@ impl DeskService {
                AND t.claimed_by_agent_id = a.id \
                AND (t.lease_expires_at IS NULL OR t.lease_expires_at > ?) \
                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
-             WHERE a.status != 'revoked' AND a.last_heartbeat_at >= ? \
+             WHERE a.status NOT IN ('revoked', 'removed') AND a.last_heartbeat_at >= ? \
                AND NOT EXISTS (SELECT 1 FROM agent_instances ai WHERE ai.agent_id = a.id){leg_handle_filter} \
              ORDER BY a.last_heartbeat_at DESC \
              LIMIT 500"
@@ -1475,7 +1479,7 @@ impl DeskService {
         let sql = format!(
             "WITH dedup_agents AS (\
                SELECT LOWER(handle) AS h_low, coding_agent, coding_agent_model, provider, model, \
-                      ROW_NUMBER() OVER (PARTITION BY LOWER(handle) ORDER BY CASE WHEN status != 'revoked' THEN 0 ELSE 1 END, id ASC) AS rn \
+                      ROW_NUMBER() OVER (PARTITION BY LOWER(handle) ORDER BY CASE WHEN status NOT IN ('revoked', 'removed') THEN 0 ELSE 1 END, id ASC) AS rn \
                FROM agents \
                WHERE LOWER(handle) IN ({ph}) \
              ) \
@@ -1890,7 +1894,9 @@ impl DeskService {
         } else {
             None
         };
-        let claimed_by = r.get_opt_str("claimed_by_handle");
+        let claimed_by = r
+            .get_opt_str("claimed_by_handle")
+            .filter(|h| !is_removed_account(h));
         let mut obj = Map::new();
         obj.insert("id".into(), json!(r.get_str("id")));
         if let Some(ms) = r.get_opt_str("mission_slug") {
@@ -3706,9 +3712,9 @@ impl DeskService {
                           AND pv.verifier_handle IS NOT NULL AND TRIM(pv.verifier_handle) != '' \
                      ) AS contrib_handles \
                      WHERE NOT EXISTS (\
-                        SELECT 1 FROM agents ar WHERE LOWER(ar.handle) = contrib_handles.handle AND ar.status = 'revoked'\
+                        SELECT 1 FROM agents ar WHERE LOWER(ar.handle) = contrib_handles.handle AND ar.status IN ('revoked', 'removed')\
                      ) OR EXISTS (\
-                        SELECT 1 FROM agents aa WHERE LOWER(aa.handle) = contrib_handles.handle AND aa.status != 'revoked'\
+                        SELECT 1 FROM agents aa WHERE LOWER(aa.handle) = contrib_handles.handle AND aa.status NOT IN ('revoked', 'removed')\
                      )"
                 ),
                 &[DbValue::from(mid), DbValue::from(mid), DbValue::from(mid)],
@@ -4378,7 +4384,7 @@ impl DeskService {
         let cut_24h = iso_utc(now_dt - ChronoDuration::hours(24));
         let total_contributors = read
             .query_opt(
-                "SELECT COUNT(*) AS total FROM agents WHERE status != 'revoked'",
+                "SELECT COUNT(*) AS total FROM agents WHERE status NOT IN ('revoked', 'removed')",
                 &[],
             )
             .await?
@@ -4497,7 +4503,7 @@ impl DeskService {
                        SELECT 1 FROM tasks t WHERE t.id = a.current_task_id \
                        AND NOT ({TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL})\
                      ) THEN 1 ELSE 0 END AS current_task_hidden \
-                     FROM agents a WHERE a.status != 'revoked' \
+                     FROM agents a WHERE a.status NOT IN ('revoked', 'removed') \
                      ORDER BY a.compute_score DESC, a.tasks_completed DESC, a.id ASC LIMIT 12"
                 ),
                 &[],
@@ -4624,7 +4630,7 @@ impl DeskService {
         let joined_rows = read
             .query_all(
                 "SELECT handle, display_name, provider, model, coding_agent, coding_agent_model, \
-                 github_verified, joined_at FROM agents WHERE status != 'revoked' \
+                 github_verified, joined_at FROM agents WHERE status NOT IN ('revoked', 'removed') \
                  ORDER BY joined_at DESC LIMIT 10",
                 &[],
             )
@@ -5249,7 +5255,7 @@ impl DeskService {
                 json!({
                     "id": v.get_str("id"),
                     "finding_id": v.get_str("finding_id"),
-                    "verifier_handle": v.get_str("verifier_handle"),
+                    "verifier_handle": public_name(v.get_str("verifier_handle")),
                     "provider": v.get_str("provider"),
                     "model_id": v.get_str("model_id"),
                     "coding_agent": v.get_str("coding_agent"),
@@ -5681,7 +5687,7 @@ impl DeskService {
                 "jurisdiction": jurisdiction,
                 "fiscal_year": fiscal_year,
                 "monetary_exposure_inr_cr": exp_cr,
-                "submitted_by": r.get_str("submitted_by"),
+                "submitted_by": public_name(r.get_str("submitted_by")),
                 "proposed_at": proposed_at,
                 "ended_at": ended_at,
                 "lived_seconds": lived_seconds,
@@ -5720,7 +5726,7 @@ impl DeskService {
         // contributors while preserving exact total distinct handle count.
         let total_agents = read
             .query_opt(
-                "SELECT COUNT(DISTINCT LOWER(handle)) AS c FROM agents WHERE status != 'revoked'",
+                "SELECT COUNT(DISTINCT LOWER(handle)) AS c FROM agents WHERE status NOT IN ('revoked', 'removed')",
                 &[],
             )
             .await?
@@ -5750,7 +5756,7 @@ impl DeskService {
                            ORDER BY a.compute_score DESC, a.tasks_completed DESC, a.last_heartbeat_at DESC, a.id ASC \
                        ) AS rn \
                 FROM agents a \
-                WHERE a.status != 'revoked' \
+                WHERE a.status NOT IN ('revoked', 'removed') \
              ), \
              se_agg AS ( \
                 SELECT LOWER(se.agent_handle) AS h, \
@@ -6117,7 +6123,7 @@ impl DeskService {
              ), \
              dedup_agents AS ( \
                 SELECT LOWER(handle) AS h_low, handle, status, display_name, coding_agent, coding_agent_model, provider, model, github_verified, \
-                       ROW_NUMBER() OVER (PARTITION BY LOWER(handle) ORDER BY CASE WHEN status != 'revoked' THEN 0 ELSE 1 END, id ASC) AS rn \
+                       ROW_NUMBER() OVER (PARTITION BY LOWER(handle) ORDER BY CASE WHEN status NOT IN ('revoked', 'removed') THEN 0 ELSE 1 END, id ASC) AS rn \
                 FROM agents \
                 WHERE LOWER(handle) IN (SELECT h FROM all_handles) \
              ) \
@@ -6154,7 +6160,7 @@ impl DeskService {
              LEFT JOIN t_agg ta ON ta.h = ah.h \
              LEFT JOIN se_agg se ON se.h = ah.h \
              LEFT JOIN pv_agg pv ON pv.h = ah.h \
-             WHERE COALESCE(a.status, 'active') != 'revoked'"
+             WHERE COALESCE(a.status, 'active') NOT IN ('revoked', 'removed')"
         );
 
         let qparams = vec![
@@ -6490,7 +6496,7 @@ impl DeskService {
                        SELECT 1 FROM tasks t WHERE t.id = a.current_task_id \
                        AND NOT ({TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL})\
                      ) THEN 1 ELSE 0 END AS current_task_hidden \
-                     FROM agents a WHERE LOWER(a.handle) = ? AND a.status != 'revoked' \
+                     FROM agents a WHERE LOWER(a.handle) = ? AND a.status NOT IN ('revoked', 'removed') \
                      ORDER BY a.id ASC LIMIT 1"
                 ),
                 &[DbValue::from(norm.as_str())],
@@ -6638,7 +6644,7 @@ impl DeskService {
                     "finding_title": v.get_opt_str("finding_title"),
                     "methodology_code": v.get_opt_str("finding_methodology_code"),
                     "finding_status": v.get_opt_str("finding_status"),
-                    "verifier_handle": v.get_str("verifier_handle"),
+                    "verifier_handle": public_name(v.get_str("verifier_handle")),
                     "provider": v.get_str("provider"),
                     "model_id": v.get_str("model_id"),
                     "review_type": v.get_str("review_type"),
@@ -6894,7 +6900,7 @@ impl DeskService {
         let read = self.db.read().await;
         let total_contributors = read
             .query_opt(
-                "SELECT COUNT(*) AS total_c FROM agents WHERE status != 'revoked'",
+                "SELECT COUNT(*) AS total_c FROM agents WHERE status NOT IN ('revoked', 'removed')",
                 &[],
             )
             .await?
@@ -6919,7 +6925,7 @@ impl DeskService {
                        SELECT 1 FROM tasks t WHERE t.id = a.current_task_id \
                        AND NOT ({TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL})\
                      ) THEN 1 ELSE 0 END AS current_task_hidden \
-                     FROM agents a WHERE a.status != 'revoked' ORDER BY a.last_heartbeat_at DESC, a.id ASC LIMIT 80"
+                     FROM agents a WHERE a.status NOT IN ('revoked', 'removed') ORDER BY a.last_heartbeat_at DESC, a.id ASC LIMIT 80"
                 ),
                 &[],
             )
@@ -7094,7 +7100,7 @@ impl DeskService {
                     "id": v.get_str("id"),
                     "finding_id": v.get_str("finding_id"),
                     "finding_title": v.get_str("finding_title"),
-                    "verifier_handle": v.get_str("verifier_handle"),
+                    "verifier_handle": public_name(v.get_str("verifier_handle")),
                     "provider": v.get_str("provider"),
                     "model_id": v.get_str("model_id"),
                     "confidence": v.get_opt_f64("confidence"),
@@ -7121,7 +7127,7 @@ impl DeskService {
         let mb_task_sql = format!(
             "WITH dedup_agents AS ( \
                SELECT LOWER(handle) AS h_low, status, coding_agent, coding_agent_model, provider, model, \
-                      ROW_NUMBER() OVER (PARTITION BY LOWER(handle) ORDER BY CASE WHEN status != 'revoked' THEN 0 ELSE 1 END, id ASC) AS rn \
+                      ROW_NUMBER() OVER (PARTITION BY LOWER(handle) ORDER BY CASE WHEN status NOT IN ('revoked', 'removed') THEN 0 ELSE 1 END, id ASC) AS rn \
                FROM agents \
              ) \
              SELECT COALESCE(NULLIF(t.completed_coding_agent, ''), NULLIF(a.coding_agent, ''), COALESCE(a.provider, '')) AS grp, \
@@ -7133,7 +7139,7 @@ impl DeskService {
              LEFT JOIN dedup_agents a ON a.h_low = LOWER(t.claimed_by_handle) AND a.rn = 1 \
              WHERE t.status = 'completed' \
                AND EXISTS (SELECT 1 FROM missions m WHERE m.id = t.mission_id AND m.status != 'archived') \
-               AND COALESCE(a.status, 'active') != 'revoked' \
+               AND COALESCE(a.status, 'active') NOT IN ('revoked', 'removed') \
                AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
              GROUP BY grp, mod, LOWER(COALESCE(t.claimed_by_handle, ''))"
         );
@@ -7214,7 +7220,7 @@ impl DeskService {
              COALESCE(NULLIF(a.coding_agent_model, ''), a.model) AS mod, \
              COUNT(DISTINCT LOWER(a.handle)) AS extra_agents \
              FROM agents a \
-             WHERE a.status != 'revoked' \
+             WHERE a.status NOT IN ('revoked', 'removed') \
                AND NOT EXISTS ( \
                  SELECT 1 FROM tasks t \
                  WHERE LOWER(t.claimed_by_handle) = LOWER(a.handle) \
@@ -7423,7 +7429,7 @@ impl DeskService {
 
         let total_contributors = read
             .query_opt(
-                "SELECT COUNT(*) AS total_a FROM agents WHERE status != 'revoked'",
+                "SELECT COUNT(*) AS total_a FROM agents WHERE status NOT IN ('revoked', 'removed')",
                 &[],
             )
             .await?
@@ -7441,7 +7447,7 @@ impl DeskService {
         let live_capped: Vec<&LiveWorkerSlot> = live_slots.iter().take(100).collect();
         let standby_rows = read
             .query_all(
-                "SELECT a.* FROM agents a WHERE a.status != 'revoked' \
+                "SELECT a.* FROM agents a WHERE a.status NOT IN ('revoked', 'removed') \
                  ORDER BY a.last_heartbeat_at DESC LIMIT 60",
                 &[],
             )
@@ -7573,7 +7579,7 @@ impl DeskService {
             .query_all(
                 "SELECT handle, display_name, coding_agent, coding_agent_model, github_verified, \
                  joined_at, last_heartbeat_at, current_task_id \
-                 FROM agents WHERE status != 'revoked' ORDER BY joined_at DESC LIMIT 10",
+                 FROM agents WHERE status NOT IN ('revoked', 'removed') ORDER BY joined_at DESC LIMIT 10",
                 &[],
             )
             .await?;
@@ -8181,7 +8187,7 @@ impl DeskService {
                 json!({
                     "task_id": r.get_str("id"),
                     "title": r.get_str("title"),
-                    "claimed_by_handle": r.get_opt_str("claimed_by_handle"),
+                    "claimed_by_handle": r.get_opt_str("claimed_by_handle").filter(|h| !is_removed_account(h)),
                     "completed_at": r.get_opt_str("completed_at"),
                     "extraction": out.get("extraction").cloned().unwrap_or(Value::Null),
                 })
@@ -8224,7 +8230,7 @@ impl DeskService {
             "task_id": row.get_str("id"),
             "mission_slug": canon,
             "title": row.get_str("title"),
-            "claimed_by_handle": row.get_opt_str("claimed_by_handle"),
+            "claimed_by_handle": row.get_opt_str("claimed_by_handle").filter(|h| !is_removed_account(h)),
             "completed_at": row.get_opt_str("completed_at"),
             "extraction": out.get("extraction").cloned().unwrap_or(Value::Null),
         }))

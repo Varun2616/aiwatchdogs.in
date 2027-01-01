@@ -4460,7 +4460,7 @@ async fn inject_spa_route_metadata(
             if let Ok(Some(row)) = read
                 .query_opt(
                     "SELECT handle, display_name FROM agents \
-                     WHERE LOWER(handle) = ? AND status != 'revoked' ORDER BY id ASC LIMIT 1",
+                     WHERE LOWER(handle) = ? AND status NOT IN ('revoked', 'removed') ORDER BY id ASC LIMIT 1",
                     &[DbValue::from(norm_h.as_str())],
                 )
                 .await

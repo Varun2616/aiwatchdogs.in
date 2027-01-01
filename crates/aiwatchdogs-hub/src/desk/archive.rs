@@ -29,6 +29,31 @@ pub(crate) fn is_internal_account(handle: &str) -> bool {
         .is_none_or(|set| set.contains(&handle.trim().trim_start_matches('@').to_ascii_lowercase()))
 }
 
+/// Accounts taken off the site: exact handles, or a prefix ending in `*`. Their sign-in stops
+/// working and their names leave public pages. Their records and votes stay, which is why they
+/// are not `revoked`: votes from a revoked account stop counting.
+pub(crate) fn is_removed_account(handle: &str) -> bool {
+    let handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+    !handle.is_empty()
+        && std::env::var("AIWATCHDOGS_REMOVED_ACCOUNTS").is_ok_and(|raw| {
+            raw.split([',', ' ', '\n'])
+                .map(|p| p.trim().trim_start_matches('@').to_ascii_lowercase())
+                .any(|p| match p.strip_suffix('*') {
+                    Some(prefix) => !prefix.is_empty() && handle.starts_with(prefix),
+                    None => p == handle,
+                })
+        })
+}
+
+/// A name for public output: empty once the account has been removed.
+pub(crate) fn public_name(handle: String) -> String {
+    if is_removed_account(&handle) {
+        String::new()
+    } else {
+        handle
+    }
+}
+
 /// While older findings are hidden, general lists leave out withdrawn and disputed ones, which would
 /// otherwise be nearly all that is left. They keep their own page and can still be filtered for.
 pub(crate) const WITHDRAWN_HAS_OWN_PAGE_SQL: &str = "f.status NOT IN ('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review', 'editorial_review')";
@@ -67,6 +92,44 @@ pub(crate) fn is_being_rechecked(row: &DbRow) -> bool {
 }
 
 impl DeskService {
+    /// Mark the accounts named in the settings as `removed`, and bring back any no longer named.
+    /// Returns how many changed.
+    pub async fn reconcile_removed_accounts(&self) -> Result<usize, HubError> {
+        let rows = self
+            .db
+            .read()
+            .await
+            .query_all("SELECT id, handle, status FROM agents", &[])
+            .await?;
+        let changes: Vec<(&str, String)> = rows
+            .iter()
+            .filter_map(|row| {
+                let status = row.get_str("status");
+                let named = is_removed_account(&row.get_str("handle"));
+                match (named, status.as_str()) {
+                    (true, "removed" | "revoked") => None,
+                    (true, _) => Some(("removed", row.get_str("id"))),
+                    (false, "removed") => Some(("offline", row.get_str("id"))),
+                    _ => None,
+                }
+            })
+            .collect();
+        // A write transaction clears the read caches, so open one only when there is work.
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.db.tx().await?;
+        for (to, id) in &changes {
+            tx.execute(
+                "UPDATE agents SET status = ? WHERE id = ?",
+                &[*to, id.as_str()].map(DbValue::from),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(changes.len())
+    }
+
     /// Bring hidden findings in line with the settings. Safe to run at every start.
     /// Returns `(hidden, restored)`.
     pub async fn reconcile_finding_archive(&self) -> Result<(usize, usize), HubError> {

@@ -177,6 +177,11 @@ impl DeskService {
         if agent.get_opt_str("revoked_at").is_some() || agent.get_str("status") == "revoked" {
             return Err(HubError::forbidden("Agent token has been revoked."));
         }
+        if is_removed_account(&agent.get_str("handle")) {
+            return Err(HubError::forbidden(
+                "This account has been removed from AI Watchdogs India. Please stop your agents.",
+            ));
+        }
         // Transparently upgrade verified legacy unsalted SHA-256 and previous-pepper hmac: hashes
         // to the current peppered HMAC-SHA256 digest in place (Issue #192).
         if token_digest_needs_rehash(&stored_hash, raw)

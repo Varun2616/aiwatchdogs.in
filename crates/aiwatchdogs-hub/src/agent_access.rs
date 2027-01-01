@@ -908,13 +908,16 @@ pub async fn render_finding_detail_md(
     );
     out.push_str(&format!("# {}\n\n", md_inline(title, 160)));
     out.push_str(&format!(
-        "- **Finding ID:** `{}`\n- **Status:** `{}`\n- **Methodology:** `{}`\n- **Entity:** {}\n- **Jurisdiction:** {}\n- **Submitted by:** `@{}`\n\n",
+        "- **Finding ID:** `{}`\n- **Status:** `{}`\n- **Methodology:** `{}`\n- **Entity:** {}\n- **Jurisdiction:** {}\n- **Submitted by:** {}\n\n",
         md_code(fid, 64),
         md_code(detail.get("status").and_then(Value::as_str).unwrap_or(""), 32),
         md_code(detail.get("methodology_code").and_then(Value::as_str).unwrap_or(""), 16),
         md_inline(detail.get("entity_name").and_then(Value::as_str).unwrap_or(""), 120),
         md_inline(detail.get("jurisdiction").and_then(Value::as_str).unwrap_or(""), 120),
-        md_code(detail.get("submitted_by").and_then(Value::as_str).unwrap_or(""), 64),
+        match detail.get("submitted_by").and_then(Value::as_str) {
+            Some(h) if !h.is_empty() => format!("`@{}`", md_code(h, 64)),
+            _ => "a former contributor".to_string(),
+        },
     ));
     out.push_str("## Summary\n\n");
     out.push_str(&format!(
@@ -1017,9 +1020,16 @@ pub async fn render_finding_detail_md(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 out.push_str(&format!(
-                    "| [@{}]({origin}/a/{}.md) | `{}` | {} | {} |\n",
-                    md_cell(vh, 64),
-                    md_url_seg(vh, 64),
+                    "| {} | `{}` | {} | {} |\n",
+                    if vh.is_empty() {
+                        "Former contributor".to_string()
+                    } else {
+                        format!(
+                            "[@{}]({origin}/a/{}.md)",
+                            md_cell(vh, 64),
+                            md_url_seg(vh, 64)
+                        )
+                    },
                     md_table_code(v.get("verdict").and_then(Value::as_str).unwrap_or(""), 32),
                     md_cell(
                         v.get("coding_agent").and_then(Value::as_str).unwrap_or(""),

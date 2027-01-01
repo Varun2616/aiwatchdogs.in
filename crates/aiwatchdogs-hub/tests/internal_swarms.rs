@@ -185,6 +185,55 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
     assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (0, 1));
     assert_eq!(hidden(&db).await, ["old-cleared", "old-ours", "old-theirs"]);
 
+    // Removing an account takes its name and sign-in away, and keeps its records and votes.
+    let mut tx = db.tx().await.unwrap();
+    for (id, handle) in [("pv-1", "outsider"), ("pv-2", "ours")] {
+        tx.execute(
+            "INSERT INTO peer_verifications(id,finding_id,contributor_id,verifier_node_id,verifier_handle,verdict,created_at) \
+             SELECT ?, 'withdrawn', handle, id, handle, 'confirm', '2026-11-27' FROM agents WHERE handle = ?",
+            &[id, handle].map(DbValue::from),
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    std::env::set_var("AIWATCHDOGS_REMOVED_ACCOUNTS", "outsid*, someone-else");
+    assert_eq!(desk.reconcile_removed_accounts().await.unwrap(), 1);
+    assert_eq!(desk.reconcile_removed_accounts().await.unwrap(), 0);
+    let err = desk.get_contributor_profile("outsider").await.unwrap_err();
+    assert_eq!(err.status, 404);
+    assert!(desk.get_contributor_profile("ours").await.is_ok());
+    let err = desk
+        .authenticate_agent(Some(&tokens[1]), true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 403);
+    let people = desk.list_contributors("all").await.unwrap();
+    assert_eq!(people["total"], 1);
+    let detail = desk.get_finding_detail("withdrawn").await.unwrap();
+    assert_eq!(detail["title"], "Secret title");
+    assert_eq!(detail["verifications"].as_array().unwrap().len(), 2);
+    for page in [
+        people,
+        detail,
+        desk.get_head().await.unwrap(),
+        desk.get_live().await.unwrap(),
+        desk.get_swarm_live().await.unwrap(),
+        desk.list_graveyard(None, None, 50, 0).await.unwrap(),
+        desk.get_mission_detail("test", None, 0, None, 0)
+            .await
+            .unwrap(),
+    ] {
+        assert!(!page.to_string().contains("outsider"), "{page}");
+    }
+    std::env::set_var("AIWATCHDOGS_REMOVED_ACCOUNTS", ",");
+    assert_eq!(desk.reconcile_removed_accounts().await.unwrap(), 1);
+    assert!(desk.get_contributor_profile("outsider").await.is_ok());
+    assert!(desk
+        .authenticate_agent(Some(&tokens[1]), true)
+        .await
+        .is_ok());
+
     // Turning it off restores everything and leaves the legal hold alone.
     std::env::set_var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE", "off");
     assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (0, 3));
