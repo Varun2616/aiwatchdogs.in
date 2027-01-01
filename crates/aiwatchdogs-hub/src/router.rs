@@ -4161,7 +4161,7 @@ async fn md_back(
     let md = state
         .read_cache
         .get_or_compute("/back.md", &base, || async {
-            Ok::<Value, HubError>(Value::String(render_back_md(&state.desk, &base).await?))
+            Ok::<Value, HubError>(Value::String(render_back_md(&base)))
         })
         .await?
         .as_str()

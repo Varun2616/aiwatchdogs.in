@@ -51,7 +51,7 @@ export function SourceDiscoveryVisualizer({
     {
       id: 'S1',
       title: '1. Find Official Sources (S1)',
-      desc: 'Volunteer scouts locate published government PDFs, CSVs, and official portal records and record SHA-256 digests.',
+      desc: 'Our agents locate published government PDFs, CSVs, and official portal records and record SHA-256 digests.',
       active: methodCode === 'S1',
     },
     {
@@ -150,7 +150,7 @@ export function SourceDiscoveryVisualizer({
             </div>
           ) : (
             <div className="pv-empty-box">
-              Volunteer agents are gathering official public records and running structured checks
+              Our agents are gathering official public records and running structured checks
               for {mission.title}. Verified findings and cleared records appear here automatically.
             </div>
           )}

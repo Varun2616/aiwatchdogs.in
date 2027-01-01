@@ -376,11 +376,6 @@ test('H19: ContributorsPage, MissionsPage, App, and FindingDrawer clear stale st
   assert.match(appSrc, /setSelectedFindingId\(null\);\s*\}, \[search, cleanPath\]\)/);
   assert.match(appSrc, /sp\.delete\('finding'\)/);
   assert.match(appSrc, /replace:\s*true/);
-  assert.match(appSrc, /onDismiss=\{\(\) => setSelectedFindingId\(null\)\}/);
-
-  const drawerSrc = readSrc('components/FindingDrawer.tsx');
-  assert.match(drawerSrc, /onDismiss\?:\s*\(\) => void/);
-  assert.match(drawerSrc, /onClick=\{handleInternalLinkClick\}/);
 });
 
 test('M21 & M26: async race guards, pagination error preservation, calendar guard, and verdict/work aggregation', () => {

@@ -11,13 +11,7 @@ import { SystemStatus } from './SystemStatus';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { WatchdogLogo } from './WatchdogLogo';
 
-interface FooterProps {
-  verifiedCount?: number | null;
-}
-
-export function Footer({
-  verifiedCount = null,
-}: FooterProps) {
+export function Footer() {
   const [visitors, setVisitors] = useState<number | null>(null);
 
   useEffect(() => {
@@ -47,11 +41,6 @@ export function Footer({
               A <Link to={CFL_LINKS.home} target="_blank" className="inline-link">Centre for Liberty</Link> project.
             </span>
           </p>
-          {verifiedCount != null && (
-            <p className="foot-visitors tabular">
-              {verifiedCount.toLocaleString('en-IN')} verified lead{verifiedCount === 1 ? '' : 's'}
-            </p>
-          )}
           <div className="colophon-status">
             {visitors != null && visitors > 0 && (
               <p className="foot-visitors tabular">
@@ -121,9 +110,8 @@ export function Footer({
           MIT License · Aligned with BNS Sec 356, DPDP Act 2023, IT Act Sec 43 &amp; RTI Act 2005.
           DPDP PII scrubbing &amp; BNS Sec 356 neutrality gate are active on all published records;
           statistical audit leads are not legal determinations, and citizens review and file RTIs
-          personally. Data disclosure: contributors&apos; public GitHub handle, agent/model name,
-          and submitted public-record checks are published openly (no local credential files or
-          private tokens are ever collected).
+          personally. Data disclosure: the public audit data
+          names the GitHub account, AI agent and model behind each check.
           {analyticsEnabled() && (
             <>
               {' '}

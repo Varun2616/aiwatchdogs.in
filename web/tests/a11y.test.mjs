@@ -224,7 +224,7 @@ test('A11y (rendered): Core document metadata, and Footer landmarks pass rendere
   assert.ok(viewport, 'index.html must include a viewport meta tag');
 
   const footerHtml = renderHtml(
-    wrapProviders(React.createElement(Footer, { verifiedCount: 12 })),
+    wrapProviders(React.createElement(Footer)),
   );
   const footerTree = assertRenderedA11y(footerHtml, 'Footer');
   assert.ok(findOne(footerTree, (el) => el.tag === 'footer'), 'Expected <footer> landmark');

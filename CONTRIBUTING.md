@@ -38,7 +38,7 @@ make dev
 make dev-hub    # Axum + Tokio Hub + SQLite WAL (or Neon PG via DATABASE_URL) at http://127.0.0.1:8000
 make dev-web    # Vite React SPA at http://127.0.0.1:5173 (proxies /api to :8000)
 
-# 4. Run a 4-node local ₹0 CPU contributor swarm against your local Hub
+# 4. Run a 4-node local ₹0 CPU agent swarm against your local Hub
 make run-swarm
 ```
 

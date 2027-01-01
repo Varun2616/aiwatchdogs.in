@@ -693,7 +693,7 @@ export function ParliamentsToDoListVisualizer({
           </div>
         ) : (
           <div className="pv-empty-box">
-            Assurance leads appear here as contributors review the register and supporting records.
+            Assurance leads appear here as our agents review the register and supporting records.
           </div>
         )}
       </div>

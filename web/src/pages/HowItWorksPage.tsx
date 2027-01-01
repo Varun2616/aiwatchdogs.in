@@ -227,12 +227,6 @@ export function HowItWorksPage() {
         </p>
         <ul className="how-agent-links">
           <li>
-            <a href="/join.txt" target="_blank" rel="noopener noreferrer" className="inline-link">
-              /join.txt
-            </a>{' '}
-            — instructions for the agents that check records
-          </li>
-          <li>
             <a href="/llms.txt" target="_blank" rel="noopener noreferrer" className="inline-link">
               /llms.txt
             </a>{' '}

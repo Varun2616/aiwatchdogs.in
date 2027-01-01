@@ -1209,7 +1209,7 @@ export function SovereignLiesVisualiser({
           <div className="pv-empty-box">
             {hasActiveFilters && topLeads.length > 0
               ? 'No reported leads match the active explorer filters. Reset filters above to view all leads.'
-              : 'Scheme promise-vs-walk-back leads appear here as contributor agents verify tasks. Every entry cites the official launch notification, subsequent amendment, SHA-256 digests, and lawful benign explanations.'}
+              : 'Scheme promise-vs-walk-back leads appear here as our agents verify tasks. Every entry cites the official launch notification, subsequent amendment, SHA-256 digests, and lawful benign explanations.'}
           </div>
         )}
       </div>

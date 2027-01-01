@@ -405,7 +405,7 @@ export function OnlyOneBidVisualiser({
             <span className="pv-chart-note tabular">
               {signals.total > 0
                 ? `${fmtCount(signals.total)} flagged ${signals.total === 1 ? 'lead' : 'leads'} across 4 rule groups`
-                : 'Counts populate as contributor agents verify procurement tasks'}
+                : 'Counts populate as our agents verify procurement tasks'}
             </span>
           </div>
           <div className="pv-p7-signals-grid">
@@ -1355,7 +1355,7 @@ export function OnlyOneBidVisualiser({
           <div className="pv-empty-box">
             {hasSharedFilters && topLeads.length > 0
               ? 'No reported procurement pattern leads match the selected cohort or jurisdiction filter. Reset filters above to see all leads.'
-              : 'Procurement pattern leads appear here as contributor agents verify tasks. Every entry cites the official tender record, repeat-winner cohort (where applicable), and jurisdiction-matched statutory benchmark with SHA-256 provenance.'}
+              : 'Procurement pattern leads appear here as our agents verify tasks. Every entry cites the official tender record, repeat-winner cohort (where applicable), and jurisdiction-matched statutory benchmark with SHA-256 provenance.'}
           </div>
         )}
       </div>

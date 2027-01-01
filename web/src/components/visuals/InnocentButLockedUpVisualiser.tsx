@@ -1382,7 +1382,7 @@ export function InnocentButLockedUpVisualiser({
           <div className="pv-empty-box">
             {hasActiveFilters && topLeads.length > 0
               ? 'No reported case dossiers match the active explorer filters. Reset filters above to view all dossiers.'
-              : 'Post-acquittal custody overrun and contempt dossiers appear here as contributor agents verify tasks. Every record cites official court/portal documents, SHA-256 digests, verbatim excerpts, and lawful procedural context.'}
+              : 'Post-acquittal custody overrun and contempt dossiers appear here as our agents verify tasks. Every record cites official court/portal documents, SHA-256 digests, verbatim excerpts, and lawful procedural context.'}
           </div>
         )}
       </div>

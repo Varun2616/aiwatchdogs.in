@@ -7785,7 +7785,7 @@ mod tests {
                     if st.claim_missing_url.load(Ordering::SeqCst) {
                         axum::Json(json!({
                             "lease_id": format!("lse-audit11-{n}"),
-                            "lease_expires_at": "2026-12-31T00:00:00Z",
+                            "lease_expires_at": "2099-12-31T00:00:00Z",
                             "task": {
                                 "id": format!("tsk-audit11-{n}"),
                                 "methodology_code": "R1",
@@ -7798,7 +7798,7 @@ mod tests {
                     } else {
                         axum::Json(json!({
                             "lease_id": format!("lse-audit11-{n}"),
-                            "lease_expires_at": "2026-12-31T00:00:00Z",
+                            "lease_expires_at": "2099-12-31T00:00:00Z",
                             "task": {
                                 "id": format!("tsk-audit11-{n}"),
                                 "methodology_code": "X1",
@@ -8150,7 +8150,7 @@ mod tests {
                             StatusCode::OK,
                             axum::Json(json!({
                                 "lease_id": format!("lse-skip-{n}"),
-                                "lease_expires_at": "2026-12-31T00:00:00Z",
+                                "lease_expires_at": "2099-12-31T00:00:00Z",
                                 "task": {
                                     "id": format!("tsk-skip-{n}"),
                                     "methodology_code": "R1",

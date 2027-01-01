@@ -34,9 +34,6 @@ const ReleasesPage = lazy(() =>
 const ChangelogPage = lazy(() =>
   import('./pages/ChangelogPage').then((m) => ({ default: m.ChangelogPage })),
 );
-const ContributorsPage = lazy(() =>
-  import('./pages/ContributorsPage').then((m) => ({ default: m.ContributorsPage })),
-);
 const HowItWorksPage = lazy(() =>
   import('./pages/HowItWorksPage').then((m) => ({ default: m.HowItWorksPage })),
 );
@@ -107,8 +104,6 @@ export function resolveRouteTitle(
     return `${report?.title ?? `Finding #${findingId}`} — ${siteSuffix}`;
   }
   if (cleanPath === '/graveyard') return `Withdrawn and disputed findings — ${siteSuffix}`;
-  const handle = matchSingleSegment(cleanPath, '/a/');
-  if (handle) return `@${handle} — Contributors — ${siteSuffix}`;
   if (cleanPath === '/brief') return `Brief — ${siteSuffix}`;
   if (cleanPath === '/releases') return `Releases — ${siteSuffix}`;
   if (cleanPath === '/changelog') return `Changelog — ${siteSuffix}`;
@@ -151,10 +146,6 @@ export function resolveRouteDescription(
   }
   if (cleanPath === '/graveyard') {
     return 'Public audit trail of retracted, disputed, and corrected findings on AI Watchdogs India — errors stay permanently visible.';
-  }
-  const handle = matchSingleSegment(cleanPath, '/a/');
-  if (handle) {
-    return `Public audit ledger and verification record for contributor @${handle} on AI Watchdogs India.`;
   }
   if (cleanPath === '/brief') {
     return 'Executive brief on AI Watchdogs India: mission, deterministic Rust verification, 3-agent cross-model & cross-harness verification, and legal ethics guardrails.';
@@ -281,7 +272,8 @@ function AppShell() {
   }, []);
 
   const isHome = cleanPath === '/';
-  const retiredTarget = RETIRED_ROUTES[cleanPath];
+  const retiredTarget =
+    RETIRED_ROUTES[cleanPath] ?? (matchSingleSegment(cleanPath, '/a/') ? '/how-it-works' : undefined);
 
   useEffect(() => {
     if (retiredTarget) navigate(retiredTarget, { replace: true });
@@ -515,19 +507,6 @@ function AppShell() {
       );
     }
 
-    const agentHandle = matchSingleSegment(cleanPath, '/a/');
-    if (agentHandle) {
-      return (
-        <Suspense fallback={<PageFallback />}>
-          <ContributorsPage
-            handle={agentHandle}
-            onSelectFinding={handleSelectFinding}
-            refreshTick={refreshTick}
-          />
-        </Suspense>
-      );
-    }
-
     if (cleanPath === '/brief') {
       return (
         <Suspense fallback={<PageFallback />}>
@@ -623,7 +602,7 @@ function AppShell() {
         </ErrorBoundary>
       </main>
 
-      <Footer verifiedCount={head?.stats.findings_verified ?? null} />
+      <Footer />
 
       <BackToTop hidden={selectedFindingId != null} />
 
@@ -638,7 +617,6 @@ function AppShell() {
             <FindingDrawer
               findingId={selectedFindingId}
               onClose={handleCloseFinding}
-              onDismiss={() => setSelectedFindingId(null)}
               onRtiCreated={triggerFullRefresh}
             />
           </Suspense>

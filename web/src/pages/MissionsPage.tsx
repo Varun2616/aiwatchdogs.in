@@ -29,7 +29,6 @@ import type {
 } from '../types';
 import {
   METHODOLOGY_DESCRIPTIONS,
-  formatSeconds,
   formatTokens,
   isProposalMission,
   nextProjectCode,
@@ -1308,8 +1307,8 @@ interface TaskFilterRequest {
 function taskSearchCopy(methodologyCode: string): { placeholder: string; label: string } {
   if (methodologyCode === WEBSITE_METHOD) {
     return {
-      placeholder: 'Search batch #, domain range, ID, or agent',
-      label: 'Search website batches by number, domain range, ID, or agent',
+      placeholder: 'Search batch #, domain range or ID',
+      label: 'Search website batches by number, domain range or ID',
     };
   }
   if (methodologyCode === UNION_BUDGET_METHOD) {
@@ -1433,8 +1432,6 @@ function TaskTableHead() {
         <th scope="col">Task</th>
         <th scope="col">Type</th>
         <th scope="col">Status</th>
-        <th scope="col">Compute</th>
-        <th scope="col">Agent</th>
       </tr>
     </thead>
   );
@@ -1447,9 +1444,6 @@ function TaskRow({
   detail: MissionItem;
   task: MissionTask;
 }) {
-  const u = t.usage;
-  const secs = u?.agent_seconds ?? u?.hub_seconds;
-  const contributor = t.claimed_by_handle ?? t.claimed_by;
   const statusTag = getTaskTag(t.status);
   const taskMethod = (t.methodology_code || detail.methodology_code || '').toUpperCase();
   const workTag = getWorkTypeTag(t.work_type || t.task_type, taskMethod);
@@ -1526,30 +1520,6 @@ function TaskRow({
           {statusTag.label}
         </span>
       </td>
-      <td className="tabular project-task-compute" data-label="Compute" title={t.estimate_basis}>
-        {u && u.tokens_used != null ? (
-          <span>
-            {formatTokens(u.tokens_used)} used
-            {secs != null ? ` · ${formatSeconds(secs)}` : ''}
-          </span>
-        ) : t.estimated_tokens != null ? (
-          <span className="not-reported">~{formatTokens(t.estimated_tokens)} est.</span>
-        ) : (
-          <span className="not-reported">—</span>
-        )}
-      </td>
-      <td className="project-task-agent" data-label="Agent">
-        {contributor ? (
-          <Link
-            to={`/a/${encodeURIComponent(contributor)}`}
-            style={{ textDecoration: 'underline', textUnderlineOffset: 3 }}
-          >
-            @{contributor}
-          </Link>
-        ) : (
-          <span className="not-reported">—</span>
-        )}
-      </td>
     </tr>
   );
 }
@@ -1611,8 +1581,7 @@ function ClientFilteredTasks({ detail, filterRequest }: ProjectComputeProps) {
         (t) =>
           !q ||
           (t.title ?? '').toLowerCase().includes(q) ||
-          String(t.id).toLowerCase().includes(q) ||
-          (t.claimed_by_handle ?? t.claimed_by ?? '').toLowerCase().includes(q),
+          String(t.id).toLowerCase().includes(q),
       )
       .sort(byTitleThenId);
   }, [tasks, filter, query]);
@@ -1657,7 +1626,7 @@ function ClientFilteredTasks({ detail, filterRequest }: ProjectComputeProps) {
           className="filter-bar task-filter-bar"
           {...webMcpFormAttrs(
             'filter_project_tasks',
-            `Filter or search tasks on project ${detail.slug} by state, force, task ID, or contributor.`,
+            `Filter or search tasks on project ${detail.slug} by state, force, or task ID.`,
           )}
           onSubmit={(e) => e.preventDefault()}
         >
@@ -1687,7 +1656,7 @@ function ClientFilteredTasks({ detail, filterRequest }: ProjectComputeProps) {
               setQuery(e.target.value.slice(0, MAX_TASK_SEARCH_LENGTH));
               setTablePage(0);
             }}
-            {...webMcpFieldAttrs('Search term matching task title, task ID, or agent handle')}
+            {...webMcpFieldAttrs('Search term matching task title or task ID')}
           />
           {query.length >= MAX_TASK_SEARCH_LENGTH - 25 && (
             <span
@@ -1758,16 +1727,6 @@ function ClientFilteredTasks({ detail, filterRequest }: ProjectComputeProps) {
                       <span className={plannedTag.badgeClass} title={plannedTag.description}>
                         {plannedTag.label}
                       </span>
-                    </td>
-                    <td
-                      className="tabular project-task-compute"
-                      data-label="Compute"
-                      title={p.estimate_basis}
-                    >
-                      <span className="not-reported">~{formatTokens(p.estimated_tokens)} est.</span>
-                    </td>
-                    <td className="project-task-agent" data-label="Agent">
-                      <span className="not-reported">—</span>
                     </td>
                   </tr>
                 );

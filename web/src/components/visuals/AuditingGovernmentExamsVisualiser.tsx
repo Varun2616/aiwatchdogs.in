@@ -1548,14 +1548,14 @@ export function AuditingGovernmentExamsVisualiser({
           </h3>
           <span className="pv-chart-note">
             {isCorpusFallback
-              ? 'Indexed corpus preview (awaiting live swarm execution) — original schedule vs. conduct notice'
+              ? 'Indexed corpus preview (not checked by our agents yet) — original schedule vs. conduct notice'
               : 'Verified and in-review exam conduct dossiers with SHA-256 provenance'}
           </span>
         </div>
 
         {isCorpusFallback && allLeads.length > 0 ? (
           <div className="pv-p9-fallback-banner" role="status">
-            <strong>Corpus preview ledger:</strong> Live volunteer submissions have not been logged
+            <strong>Corpus preview ledger:</strong> Our agents have not logged checks
             for these tasks yet. Showing{' '}
             {isLeadsPreviewTruncated
               ? `a ${fmtCount(allLeads.length)}-row preview out of ${fmtCount(leadsPreviewTotal)} non-flawless exam records`
@@ -1853,7 +1853,7 @@ export function AuditingGovernmentExamsVisualiser({
                 ? isLeadsPreviewTruncated
                   ? `No records in this ${fmtCount(allLeads.length)}-row preview slice match your active filter combination (${fmtCount(leadsPreviewTotal)} ${isCorpusFallback ? 'disrupted exams exist in the full corpus' : 'published findings exist'}). Reset filters above to view the preview rows or search the complete task queue below.`
                   : 'No audited exams match your active filter combination. Reset filters above to view all records.'
-                : 'Audited Indian government exam records appear here once the hub loads the P9 corpus or contributor agents submit verified results.'}
+                : 'Audited Indian government exam records appear here once the hub loads the P9 corpus or our agents submit verified results.'}
           </div>
         )}
       </div>

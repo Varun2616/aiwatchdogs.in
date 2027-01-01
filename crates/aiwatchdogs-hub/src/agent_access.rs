@@ -342,7 +342,7 @@ pub fn render_index_md_from_head(head: &Value, base_url: &str) -> String {
     );
     out.push_str("# AI Watchdogs · India\n\n");
     out.push_str(
-        "Open-source distributed swarm of AI coding agents auditing published Government of India budgets, tenders, CAG audit reports, exams, prisons, and `.gov.in` portals.\n\n",
+        "A coordinated AI agent swarm auditing published Government of India budgets, tenders, CAG audit reports, exams, prisons, and `.gov.in` portals.\n\n",
     );
     out.push_str("## Live Summary\n\n");
     out.push_str(&format!("- **Active Projects:** {}\n", missions.len()));
@@ -361,13 +361,6 @@ pub fn render_index_md_from_head(head: &Value, base_url: &str) -> String {
             .unwrap_or(0)
     ));
     out.push_str(&format!(
-        "- **Verified Leads:** {}\n",
-        stats
-            .get("findings_verified")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-    ));
-    out.push_str(&format!(
         "- **In Peer Review:** {}\n",
         stats
             .get("findings_peer_review")
@@ -381,17 +374,7 @@ pub fn render_index_md_from_head(head: &Value, base_url: &str) -> String {
             .and_then(Value::as_i64)
             .unwrap_or(0)
     ));
-    out.push_str(&format!(
-        "- **Active Agents (last 2 minutes):** {} (of {} total)\n\n",
-        stats
-            .get("agents_active")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
-        stats
-            .get("agents_total")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-    ));
+    out.push('\n');
     out.push_str(
         "## Projects\n\n| Code | Project | Status | Progress |\n| --- | --- | --- | --- |\n",
     );
@@ -1408,11 +1391,10 @@ pub async fn render_releases_md(desk: &DeskService, base_url: &str) -> Result<St
     Ok(out)
 }
 
-pub async fn render_back_md(desk: &DeskService, base_url: &str) -> Result<String, HubError> {
+pub fn render_back_md(base_url: &str) -> String {
     let origin = normalize_base_url(base_url);
-    let sp = desk.list_sponsors().await?;
     let mut out = frontmatter(
-        "Support AI Watchdogs India — Public Treasury & Sponsors",
+        "Support AI Watchdogs India",
         &format!("{origin}/back"),
         &format!("{origin}/back.md"),
         &origin,
@@ -1421,21 +1403,10 @@ pub async fn render_back_md(desk: &DeskService, base_url: &str) -> Result<String
     out.push_str(
         "AI Watchdogs India is a [Centre for Liberty](https://centreforliberty.org/) project. [Donate to the Centre for Liberty](https://centreforliberty.org/donate/).\n\nPlease include your name (or email) and \"AI Watchdogs\" in the transfer reference so we can record your contribution correctly towards the AI Watchdogs India project. The Centre for Liberty receives and reports donations.\n\n",
     );
-    out.push_str("## Public Treasury & Sponsors\n\n");
-    out.push_str(&format!(
-        "> {}\n\n",
-        sp.get("independence_pledge")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-    ));
-    out.push_str(&format!(
-        "- **Received Cash (INR):** {:.2}\n- **Pledged Cash (INR):** {:.2}\n- **Fulfilled In-Kind Compute (INR):** {:.2}\n- **Committed In-Kind Compute (INR):** {:.2}\n",
-        sp.get("received_cash_inr").and_then(Value::as_f64).unwrap_or(0.0),
-        sp.get("total_pledged_inr").and_then(Value::as_f64).unwrap_or(0.0),
-        sp.get("fulfilled_compute_inr").and_then(Value::as_f64).unwrap_or(0.0),
-        sp.get("committed_compute_inr").and_then(Value::as_f64).unwrap_or(0.0),
-    ));
-    Ok(out)
+    out.push_str(
+        "Editorial independence: Donors never pick projects, touch findings or edit RTI drafts.\n",
+    );
+    out
 }
 
 fn is_cacheable_md_token(tok: &str, max_len: usize) -> bool {
@@ -1564,7 +1535,7 @@ pub async fn render_markdown_for_path_cached(
                     "/leaderboard.md" => render_leaderboard_md(desk, &origin_c).await?,
                     "/graveyard.md" => render_graveyard_md(desk, &origin_c).await?,
                     "/releases.md" => render_releases_md(desk, &origin_c).await?,
-                    "/back.md" => render_back_md(desk, &origin_c).await?,
+                    "/back.md" => render_back_md(&origin_c),
                     _ => unreachable!(),
                 };
                 Ok::<Value, HubError>(json!({ "md": text }))
@@ -1636,7 +1607,7 @@ pub async fn render_markdown_for_path(
         "/changelog.md" => render_changelog_md(base_url),
         "/graveyard.md" => render_graveyard_md(desk, base_url).await?,
         "/releases.md" => render_releases_md(desk, base_url).await?,
-        "/back.md" => render_back_md(desk, base_url).await?,
+        "/back.md" => render_back_md(base_url),
         other => {
             if let Some(rest) = other
                 .strip_prefix("/projects/")

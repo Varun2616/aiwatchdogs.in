@@ -372,11 +372,9 @@ test('WEB-08, WEB-21, WEB-22: FindingDrawer renders secondary/evidence_urls, ali
     assert.match(html, /https:\/\/example\.gov\.in\/corrigendum\.pdf/);
     assert.match(html, /https:\/\/example\.gov\.in\/annexure\.pdf/);
 
-    // WEB-22: normalized handles and no /a/peer-node dead link
-    assert.match(html, /href="\/a\/alice"[^>]*>@alice</);
-    assert.match(html, /href="\/a\/bob"[^>]*>@bob</);
-    assert.doesNotMatch(html, /href="\/a\/peer-node"/, 'Synthetic peer-node must not link to /a/peer-node');
-    assert.doesNotMatch(html, /@@alice|@@bob/, 'Handles must not double-prefix @');
+    // Contributor names and profile links are no longer shown on records
+    assert.doesNotMatch(html, /href="\/a\//);
+    assert.doesNotMatch(html, /@alice|@bob|peer-node|swarm node/);
 
     // WEB-21: Clearing Target Public Authority must NOT show "Preview Personal Draft"
     const rtiInput = mounted.container.querySelector('.drawer-rti-input');

@@ -684,7 +684,6 @@ export function ProjectProgressWidget({
                   const isHovered = hoveredTileIdx === globalIdx;
                   const isBucketFiltered =
                     activeBucket !== null && activeBucket !== 'review' && activeBucket !== bucket;
-                  const contributor = task.claimed_by_handle || task.claimed_by;
 
                   return (
                     <button
@@ -698,7 +697,7 @@ export function ProjectProgressWidget({
                       }}
                       onClick={() => handleTileClick(task, bucket, globalIdx)}
                       aria-describedby={isHovered ? mosaicTooltipId : undefined}
-                      aria-label={`${task.title || `Task ${globalIdx + 1}`}: ${taskTag.label}${recurring ? '' : `, ${fmtPct(tileWeightPct)} of project`}${contributor ? `, by @${contributor}` : ''}${isOpen && onCopyTaskPrompt ? '. Select to copy 1-line prompt' : ''}`}
+                      aria-label={`${task.title || `Task ${globalIdx + 1}`}: ${taskTag.label}${recurring ? '' : `, ${fmtPct(tileWeightPct)} of project`}${isOpen && onCopyTaskPrompt ? '. Select to copy 1-line prompt' : ''}`}
                     >
                       {isCopied ? <Check size={11} aria-hidden="true" /> : null}
                     </button>
@@ -720,12 +719,6 @@ export function ProjectProgressWidget({
                         ? `Check ${((hoveredTileIdx ?? 0) + 1).toLocaleString('en-IN')} of ${projectTaskTotal.toLocaleString('en-IN')}`
                         : `1 / ${projectTaskTotal.toLocaleString('en-IN')} (${fmtPct(tileWeightPct)})`}
                     </span>
-                    {hoveredTile.claimed_by_handle || hoveredTile.claimed_by ? (
-                      <>
-                        <span>·</span>
-                        <span>@{hoveredTile.claimed_by_handle || hoveredTile.claimed_by}</span>
-                      </>
-                    ) : null}
                   </div>
                   {hoveredTileBucket === 'queued' && onCopyTaskPrompt ? (
                     <div className="pv-tooltip-hint">Select tile to copy 1-line prompt</div>
@@ -756,11 +749,6 @@ export function ProjectProgressWidget({
                           ? `Check ${((hoveredTileIdx ?? 0) + 1).toLocaleString('en-IN')} of ${projectTaskTotal.toLocaleString('en-IN')} · ongoing ${freqWord} audit`
                           : `1 / ${projectTaskTotal.toLocaleString('en-IN')} · ${fmtPct(tileWeightPct)} of project`}
                       </span>
-                      {hoveredTile.claimed_by_handle || hoveredTile.claimed_by ? (
-                        <span className="pv-inspector-actor">
-                          @{hoveredTile.claimed_by_handle || hoveredTile.claimed_by}
-                        </span>
-                      ) : null}
                       {hoveredTileBucket === 'queued' && onCopyTaskPrompt ? (
                         <span className="pv-inspector-cta">
                           <Copy size={11} aria-hidden="true" />

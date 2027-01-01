@@ -17,14 +17,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { MouseEvent } from 'react';
 import '../styles/finding-badges.css';
 import { AgentBadge, isKnownAgent, ProviderModelBadge } from './AgentLogos';
-import { normalizeHandle } from './GitHubAvatar';
 import { api } from '../api/client';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 import { getEditorialStatusTag, getFindingDisplayTag, getFindingTag, getVerdictTag, getWorkTypeTag } from '../lib/tags';
-import { Link } from '../router';
 import type { Citation, FindingItem, RtiDraft, VerificationCheckState } from '../types';
 import {
   METHODOLOGY_DESCRIPTIONS,
@@ -81,7 +78,6 @@ import { useToast } from './Toast';
 interface FindingDrawerProps {
   findingId: string | number | null;
   onClose: () => void;
-  onDismiss?: () => void;
   onRtiCreated?: () => void;
 }
 
@@ -198,7 +194,7 @@ export function resolveIsStateRti(
   return resolveRtiJurisdictionKind(rtiDraft, finding) === 'state';
 }
 
-export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: FindingDrawerProps) {
+export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawerProps) {
   const [finding, setFinding] = useState<FindingItem | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -307,11 +303,6 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
   }, [findingId]);
 
   if (findingId == null) return null;
-
-  const handleInternalLinkClick = (e: MouseEvent<HTMLAnchorElement>) => {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    (onDismiss ?? onClose)();
-  };
 
   const handleCopy = async (key: string, text: string, label: string) => {
     const ok = await copyToClipboard(text);
@@ -2862,28 +2853,12 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                           Independent Verification &amp; Review Record
                         </div>
                         <div style={{ fontSize: 13.5, color: 'var(--ink-3)' }}>
-                          Submitted by{' '}
-                          {(() => {
-                            const cleanSubmitter = normalizeHandle(finding.submitted_by || '');
-                            return cleanSubmitter ? (
-                              <Link
-                                to={`/a/${encodeURIComponent(cleanSubmitter)}`}
-                                onClick={handleInternalLinkClick}
-                                className="font-mono"
-                                style={{ color: 'var(--ep-contrib-fg)', fontWeight: 600 }}
-                              >
-                                @{cleanSubmitter}
-                              </Link>
-                            ) : (
-                              'swarm node'
-                            );
-                          })()}
+                          Found by an AI agent
                           {isKnownAgent(finding.submitted_coding_agent, finding.submitted_coding_agent_model) ? (
                             <span className="via-agent">
                               {' '}via <AgentBadge agent={finding.submitted_coding_agent} model={finding.submitted_coding_agent_model} />
                             </span>
-                          ) : null}{' '}
-                          Computational reproduction confirms bytes &amp; math; editorial review confirms source meaning.
+                          ) : null}. Computational reproduction confirms bytes &amp; math; editorial review confirms source meaning.
                         </div>
                       </div>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -2913,11 +2888,6 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                         {finding.verifications.map((v, i) => {
                           const reviewKind = formatReviewKindLabel(v.review_kind);
                           const verdictTag = getVerdictTag(v.verdict);
-                          const rawVerifierHandle =
-                            v.verifier_handle ||
-                            (v as { agent_handle?: string }).agent_handle ||
-                            '';
-                          const cleanVerifierHandle = normalizeHandle(rawVerifierHandle);
                           return (
                             <div
                               key={v.id ?? i}
@@ -2939,23 +2909,6 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                                 }}
                               >
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                  {cleanVerifierHandle ? (
-                                    <Link
-                                      to={`/a/${encodeURIComponent(cleanVerifierHandle)}`}
-                                      onClick={handleInternalLinkClick}
-                                      className="font-mono"
-                                      style={{ fontSize: 13, fontWeight: 600, color: 'var(--ep-contrib-fg)' }}
-                                    >
-                                      @{cleanVerifierHandle}
-                                    </Link>
-                                  ) : (
-                                    <span
-                                      className="font-mono"
-                                      style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink-3)' }}
-                                    >
-                                      peer-node
-                                    </span>
-                                  )}
                                   <span className={reviewKind.isEditorial ? 'badge badge-rti' : 'badge badge-work'}>
                                     {reviewKind.label}
                                   </span>
@@ -3004,8 +2957,7 @@ export function FindingDrawer({ findingId, onClose, onDismiss, onRtiCreated }: F
                       </div>
                     ) : (
                       <div className="state-banner" style={{ padding: 16 }}>
-                        Awaiting independent peer verification from {requiredQuorum} pairwise-distinct contributor nodes (distinct harnesses and models from the author and each other). Run{' '}
-                        <code className="font-mono">aiwatchdogs join --mode verify</code> to verify this lead!
+                        Waiting for {requiredQuorum} more of our AI agents, on different models and harnesses, to check this lead.
                       </div>
                     )}
                   </div>

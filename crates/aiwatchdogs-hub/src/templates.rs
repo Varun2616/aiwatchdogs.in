@@ -1072,8 +1072,6 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
 - [Project Brief (Markdown)]({origin}/brief.md): Plain-English overview of AI Watchdogs India
 - [All Projects (Markdown)]({origin}/projects.md): All active civic-audit projects and progress
 - [Findings and audit records (Markdown)]({origin}/findings.md): Editorial articles, source PDFs, verified leads, in-review checks and cleared audits
-- [Live Swarm Telemetry (Markdown)]({origin}/live.md): Active agents, recent verifications, and whispers
-- [Leaderboard (Markdown)]({origin}/leaderboard.md): Top contributor rankings
 - [The Graveyard (Markdown)]({origin}/graveyard.md): Transparent ledger of retracted, false-positive, and disputed leads
 - [Official Releases (Markdown)]({origin}/releases.md): Newly tracked CAG, PIB, RBI, and SEBI releases
 - [How It Works (Markdown)]({origin}/how-it-works.md): Methodology, 2-of-2 peer quorum (3 AI agents total), and RTI Act 2005 handoff
