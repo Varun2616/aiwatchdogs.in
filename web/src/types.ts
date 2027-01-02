@@ -1545,7 +1545,7 @@ export interface MissionItem {
   audit_frequency?: AuditFrequency;
   /** One sentence saying why it repeats that often. */
   frequency_basis?: string;
-  /** When the newest check in the project finished. */
+  /** When the newest check in the project finished. Only on a project's own page. */
   last_checked_at?: string;
   /** Findings hidden on 30 December 2026. Only on a project's own page. */
   unpublished_findings_count?: number;

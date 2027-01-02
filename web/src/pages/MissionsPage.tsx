@@ -1016,7 +1016,6 @@ export function MissionsPage({
                 {m.posted_by.handle ? ` (${m.posted_by.handle})` : ''}
               </>
             ) : null}
-            {m.last_checked_at ? ` · Last check ${formatDateShort(m.last_checked_at)}` : ''}
           </span>
         </div>
 

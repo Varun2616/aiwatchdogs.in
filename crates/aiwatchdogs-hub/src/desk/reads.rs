@@ -446,6 +446,10 @@ fn format_models_used_list(acc_map: HashMap<(String, String), ModelUsageAcc>) ->
         .collect()
 }
 
+/// When the newest check in a project finished. Must be answered from an index alone.
+const LAST_CHECKED_SQL: &str = "SELECT MAX(completed_at) AS at FROM tasks \
+     WHERE mission_id = ? AND status = 'completed'";
+
 impl DeskService {
     // -----------------------------------------------------------------------
     // Serializers & Public Read Plane
@@ -3399,7 +3403,6 @@ impl DeskService {
             "peer_checks_done": pv_done,
             "peer_checks_open": pv_open,
             "created_at": r.get_str("created_at"),
-            "last_checked_at": Some(r.get_str("last_checked_at")).filter(|at| !at.is_empty()),
         })
     }
 
@@ -3421,13 +3424,6 @@ impl DeskService {
                 FROM tasks t \
                 JOIN target_missions tm ON tm.id = t.mission_id \
                 WHERE t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
-                GROUP BY t.mission_id \
-             ), \
-             lc_agg AS ( \
-                SELECT t.mission_id, MAX(t.completed_at) AS last_checked_at \
-                FROM tasks t \
-                JOIN target_missions tm ON tm.id = t.mission_id \
-                WHERE t.status = 'completed' \
                 GROUP BY t.mission_id \
              ), \
              f_agg AS ( \
@@ -3456,12 +3452,10 @@ impl DeskService {
                     COALESCE(fa.visible_cleared_tasks, 0) AS visible_cleared_tasks, \
                     COALESCE(ta.pv_total, 0) AS pv_total, \
                     COALESCE(ta.pv_done, 0) AS pv_done, \
-                    COALESCE(ta.pv_open, 0) AS pv_open, \
-                    lc.last_checked_at AS last_checked_at \
+                    COALESCE(ta.pv_open, 0) AS pv_open \
              FROM target_missions m \
              LEFT JOIN t_agg ta ON ta.mission_id = m.id \
-             LEFT JOIN f_agg fa ON fa.mission_id = m.id \
-             LEFT JOIN lc_agg lc ON lc.mission_id = m.id"
+             LEFT JOIN f_agg fa ON fa.mission_id = m.id"
         )
     }
 
@@ -3632,6 +3626,14 @@ impl DeskService {
             } else {
                 0
             };
+            // Kept out of the project list query: reading every completed task there made the
+            // list take over a minute on the live database.
+            let last_checked_at = read
+                .query_opt(LAST_CHECKED_SQL, &[DbValue::from(mid)])
+                .await?
+                .map(|r| r.get_str("at"))
+                .filter(|at| !at.is_empty())
+                .map_or(Value::Null, Value::String);
             let f_rows = read
             .query_all(
                 &format!(
@@ -3716,6 +3718,7 @@ impl DeskService {
             out.insert("findings_total".into(), json!(f_total));
             out.insert("findings_listed".into(), json!(findings_listed));
             out.insert("unpublished_findings_count".into(), json!(unpublished));
+            out.insert("last_checked_at".into(), last_checked_at);
             out.insert("findings_offset".into(), json!(f_off));
             out.insert(
                 "findings_truncated".into(),
@@ -9409,6 +9412,21 @@ mod tests {
             DeskService::mission_summary_select_sql("m.status != 'archived'")
         );
         let eqp_list = explain(&read, &list_sql, &[]).await;
+        let eqp_last = explain(&read, LAST_CHECKED_SQL, &[DbValue::from("m")]).await;
+        assert!(
+            eqp_last.contains("COVERING INDEX"),
+            "last check date must be read from an index alone: {eqp_last}"
+        );
+        // Every pass over tasks, not only the first, must stay inside a covering index.
+        assert!(
+            !eqp_list
+                .split(" | ")
+                .any(
+                    |step| (step.starts_with("SCAN t ") || step.starts_with("SEARCH t "))
+                        && !step.contains("COVERING INDEX")
+                ),
+            "project list must not read whole task rows: {eqp_list}"
+        );
         assert!(
             eqp_list.contains("COVERING INDEX idx_tasks_mission_summary_cover_v46"),
             "mission_summary t_agg must use covering idx_tasks_mission_summary_cover_v46: {eqp_list}"
