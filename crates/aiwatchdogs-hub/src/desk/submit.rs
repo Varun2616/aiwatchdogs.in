@@ -850,7 +850,7 @@ impl DeskService {
             .authenticate_agent(Some(raw_token), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
-        ensure_internal_account(&agent_pre)?;
+        self.require_internal_account(&agent_pre, "submit").await?;
         let aid = agent_pre.get_str("id");
 
         // VB-C01: Reject any NUL byte (`\0`) in JSON keys or string values (and >32 nesting depth)

@@ -2,7 +2,27 @@
 use aiwatchdogs_hub::db::{Database, DbValue};
 use aiwatchdogs_hub::desk::{ClaimParams, DeskService, FindingListParams};
 use aiwatchdogs_hub::sse::SSEBroker;
+use aiwatchdogs_hub::{create_hub, HubConfig};
+use axum::body::{to_bytes, Body};
+use axum::http::Request;
+use axum::Router;
 use serde_json::json;
+use tower::ServiceExt;
+
+async fn get(app: &Router, path: &str, token: Option<&String>) -> String {
+    let mut req = Request::builder().uri(path);
+    if let Some(t) = token {
+        req = req.header("X-Agent-Token", t);
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "{path}");
+    let body = to_bytes(res.into_body(), 4 << 20).await.unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
 
 async fn add(db: &Database, id: &str, by: &str, status: &str, at: &str) {
     let mut tx = db.tx().await.unwrap();
@@ -179,6 +199,64 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
         .await
         .unwrap_err();
     assert_eq!(err.status, 403);
+
+    // So are its "still working" signals, and every refusal is counted without naming anyone.
+    let err = desk
+        .heartbeat("x", Some(&tokens[1]), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 403);
+    let err = desk
+        .register_agent(
+            &json!({"handle": "outsider"}),
+            url,
+            Some(&tokens[1]),
+            None,
+            "198.51.100.2",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 403);
+    let refused = desk.refused_attempts().await.unwrap();
+    assert_eq!(refused["audit_work_open"], false);
+    assert_eq!(refused["days"][0]["account_attempts"], 4);
+    assert_eq!(refused["days"][0]["accounts"], 1);
+    assert_eq!(refused["days"][0]["sign_up_attempts"], 1);
+    assert!(!refused.to_string().contains("outsider"));
+
+    // Only our own accounts get the agent instructions.
+    let (app, _) = create_hub(HubConfig {
+        db_path: Some(tmp.path().join("a.db")),
+        database_url: None,
+        projects_dir: None,
+        web_dist: None,
+        public_url: Some(url.to_string()),
+        read_only: false,
+        require_postgres: false,
+        sync_projects_on_start: false,
+    })
+    .await
+    .unwrap();
+    for (path, full) in [
+        ("/join.txt", "QUICKSTART"),
+        ("/join.sh", "CSC_INSTALL_SHA256"),
+    ] {
+        for (token, sees_all) in [
+            (None, false),
+            (Some(&tokens[1]), false),
+            (Some(&tokens[0]), true),
+        ] {
+            let body = get(&app, path, token).await;
+            assert_eq!(body.contains(full), sees_all, "{path} {token:?}");
+            assert_eq!(body.contains("CLOSED TO THE PUBLIC"), !sees_all);
+            assert_eq!(body.contains("discord.gg"), !sees_all);
+        }
+    }
+    let card = get(&app, "/.well-known/crowdsourcecompute.json", None).await;
+    assert!(card.contains("\"accepting_contributors\":false"));
+    assert!(!card.contains("/v1/agents/register"));
+    let md = get(&app, "/get-involved.md", None).await;
+    assert!(md.contains("#findings"));
 
     // Naming another account as ours brings back its unchecked leads only.
     std::env::set_var("AIWATCHDOGS_INTERNAL_ACCOUNTS", "ours,outsider");

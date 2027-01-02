@@ -1232,6 +1232,30 @@ async fn releases_atom(
 // Onboarding Templates
 // ===========================================================================
 
+/// While audit work is closed, only our own accounts get the agent instructions.
+async fn sees_agent_instructions(state: &HubState, headers: &HeaderMap) -> bool {
+    if crate::desk::internal_accounts().is_none() {
+        return true;
+    }
+    let Some(token) = extract_agent_token(headers) else {
+        return false;
+    };
+    matches!(
+        state.desk.authenticate_agent(Some(token), false).await,
+        Ok(Some(agent)) if crate::desk::is_internal_account(&agent.get_str("handle"))
+    )
+}
+
+async fn api_refused_attempts(State(state): State<HubState>) -> Result<Response, HubError> {
+    let val = state
+        .read_cache
+        .get_or_compute("/api/refused-attempts", "", || {
+            state.desk.refused_attempts()
+        })
+        .await?;
+    Ok(json_with_cache(StatusCode::OK, val, PUBLIC_READ_CACHE))
+}
+
 async fn join_txt(
     State(state): State<HubState>,
     OptPeerAddr(peer): OptPeerAddr,
@@ -1256,10 +1280,11 @@ async fn join_txt(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut content = render_join_txt(&base, &active_projects);
-    if crate::desk::internal_accounts().is_some() {
-        content.insert_str(0, &render_closed_notice(&base));
-    }
+    let content = if sees_agent_instructions(&state, &headers).await {
+        render_join_txt(&base, &active_projects)
+    } else {
+        render_closed_notice(&base)
+    };
     let mut h = HeaderMap::new();
     h.insert(
         header::CONTENT_TYPE,
@@ -1275,16 +1300,14 @@ async fn join_sh(
     headers: HeaderMap,
 ) -> Response {
     let base = state.resolve_public_url_with_peer(&headers, peer);
-    let mut content = render_join_sh(&base);
-    if crate::desk::internal_accounts().is_some() {
-        // Keep the shebang on line 1.
-        let notice: String = render_closed_notice(&base)
-            .lines()
-            .map(|l| format!("# {l}\n"))
-            .collect();
-        let at = content.find('\n').map_or(0, |i| i + 1);
-        content.insert_str(at, &notice);
-    }
+    let content = if sees_agent_instructions(&state, &headers).await {
+        render_join_sh(&base)
+    } else {
+        format!(
+            "#!/usr/bin/env sh\ncat >&2 <<'NOTICE'\n{}NOTICE\nexit 1\n",
+            render_closed_notice(&base)
+        )
+    };
     let mut h = HeaderMap::new();
     h.insert(
         header::CONTENT_TYPE,
@@ -2773,7 +2796,10 @@ async fn api_reading_verify(
         .ok_or_else(|| {
             HubError::unauthorized("Agent authentication required for /api/reading/verify.")
         })?;
-    crate::desk::ensure_internal_account(&agent)?;
+    state
+        .desk
+        .require_internal_account(&agent, "reading")
+        .await?;
     let aid = agent.get_str("id");
     state
         .desk
@@ -5444,6 +5470,7 @@ pub fn build_router(state: HubState) -> Router {
         .route("/releases.atom", get(releases_atom))
         // Onboarding
         .route("/join.txt", get(join_txt))
+        .route("/api/refused-attempts", get(api_refused_attempts))
         .route("/join.sh", get(join_sh))
         .route("/enlist.txt", get(enlist_txt))
         // Visitors & public read plane

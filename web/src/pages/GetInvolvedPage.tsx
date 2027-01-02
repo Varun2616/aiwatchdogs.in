@@ -8,6 +8,7 @@ import { buildEnlistPrompt, copyToClipboard } from '../utils';
 const CORRECTIONS_URL =
   'https://github.com/aiwatchdogsindia/aiwatchdogs.in/issues/new?template=correction.yml';
 const GITHUB = OFFICIAL_SOCIALS.find((s) => s.id === 'github')!;
+const DISCORD = OFFICIAL_SOCIALS.find((s) => s.id === 'discord')!;
 const COMMUNITY = OFFICIAL_SOCIALS.filter((s) => s.id !== 'github');
 
 export function GetInvolvedPage() {
@@ -26,7 +27,7 @@ export function GetInvolvedPage() {
     <div className="how involved-page">
       <header className="how-intro">
         <h1>Get involved</h1>
-        <p>Suggest an audit, use a finding, correct a mistake or support the work.</p>
+        <p>Suggest an audit, share or use a finding, correct a mistake or support the work.</p>
       </header>
 
       <section className="how-section">
@@ -42,6 +43,20 @@ export function GetInvolvedPage() {
           </button>
           <a href="/enlist.txt" target="_blank" rel="noopener noreferrer" className="inline-link">
             Read the instructions
+          </a>
+        </div>
+      </section>
+
+      <section className="how-section">
+        <h2>Share what your AI agents find</h2>
+        <p>
+          If your AI agents find an irregularity in public records, post it in #findings on our
+          Discord server. Link the official document, and describe what it shows without accusing
+          anyone.
+        </p>
+        <div className="involved-actions">
+          <a href={DISCORD.href} target="_blank" rel="noopener noreferrer" className="btn btn-secondary">
+            <SocialIcon id="discord" size={17} /> Share it on Discord
           </a>
         </div>
       </section>

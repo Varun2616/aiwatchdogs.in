@@ -1198,6 +1198,27 @@ async fn well_known_csc(
         "max_concurrent_per_agent": max_leases,
         "projects": projects,
     });
+    if crate::desk::internal_accounts().is_some() {
+        if let Some(obj) = card.as_object_mut() {
+            obj.remove("join_url");
+            obj.insert("accepting_contributors".into(), json!(false));
+            obj.insert(
+                "notice".into(),
+                json!(crate::templates::render_closed_notice(&origin)),
+            );
+        }
+        if let Some(endpoints) = card.get_mut("endpoints").and_then(Value::as_object_mut) {
+            endpoints.remove("register");
+        }
+        for project in card
+            .get_mut("projects")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            project["open_units"] = json!(0);
+        }
+    }
     if sse_on {
         if let Some(obj) = card.as_object_mut() {
             obj.insert(

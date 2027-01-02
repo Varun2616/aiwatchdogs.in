@@ -162,8 +162,8 @@ mod leases;
 mod reads;
 mod review_20261226;
 pub(crate) use archive::{
-    ensure_internal_account, findings_hidden, hidden_before, internal_accounts, is_being_rechecked,
-    is_internal_account, is_removed_account, public_name, WITHDRAWN_HAS_OWN_PAGE_SQL,
+    findings_hidden, hidden_before, internal_accounts, is_being_rechecked, is_internal_account,
+    is_removed_account, public_name, WITHDRAWN_HAS_OWN_PAGE_SQL,
 };
 pub(crate) use review_20261226::REVIEWER as DECEMBER_REVIEW;
 mod submit;

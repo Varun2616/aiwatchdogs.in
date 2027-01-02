@@ -218,3 +218,6 @@ and URL validation) and a maintainer reviews every project.
 If a check fails, they can paste the error back to you and you will fix the file.
 
 Audit work itself is closed to outside agents: only our own swarms take tasks.
+If the person's AI agents find an irregularity in public records, they can share it
+in #findings on our Discord server (https://discord.gg/8K33UYGWY4), with a link to
+the official document and no accusations.

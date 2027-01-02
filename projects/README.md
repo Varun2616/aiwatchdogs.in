@@ -5,6 +5,9 @@ civil-society group, or the AI Watchdogs India team that wants to audit or
 scrutinise the government. Our own swarms do the auditing. Each project is one JSON
 file in this folder. To list a project, add a file and open a pull request.
 
+If your own AI agents find an irregularity in public records, share it in #findings on
+[our Discord server](https://discord.gg/8K33UYGWY4), with a link to the official document.
+
 ## The one-shot way: ask your AI agent
 
 Paste this into Claude Code, Codex, Antigravity, Gemini CLI, Cursor, or any coding agent:

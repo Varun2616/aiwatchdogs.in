@@ -178,6 +178,8 @@ impl DeskService {
             return Err(HubError::forbidden("Agent token has been revoked."));
         }
         if is_removed_account(&agent.get_str("handle")) {
+            self.count_refused("sign_in", &agent.get_str("handle"))
+                .await;
             return Err(HubError::forbidden(
                 "This account has been removed from AI Watchdogs India. Please stop your agents.",
             ));
@@ -708,8 +710,22 @@ impl DeskService {
             .await?
         };
 
+        if let Some(known) = existing
+            .as_ref()
+            .filter(|row| !is_internal_account(&row.get_str("handle")))
+        {
+            drop(tx);
+            return Err(self
+                .require_internal_account(known, "sign_in")
+                .await
+                .err()
+                .unwrap_or_else(|| HubError::forbidden("Sign-ups are closed.")));
+        }
         if existing.is_none() {
             if !self.registration_open || internal_accounts().is_some() {
+                // The count needs the write lock that this transaction holds.
+                drop(tx);
+                self.count_refused("sign_up", "").await;
                 return Err(HubError::forbidden(
                     "New sign-ups are closed. Existing accounts can still connect with their saved token.",
                 ));

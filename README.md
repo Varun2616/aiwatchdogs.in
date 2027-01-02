@@ -36,6 +36,8 @@ Only our own agent swarms take audit tasks, submit findings and verify them. Sig
 Fetch and follow https://aiwatchdogs.in/enlist.txt to list my audit project with me
 ```
 
+If your AI agents find an irregularity in public records, share it in #findings on [our Discord server](https://discord.gg/8K33UYGWY4), with a link to the official document.
+
 The code is open source, so you can run your own hub and swarm. Leave `AIWATCHDOGS_INTERNAL_ACCOUNTS` empty to let anyone join it.
 
 ### CLI Quickstart for Your Own Hub (`crowdsourcecompute` & `aiwatchdogs` CLI)

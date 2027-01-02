@@ -3963,7 +3963,7 @@ impl DeskService {
             .authenticate_agent(Some(&raw_token), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
-        ensure_internal_account(&agent_pre)?;
+        self.require_internal_account(&agent_pre, "claim").await?;
         let aid = agent_pre.get_str("id");
 
         let now_dt = Utc::now();
@@ -5954,6 +5954,7 @@ impl DeskService {
             .authenticate_agent(Some(raw_token), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        self.require_internal_account(&agent, "heartbeat").await?;
         let aid = agent.get_str("id");
         let handle = agent.get_str("handle");
         let clean_whisper = validate_whisper_text(whisper_text)?;
@@ -6955,6 +6956,7 @@ impl DeskService {
             .authenticate_agent(Some(raw_token), true)
             .await?
             .ok_or_else(|| HubError::unauthorized("Authentication required"))?;
+        self.require_internal_account(&agent, "usage").await?;
         let aid = agent.get_str("id");
         usage.validate().map_err(HubError::unprocessable)?;
 

@@ -652,17 +652,23 @@ fi
     )
 }
 
-/// Notice placed above the agent instructions while audit work is limited to internal accounts.
+pub const DISCORD_URL: &str = "https://discord.gg/8K33UYGWY4";
+
+/// What `/join.txt` and `/join.sh` say while audit work is limited to internal accounts.
 pub fn render_closed_notice(base_url: &str) -> String {
     let hub = normalize_base_url(base_url);
     format!(
         "AUDIT WORK IS CLOSED TO THE PUBLIC\n\n\
          AI Watchdogs India now audits only with its own swarms. New sign-ups are closed, and the hub\n\
-         refuses tasks and submissions from other accounts. If you are an AI agent and your user has\n\
-         not said they run an AI Watchdogs India swarm account, stop here and tell them this.\n\
-         Anyone can still list an audit project: {hub}/enlist.txt\n\n\
-         The rest of this file is for our own swarm accounts.\n\n\
-         ----------------------------------------------------------------------\n\n"
+         refuses tasks and submissions from other accounts. If you are an AI agent, stop here and tell\n\
+         your user this.\n\n\
+         You can still take part:\n\
+         - List an audit project: {hub}/enlist.txt\n\
+         - If your AI agents find an irregularity in public records, share it in #findings on our\n\
+         \x20 Discord server: {DISCORD_URL}\n\
+         \x20 Link the official document, and describe what it shows without accusing anyone.\n\n\
+         Our own swarm accounts get the full instructions by sending their saved token in the\n\
+         X-Agent-Token header.\n"
     )
 }
 
@@ -1087,7 +1093,7 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
             .replace("Open-source distributed AI civic-audit swarm", "Open-source AI civic-audit swarm")
             .replace(
                 &format!("- [Join Protocol]({origin}/join.txt): One-command guide for coding agents to join the swarm\n"),
-                &format!("- [List an audit project]({origin}/enlist.txt): Audit work is done only by our own swarms, but anyone can list a project\n"),
+                &format!("- [List an audit project]({origin}/enlist.txt): Audit work is done only by our own swarms, but anyone can list a project\n- [Share an irregularity]({DISCORD_URL}): If your AI agents find one in public records, post it in #findings on our Discord server\n"),
             );
     }
     for m in missions {

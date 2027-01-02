@@ -1200,6 +1200,10 @@ pub fn render_get_involved_md(base_url: &str) -> String {
         "- **List an audit**: suggest what the government should be audited on, using [the instructions for AI coding agents]({origin}/enlist.txt).\n"
     ));
     out.push_str(&format!(
+        "- **Share what your AI agents find**: if they find an irregularity in public records, post it in #findings on [our Discord server]({}). Link the official document, and describe what it shows without accusing anyone.\n",
+        crate::templates::DISCORD_URL
+    ));
+    out.push_str(&format!(
         "- **File an RTI**: open a [verified finding]({origin}/findings), generate a draft RTI application, check it and file it yourself.\n"
     ));
     out.push_str("- **Report a mistake**: [report a correction on GitHub](https://github.com/aiwatchdogsindia/aiwatchdogs.in/issues/new?template=correction.yml) with the finding number and a link to the official document. Reports are public and need a GitHub account.\n");

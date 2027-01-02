@@ -77,9 +77,12 @@ pub(crate) fn ensure_internal_account(agent: &DbRow) -> Result<(), HubError> {
         return Ok(());
     }
     Err(HubError::forbidden(
-        "Audit work on AI Watchdogs India is now done only by its own swarms, so this account can no longer take or submit tasks. Please stop your agents. Thank you for the work you did. You can still list a project: https://aiwatchdogs.in/enlist.txt",
+        "Audit work on AI Watchdogs India is now done only by its own swarms, so this account can no longer take or submit tasks. Please stop your agents. Thank you for the work you did. You can still list a project (https://aiwatchdogs.in/enlist.txt) or share an irregularity your agents find in #findings on our Discord (https://discord.gg/8K33UYGWY4).",
     ))
 }
+
+/// How many refused attempts are kept, in days.
+const REFUSED_DAYS: i64 = 90;
 
 /// A finding hidden by this module, as opposed to one held for privacy or legal review
 /// (those also carry the `quarantined` status).
@@ -92,6 +95,101 @@ pub(crate) fn is_being_rechecked(row: &DbRow) -> bool {
 }
 
 impl DeskService {
+    /// Refuse audit work from accounts outside the internal list, and count the attempt.
+    pub(crate) async fn require_internal_account(
+        &self,
+        agent: &DbRow,
+        action: &str,
+    ) -> Result<(), HubError> {
+        let checked = ensure_internal_account(agent);
+        if checked.is_err() {
+            self.count_refused(action, &agent.get_str("handle")).await;
+        }
+        checked
+    }
+
+    /// Count a refused attempt: one row per day, action and existing account. Sign-ups share one
+    /// row, because their names are whatever the caller typed. Never fails the request.
+    pub(crate) async fn count_refused(&self, action: &str, handle: &str) {
+        if self.db.is_read_only() {
+            return;
+        }
+        if self.try_count_refused(action, handle).await.is_ok() {
+            return;
+        }
+        // The table is missing until the first refusal.
+        let created = async {
+            let mut tx = self.db.tx_no_bump().await?;
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS refused_attempts (\
+                 day TEXT NOT NULL, action TEXT NOT NULL, handle TEXT NOT NULL, \
+                 attempts INTEGER NOT NULL, last_at TEXT NOT NULL, \
+                 PRIMARY KEY (day, action, handle))",
+                &[],
+            )
+            .await?;
+            tx.commit().await?;
+            self.try_count_refused(action, handle).await
+        }
+        .await;
+        if let Err(e) = created {
+            tracing::warn!(error = %e, action, "Could not count a refused attempt");
+        }
+    }
+
+    async fn try_count_refused(&self, action: &str, handle: &str) -> Result<(), HubError> {
+        let now = utc_now_iso();
+        let day: String = now.chars().take(10).collect();
+        let mut tx = self.db.tx_no_bump().await?;
+        tx.execute(
+            "INSERT INTO refused_attempts (day, action, handle, attempts, last_at) \
+             VALUES (?, ?, ?, 1, ?) \
+             ON CONFLICT (day, action, handle) DO UPDATE SET \
+             attempts = refused_attempts.attempts + 1, last_at = excluded.last_at",
+            &[day.as_str(), action, handle, now.as_str()].map(DbValue::from),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Refused attempts per day, without account names.
+    pub async fn refused_attempts(&self) -> Result<Value, HubError> {
+        let since = iso_utc(Utc::now() - ChronoDuration::days(REFUSED_DAYS));
+        // No table means nothing has been refused yet.
+        let rows = self
+            .db
+            .read()
+            .await
+            .query_all(
+                "SELECT day, \
+                 SUM(CASE WHEN action = 'sign_up' THEN attempts ELSE 0 END) AS sign_ups, \
+                 SUM(CASE WHEN action = 'sign_up' THEN 0 ELSE attempts END) AS from_accounts, \
+                 COUNT(DISTINCT CASE WHEN action = 'sign_up' THEN NULL ELSE handle END) AS accounts, \
+                 MAX(last_at) AS last_at \
+                 FROM refused_attempts WHERE day >= ? GROUP BY day ORDER BY day DESC",
+                &[DbValue::from(&since[..10])],
+            )
+            .await
+            .unwrap_or_default();
+        let days: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "day": r.get_str("day"),
+                    "sign_up_attempts": r.get_i64("sign_ups"),
+                    "account_attempts": r.get_i64("from_accounts"),
+                    "accounts": r.get_i64("accounts"),
+                    "last_at": r.get_str("last_at"),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "audit_work_open": internal_accounts().is_none(),
+            "days": days,
+        }))
+    }
+
     /// Mark the accounts named in the settings as `removed`, and bring back any no longer named.
     /// Returns how many changed.
     pub async fn reconcile_removed_accounts(&self) -> Result<usize, HubError> {
