@@ -1301,7 +1301,7 @@ async fn vb_m12_to_m16_l09_l10_l13_l14_spa_feeds_mcp_csrf_and_cors() {
             .unwrap(),
     )
     .await;
-    assert_eq!(st_nf, StatusCode::OK);
+    assert_eq!(st_nf, StatusCode::NOT_FOUND);
     assert_eq!(
         hdrs_nf
             .get(header::CACHE_CONTROL)

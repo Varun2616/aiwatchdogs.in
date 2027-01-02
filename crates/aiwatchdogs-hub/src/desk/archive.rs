@@ -61,6 +61,141 @@ pub(crate) fn public_name(handle: String) -> String {
 /// otherwise be nearly all that is left. They keep their own page and can still be filtered for.
 pub(crate) const WITHDRAWN_HAS_OWN_PAGE_SQL: &str = "f.status NOT IN ('retracted_false_positive', 'retracted', 'disputed', 'under_review', 'under_editorial_review', 'editorial_review')";
 
+const SET_ASIDE: [&str; 6] = [
+    "retracted_false_positive",
+    "retracted",
+    "disputed",
+    "under_review",
+    "under_editorial_review",
+    "editorial_review",
+];
+
+/// Withdrawn and disputed records name contractors on leads the site no longer stands behind.
+/// In internal-swarms mode they show only why the lead was set aside.
+pub(crate) fn names_withheld_for(status: &str) -> bool {
+    findings_hidden() && SET_ASIDE.contains(&status.trim().to_ascii_lowercase().as_str())
+}
+
+/// Suppliers and winning bidders recorded in a finding's metrics, in lower case.
+pub(crate) fn supplier_names(metrics: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    for (key, value) in metrics.as_object().into_iter().flatten() {
+        if !["supplier", "winner", "bidder", "vendor", "contractor"]
+            .iter()
+            .any(|k| key.contains(k))
+        {
+            continue;
+        }
+        let texts: Vec<&str> = match value {
+            Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+            other => other.as_str().into_iter().collect(),
+        };
+        names.extend(
+            texts
+                .iter()
+                .map(|t| t.trim().to_lowercase())
+                .filter(|t| t.chars().count() >= 4),
+        );
+    }
+    names
+}
+
+/// The reason a lead was set aside, or a general one when the recorded text could name a supplier.
+pub(crate) fn public_reason(status: &str, recorded: &str, suppliers: &[String]) -> String {
+    let recorded = recorded.trim();
+    let lower = recorded.to_lowercase();
+    let names_someone = suppliers.iter().any(|n| lower.contains(n.as_str()))
+        || ["m/s", "pvt", "enterprise", "traders", "awarded to"]
+            .iter()
+            .any(|w| lower.contains(w));
+    if !recorded.is_empty() && !names_someone {
+        return recorded.to_string();
+    }
+    match status.trim().to_ascii_lowercase().as_str() {
+        "disputed" => "A reviewer did not agree with this lead, so it was set aside.",
+        "retracted" | "retracted_false_positive" => "This lead was withdrawn after review.",
+        _ => "This lead was taken down for another check.",
+    }
+    .to_string()
+}
+
+/// Strip a serialized finding down to what may stay public once it is set aside. Safe to repeat.
+pub(crate) fn withhold_names(out: &mut Value, suppliers: &[String]) {
+    let Some(obj) = out.as_object_mut() else {
+        return;
+    };
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    for item in obj
+        .get_mut("corrections")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        for key in ["summary", "details"] {
+            if let Some(text) = item.get(key).and_then(Value::as_str) {
+                let safe = public_reason(&status, text, suppliers);
+                item.insert(key.into(), json!(safe));
+            }
+        }
+    }
+    let recorded = obj
+        .get("corrections")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|c| {
+            ["details", "summary"]
+                .iter()
+                .filter_map(|k| c.get(*k).and_then(Value::as_str))
+                .find(|t| !t.trim().is_empty())
+        })
+        .or_else(|| {
+            (obj.get("editorial_notice") == Some(&json!(true))
+                || obj.get("names_withheld") == Some(&json!(true)))
+            .then(|| obj.get("brief").and_then(Value::as_str))
+            .flatten()
+        })
+        .unwrap_or_default()
+        .to_string();
+    let reason = public_reason(&status, &recorded, suppliers);
+    for key in ["summary", "brief", "plain_brief", "plain_detail"] {
+        obj.insert(key.into(), json!(reason));
+    }
+    obj.insert("editorial_interpretation".into(), json!(""));
+    for key in ["anomaly_metrics", "provenance", "source_locator"] {
+        obj.insert(key.into(), json!({}));
+    }
+    obj.insert("benign_explanations".into(), json!([]));
+    for cite in obj
+        .get_mut("citations")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        cite.retain(|k, _| matches!(k.as_str(), "canonical_url" | "dataset_url"));
+    }
+    for check in obj
+        .get_mut("verifications")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        check.insert("notes".into(), json!(""));
+        check.insert("checks".into(), json!({}));
+        check.insert("reproduced_metrics".into(), json!({}));
+    }
+    if obj.contains_key("rti_draft") {
+        obj.insert("rti_draft".into(), Value::Null);
+    }
+    obj.insert("names_withheld".into(), json!(true));
+}
+
 pub(crate) fn findings_hidden() -> bool {
     std::env::var("AIWATCHDOGS_HIDE_FINDINGS_BEFORE")
         .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"))

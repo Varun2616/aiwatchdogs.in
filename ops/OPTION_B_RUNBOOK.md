@@ -76,10 +76,6 @@ Create these **5 rules** in **Caching → Cache Rules** in this **exact order** 
 ### 1C. Cloudflare R2 Buckets (`$0/mo`)
 1. **Media bucket (`aiwatchdogs-media`)**:
    - Create public R2 bucket and attach custom domain `media.aiwatchdogs.in` (permitted in `Content-Security-Policy` `media-src 'self' https://media.aiwatchdogs.in`).
-   - Upload the two large MP4 explainers:
-     - `web/public/media/how-it-works.mp4` → `r2://aiwatchdogs-media/how-it-works.mp4`
-     - `web/public/media/join-the-swarm.mp4` → `r2://aiwatchdogs-media/join-the-swarm.mp4`
-   - Set GitHub Actions repository variable `VITE_MEDIA_BASE_URL=https://media.aiwatchdogs.in` (when set, `Dockerfile.vps` automatically strips the 6.7 MB MP4 files from the container image while keeping local poster/VTT assets).
 2. **Litestream backup bucket (`aiwatchdogs-litestream`)**:
    - Create **private** R2 bucket `aiwatchdogs-litestream`.
    - Create a scoped R2 API token (**Object Read & Write** on `aiwatchdogs-litestream` only).

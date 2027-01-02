@@ -79,6 +79,8 @@ interface FindingDrawerProps {
   findingId: string | number | null;
   onClose: () => void;
   onRtiCreated?: () => void;
+  /** Called when the hub has no finding with this id. */
+  onMissing?: () => void;
 }
 
 function renderCheckBadge(label: string, state: VerificationCheckState | undefined) {
@@ -194,7 +196,7 @@ export function resolveIsStateRti(
   return resolveRtiJurisdictionKind(rtiDraft, finding) === 'state';
 }
 
-export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawerProps) {
+export function FindingDrawer({ findingId, onClose, onRtiCreated, onMissing }: FindingDrawerProps) {
   const [finding, setFinding] = useState<FindingItem | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -289,6 +291,7 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
       })
       .catch((err) => {
         if (!cancelled && !controller.signal.aborted) {
+          if ((err as { status?: number })?.status === 404) onMissing?.();
           setError(err instanceof Error ? err.message : 'Failed to load dossier');
         }
       })
@@ -873,7 +876,7 @@ export function FindingDrawer({ findingId, onClose, onRtiCreated }: FindingDrawe
                     <Lock size={15} aria-hidden="true" />
                     <span>
                       {finding.rechecking
-                        ? 'Being rechecked'
+                        ? 'Not currently published'
                         : 'Record Quarantined Pending Privacy / Legal Review'}
                     </span>
                   </div>

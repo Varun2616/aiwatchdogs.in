@@ -290,7 +290,7 @@ test('VF-M19: renderHarness rejects duplicate ids, aria-hidden-only button names
    3. High Findings VF-H03..VF-H11
    ============================================================================ */
 
-test('VF-H03: P9 uses live totalTasks, discloses 50-row truncation, and BriefPage reflects 991/885 counts', () => {
+test('VF-H03: P9 uses live totalTasks, discloses 50-row truncation, and BriefPage links to the projects', () => {
   assert.ok(!p9.P9_DEFAULT_HOOK.includes('1,000'));
   assert.match(p9.p9FormatDefaultHook(885), /Out of 885 Indian government exams/);
 
@@ -324,8 +324,7 @@ test('VF-H03: P9 uses live totalTasks, discloses 50-row truncation, and BriefPag
   assertRenderedA11y(html, 'P9 VF-H03');
 
   const briefHtml = renderHtml(wrapProviders(React.createElement(BriefPage, { onOpenJoin: () => {} })));
-  assert.match(briefHtml, /991/);
-  assert.match(briefHtml, /885/);
+  assert.match(briefHtml, /href="\/projects"/);
   assert.doesNotMatch(briefHtml, /Plain Python/);
 });
 

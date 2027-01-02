@@ -96,16 +96,11 @@ test('P9 project metadata helpers resolve slug, code, work type, pillar, WebMCP,
   assert.match(getJoinTool.inputSchema.properties.methodology_code.description, /P9/);
 });
 
-test('BriefPage lists P9 Auditing Government Exams, FindingsPage supports audit pillar, and MissionsPage wires P9', () => {
+test('FindingsPage supports audit pillar, and MissionsPage wires P9', () => {
   const findingsSrc = fs.readFileSync(path.join(webDir, 'src/pages/FindingsPage.tsx'), 'utf8');
   assert.match(findingsSrc, /Object\.entries\(\s*SLUG_PROJECT_CODES,?\s*\)/);
   assert.match(findingsSrc, /'auditing-government-exams':\s*'Auditing Government Exams'/);
   assert.equal(utilsMod.SLUG_PROJECT_CODES['auditing-government-exams'], 'P9');
-
-  const briefSrc = fs.readFileSync(path.join(webDir, 'src/pages/BriefPage.tsx'), 'utf8');
-  assert.match(briefSrc, /slug:\s*'auditing-government-exams'/);
-  assert.match(briefSrc, /code:\s*'P9'/);
-  assert.match(briefSrc, /LIVE_PROJECTS\.slice\(\)\.reverse\(\)\.map/);
 
   // P9 sorts newest-first ahead of P8..P1 and advances nextProjectCode to P10
   const sorted = utilsMod.sortProjectsDescending([

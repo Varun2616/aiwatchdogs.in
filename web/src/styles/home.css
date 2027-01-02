@@ -144,82 +144,6 @@
   font-size: 0.96875rem;
 }
 
-.hp-audit-records {
-  border-block: 1px solid var(--rule);
-}
-
-.hp-audit-records summary {
-  padding-block: 13px;
-  cursor: pointer;
-  font-weight: 550;
-}
-
-.hp-audit-records summary::marker {
-  color: var(--signal-ink);
-}
-
-.hp-wire {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.hp-wire-row {
-  border-bottom: 1px solid var(--rule);
-  padding: 22px 0;
-}
-
-.hp-wire-state {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-  font-size: 0.9375rem;
-  line-height: 1.5;
-  color: var(--ink-3);
-  overflow-wrap: anywhere;
-}
-
-.hp-wire-state time {
-  margin-left: auto;
-  white-space: nowrap;
-  font-size: 0.8125rem;
-}
-
-.hp-wire-title {
-  margin: 12px 0 0;
-  font-size: clamp(1.25rem, 1.8vw, 1.625rem);
-  line-height: 1.22;
-  text-wrap: pretty;
-  overflow-wrap: anywhere;
-}
-
-.hp-wire-title a {
-  display: flex;
-  min-height: 44px;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 24px;
-  text-wrap: pretty;
-}
-
-.hp-wire-title svg {
-  flex-shrink: 0;
-  align-self: start;
-  margin-top: 2px;
-  color: var(--ink-3);
-  transition: transform 150ms ease;
-}
-
-.hp-wire-title a:hover,
-.hp-wire-title a:hover svg {
-  color: var(--signal-ink);
-}
-
-.hp-wire-title a:hover svg {
-  transform: translate(2px, -2px);
-}
-
 /* -------------------------------------------------------------------------
    02 Method
    ------------------------------------------------------------------------- */
@@ -468,14 +392,6 @@
     width: 49%;
   }
 
-  .hp-wire-state {
-    gap: 8px;
-  }
-
-  .hp-wire-entity {
-    flex-basis: 100%;
-    order: 1;
-  }
 }
 
 @media (max-width: 860px) {
@@ -532,13 +448,6 @@
     padding-bottom: 10px;
   }
 
-  .hp-wire-row {
-    padding: 18px 0;
-  }
-
-  .hp-wire-title a {
-    gap: 10px;
-  }
 }
 
 @media (max-width: 480px) {

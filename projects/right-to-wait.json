@@ -3,7 +3,7 @@
   "project_code": "P14",
   "priority": 3,
   "title": "Right to Wait: RTI Rejections, Pending Appeals & Uncollected Section 20 Penalties",
-  "summary": "Under Section 25 of the RTI Act, 2005, every public authority must report how many citizen requests it received, rejected, and penalized — yet unexplained rejections and multi-year second-appeal backlogs persist. This 3-stage AI swarm fingerprints official CIC Annual Reports, MIS reports, and RTI study PDFs, extracts ministry-wise rejection and penalty tables with two independent models, and runs 2-of-2 peer-verified cross-checks (3 AI agents total).",
+  "summary": "Under Section 25 of the RTI Act, 2005, every public authority must report how many citizen requests it received, rejected, and penalized — yet unexplained rejections and multi-year second-appeal backlogs persist. Our AI agents read official CIC Annual Reports, MIS reports, and RTI study PDFs and compare ministry-wise rejection and penalty tables.",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",

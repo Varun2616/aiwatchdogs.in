@@ -942,12 +942,21 @@ async fn feed_atom(
             let db = state.db.clone();
             let base_c = base.clone();
             async move {
-                let entries = feed_entries(&db, None, 40).await?;
+                // With audit work closed to outsiders, the site feed carries our articles.
+                let entries = if crate::desk::internal_accounts().is_some() {
+                    crate::feed::article_entries()
+                } else {
+                    feed_entries(&db, None, 40).await?
+                };
                 Ok::<Value, HubError>(Value::String(render_atom(
                     &entries,
                     &base_c,
                     "/feed.atom",
-                    "AI Watchdogs India: every change of state",
+                    if crate::desk::internal_accounts().is_some() {
+                        "AI Watchdogs India: articles"
+                    } else {
+                        "AI Watchdogs India: every change of state"
+                    },
                     "/",
                 )))
             }
@@ -4058,6 +4067,9 @@ async fn md_live(
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
+    if let Some(target) = retired_contributor_target("live.md", true) {
+        return Ok(Redirect::temporary(target).into_response());
+    }
     let base = state.resolve_public_url_with_peer(&headers, peer);
     let md = state
         .read_cache
@@ -4078,6 +4090,9 @@ async fn md_leaderboard(
     OptPeerAddr(peer): OptPeerAddr,
     headers: HeaderMap,
 ) -> Result<Response, HubError> {
+    if let Some(target) = retired_contributor_target("leaderboard.md", true) {
+        return Ok(Redirect::temporary(target).into_response());
+    }
     let base = state.resolve_public_url_with_peer(&headers, peer);
     let md = state
         .read_cache
@@ -4332,15 +4347,67 @@ fn clean_meta(raw: &str, max_len: usize) -> String {
 }
 
 /// Inject canonical/OG/Twitter metadata for a known SPA route.
-/// Returns `(rendered_html, cacheable_entity_exists)` so nonexistent dynamic entities
-/// are NEVER cached in `spa_meta_cache` or at CDN edge (VB-M12 / VB-M13).
+/// Returns the page and whether it exists, so nonexistent dynamic entities are NEVER cached in
+/// `spa_meta_cache` or at CDN edge (VB-M12 / VB-M13) and are answered with 404.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageLookup {
+    Found,
+    Missing,
+    /// The database did not answer. Not a reason to tell search engines the page is gone.
+    Failed,
+}
+
+/// Title and description of a page that has its own address but no database row. Keep the titles
+/// in step with `resolveRouteTitle` in `web/src/App.tsx`.
+fn static_page_meta(norm_path: &str) -> Option<(&'static str, &'static str)> {
+    Some(match norm_path {
+        "projects" | "missions" => (
+            "Projects — AI Watchdogs India",
+            "The public records we audit: budgets, tenders, exams, police spending, rural jobs and more.",
+        ),
+        "findings" => (
+            "Findings — AI Watchdogs India",
+            "Articles from AI Watchdogs India with original records, photographs and downloadable reports.",
+        ),
+        "graveyard" => (
+            "Withdrawn and disputed findings — AI Watchdogs India",
+            "Leads we set aside, and why.",
+        ),
+        "brief" => (
+            "Brief — AI Watchdogs India",
+            "What AI Watchdogs India does, in one page.",
+        ),
+        "releases" => (
+            "Releases — AI Watchdogs India",
+            "New government reports, datasets, bills and circulars, checked about every hour.",
+        ),
+        "changelog" => (
+            "Changelog — AI Watchdogs India",
+            "What changed on AI Watchdogs India, and when.",
+        ),
+        "how-it-works" => (
+            "How It Works — AI Watchdogs India",
+            "How our AI agents check public records, and what a finding means.",
+        ),
+        "get-involved" => (
+            "Get involved — AI Watchdogs India",
+            "Suggest an audit, share or use a finding, correct a mistake or support the work.",
+        ),
+        "back" => (
+            "Support AI Watchdogs India",
+            "Donations go to the Centre for Liberty, which receives and reports them.",
+        ),
+        _ => return None,
+    })
+}
+
 async fn inject_spa_route_metadata(
     state: &HubState,
     raw_html: &str,
     base_url: &str,
     norm_path: &str,
     md_alt: Option<&str>,
-) -> (String, bool) {
+) -> (String, PageLookup) {
     let origin = base_url.trim_end_matches('/');
     let mut canonical_url = if norm_path.is_empty() {
         format!("{origin}/")
@@ -4351,6 +4418,8 @@ async fn inject_spa_route_metadata(
     let mut page_desc: Option<String> = None;
     let mut md_href = md_alt.unwrap_or("/index.md").to_string();
     let mut entity_found = true;
+    let mut lookup_failed = false;
+    let mut noindex = norm_path == "graveyard";
 
     if let Some(rest) = norm_path
         .strip_prefix("projects/")
@@ -4364,15 +4433,16 @@ async fn inject_spa_route_metadata(
             canonical_url = format!("{origin}/projects/{encoded_slug}");
             md_href = format!("/projects/{encoded_slug}.md");
             let read = state.db.read().await;
-            if let Ok(Some(row)) = read
+            let looked_up = read
                 .query_opt(
                     "SELECT slug, title, description, methodology_code, \
                      COALESCE(listing_source, 'manual') AS listing_source, project_scope_json \
                      FROM missions WHERE slug = ? AND status != 'archived'",
                     &[DbValue::from(resolved_slug.as_str())],
                 )
-                .await
-            {
+                .await;
+            lookup_failed = looked_up.is_err();
+            if let Ok(Some(row)) = looked_up {
                 entity_found = true;
                 let slug_s = row.get_str("slug");
                 let method = row.get_str("methodology_code");
@@ -4403,9 +4473,9 @@ async fn inject_spa_route_metadata(
                 page_desc = Some(clean_meta(desc_src, 280));
             }
         }
-    } else if norm_path == "findings" {
-        page_title = Some("Findings — AI Watchdogs India".into());
-        page_desc = Some("Articles from AI Watchdogs India with original records, photographs and downloadable reports.".into());
+    } else if let Some((title, desc)) = static_page_meta(norm_path) {
+        page_title = Some(title.into());
+        page_desc = Some(desc.into());
     } else if let Some(report) = norm_path
         .strip_prefix("findings/")
         .and_then(crate::agent_access::report_for_slug)
@@ -4424,7 +4494,7 @@ async fn inject_spa_route_metadata(
             md_href = format!("/findings/{encoded_fid}.md");
             let read = state.db.read().await;
             // VB-M13: Filter archived parent missions, demo samples, and editorial_status='quarantined'.
-            if let Ok(Some(row)) = read
+            let looked_up = read
                 .query_opt(
                     "SELECT f.id, COALESCE(n.summary,f.title) AS title, COALESCE(n.details,f.summary) AS summary, \
                      f.status, f.quarantined, COALESCE(f.editorial_status, 'none') AS editorial_status, \
@@ -4437,8 +4507,9 @@ async fn inject_spa_route_metadata(
                      WHERE f.id = ?",
                     &[DbValue::from(crate::desk::DECEMBER_REVIEW),DbValue::from(fid)],
                 )
-                .await
-            {
+                .await;
+            lookup_failed = looked_up.is_err();
+            if let Ok(Some(row)) = looked_up {
                 let mission_archived = row
                     .get_str("mission_status")
                     .eq_ignore_ascii_case("archived");
@@ -4448,14 +4519,23 @@ async fn inject_spa_route_metadata(
                     let ed_quarantined = row
                         .get_str("editorial_status")
                         .eq_ignore_ascii_case("quarantined");
-                    if crate::desk::is_being_rechecked(&row) {
-                        page_title =
-                            Some("This finding is being rechecked — AI Watchdogs India".to_string());
+                    let status = row.get_str("status");
+                    if crate::desk::names_withheld_for(&status) && !row.get_bool("quarantined") {
+                        noindex = true;
+                        page_title = Some("Withdrawn finding — AI Watchdogs India".to_string());
+                        page_desc = Some("We set this lead aside. The page says why.".to_string());
+                    } else if crate::desk::is_being_rechecked(&row) {
+                        noindex = true;
+                        page_title = Some(
+                            "This finding is not currently published — AI Watchdogs India"
+                                .to_string(),
+                        );
                         page_desc = Some(crate::desk::RECHECK_NOTICE.to_string());
                     } else if row.get_bool("quarantined")
                         || row.get_str("status").eq_ignore_ascii_case("quarantined")
                         || ed_quarantined
                     {
+                        noindex = true;
                         page_title = Some(format!(
                             "Finding {} (Withheld) — AI Watchdogs India",
                             clean_meta(fid, 64)
@@ -4483,14 +4563,15 @@ async fn inject_spa_route_metadata(
         let raw_handle = rest.trim_matches('/');
         if let Some(norm_h) = canonicalize_public_handle_param(raw_handle) {
             let read = state.db.read().await;
-            if let Ok(Some(row)) = read
+            let looked_up = read
                 .query_opt(
                     "SELECT handle, display_name FROM agents \
                      WHERE LOWER(handle) = ? AND status NOT IN ('revoked', 'removed') ORDER BY id ASC LIMIT 1",
                     &[DbValue::from(norm_h.as_str())],
                 )
-                .await
-            {
+                .await;
+            lookup_failed = looked_up.is_err();
+            if let Ok(Some(row)) = looked_up {
                 entity_found = true;
                 let h_canon = row.get_str("handle");
                 let encoded_h = utf8_percent_encode(&h_canon, URL_SEG_ENCODE).to_string();
@@ -4505,17 +4586,25 @@ async fn inject_spa_route_metadata(
         }
     }
 
+    if lookup_failed {
+        return (raw_html.to_string(), PageLookup::Failed);
+    }
     if !entity_found {
-        return (raw_html.to_string(), false);
+        page_title = Some("Page not found — AI Watchdogs India".into());
+        page_desc = Some("This page does not exist.".into());
+        noindex = true;
     }
 
     if norm_path.is_empty() && page_title.is_none() {
-        return (raw_html.to_string(), true);
+        return (raw_html.to_string(), PageLookup::Found);
     }
 
     let esc_canonical = html_escape(&canonical_url);
     let esc_md = html_escape(&md_href);
     let mut missing: Vec<String> = Vec::new();
+    if noindex {
+        missing.push(r#"<meta name="robots" content="noindex" />"#.to_string());
+    }
 
     let canonical_re = HEAD_CANONICAL_RE
         .get_or_init(|| Regex::new(r#"(?is)<link\s+rel=["']canonical["'][^>]*>"#).expect("regex"));
@@ -4616,7 +4705,12 @@ async fn inject_spa_route_metadata(
             .replace(&out, |_c: &regex::Captures<'_>| block.clone())
             .into_owned();
     }
-    (out, true)
+    let lookup = if entity_found {
+        PageLookup::Found
+    } else {
+        PageLookup::Missing
+    };
+    (out, lookup)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4795,6 +4889,22 @@ fn retired_page_target(norm_path: &str) -> Option<&'static str> {
     }
 }
 
+/// Retired text versions and contributor profiles. Hubs that still take outside work keep them.
+fn retired_contributor_target(norm_path: &str, wants_markdown: bool) -> Option<&'static str> {
+    crate::desk::internal_accounts()?;
+    let text = wants_markdown || norm_path.ends_with(".md");
+    match norm_path.strip_suffix(".md").unwrap_or(norm_path) {
+        "live" if text => Some("/index.md"),
+        "leaderboard" | "contributors" if text => Some("/how-it-works.md"),
+        p if p.starts_with("a/") => Some(if text {
+            "/how-it-works.md"
+        } else {
+            "/how-it-works"
+        }),
+        _ => None,
+    }
+}
+
 /// Return `true` iff `norm_path` (without leading/trailing slashes) matches a known React SPA route
 /// declared in `web/src/App.tsx`. Unknown paths still serve `index.html` for browser UX, but with
 /// HTTP 404 Not Found instead of 200 OK (M-N12 / L-N10 / C-L12).
@@ -4957,6 +5067,7 @@ fn canonicalize_spa_route_key(state: &HubState, norm_path: &str) -> Option<(Stri
 
 enum SpaMetaMiss {
     NotFound(String),
+    LookupFailed(String),
     RateLimited(HubError),
 }
 
@@ -5021,6 +5132,12 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
     let base = state.resolve_public_url_with_peer(&headers, peer);
     let client_ip = state.extract_client_ip(&headers, peer);
     let rate_ip = state.rate_key_ip(&client_ip);
+
+    let wants_markdown = query_requests_markdown(req.uri().query())
+        || prefers_markdown(header_str(&headers, "accept"));
+    if let Some(target) = retired_contributor_target(norm_path, wants_markdown) {
+        return Redirect::temporary(target).into_response();
+    }
 
     // Dynamic `.md` routes (Axum matchit does not allow suffix params like `:slug.md`).
     // HUB-04 / HUB-39: Canonicalize keys, rate-limit cache misses, and attach CORS headers.
@@ -5271,7 +5388,7 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         };
         if let Some((raw_html, root_etag)) = loaded_index {
             let known_route = is_known_spa_route(norm_path);
-            let resp_status = if known_route {
+            let mut resp_status = if known_route {
                 StatusCode::OK
             } else {
                 StatusCode::NOT_FOUND
@@ -5334,7 +5451,7 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
                                 .check(&format!("spa_meta_miss:{rate_ip}"), 60, 60, 1)
                                 .map_err(SpaMetaMiss::RateLimited)?;
                         }
-                        let (rendered, entity_found) = inject_spa_route_metadata(
+                        let (rendered, lookup) = inject_spa_route_metadata(
                             &state,
                             &raw_html,
                             &base,
@@ -5342,21 +5459,26 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
                             canon_md_alt.as_deref(),
                         )
                         .await;
-                        if entity_found {
-                            Ok::<Value, SpaMetaMiss>(Value::String(rendered))
-                        } else {
-                            Err(SpaMetaMiss::NotFound(rendered))
+                        match lookup {
+                            PageLookup::Found => Ok::<Value, SpaMetaMiss>(Value::String(rendered)),
+                            PageLookup::Missing => Err(SpaMetaMiss::NotFound(rendered)),
+                            PageLookup::Failed => Err(SpaMetaMiss::LookupFailed(rendered)),
                         }
                     })
                     .await
                 {
                     Ok(Value::String(s)) => (s, true),
                     Ok(_) => (raw_html, false),
-                    Err(SpaMetaMiss::NotFound(fallback_html)) => (fallback_html, false),
+                    Err(SpaMetaMiss::NotFound(page)) => {
+                        resp_status = StatusCode::NOT_FOUND;
+                        (page, false)
+                    }
+                    Err(SpaMetaMiss::LookupFailed(page)) => (page, false),
                     Err(SpaMetaMiss::RateLimited(err)) => return err.into_response(),
                 }
             } else {
                 // Invalid dynamic token (e.g. `/a/@@alice` or malformed slug) — skip DB & cache.
+                resp_status = StatusCode::NOT_FOUND;
                 (raw_html, false)
             };
             if cacheable_html {
@@ -5385,7 +5507,7 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
 
     // Minimal dev fallback HTML when `web/dist` has not been built locally
     let known_route = is_known_spa_route(norm_path);
-    let resp_status = if known_route {
+    let mut resp_status = if known_route {
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
@@ -5409,8 +5531,10 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
 <li><a href='/llms.txt'>/llms.txt</a></li><li><a href='/mcp'>/mcp</a></li>\
 <li><a href='/.well-known/crowdsourcecompute.json'>/.well-known/crowdsourcecompute.json</a></li></ul>\
 </body></html>";
-    let (final_html, entity_found) = if norm_path.is_empty() || !known_route {
-        (dev_html.to_string(), known_route)
+    let (final_html, lookup) = if norm_path.is_empty() {
+        (dev_html.to_string(), PageLookup::Found)
+    } else if !known_route {
+        (dev_html.to_string(), PageLookup::Missing)
     } else if let Some((canon_path, is_dynamic)) = canonicalize_spa_route_key(&state, norm_path) {
         if is_dynamic {
             if let Err(e) =
@@ -5431,11 +5555,14 @@ async fn spa_fallback(State(state): State<HubState>, req: Request) -> Response {
         )
         .await
     } else {
-        (dev_html.to_string(), false)
+        (dev_html.to_string(), PageLookup::Missing)
     };
+    if lookup == PageLookup::Missing {
+        resp_status = StatusCode::NOT_FOUND;
+    }
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if known_route && entity_found {
+        HeaderValue::from_static(if known_route && lookup == PageLookup::Found {
             "no-cache"
         } else {
             "no-store"
@@ -6117,12 +6244,23 @@ mod tests {
         let (st_ok, _, _) = oneshot_req(
             &app,
             Request::builder()
-                .uri("/findings/fnd-123")
+                .uri("/findings")
                 .body(Body::empty())
                 .expect("req"),
         )
         .await;
         assert_eq!(st_ok, StatusCode::OK);
+
+        // A well-formed address for a record that does not exist is a real 404.
+        let (st_missing, _, _) = oneshot_req(
+            &app,
+            Request::builder()
+                .uri("/findings/fnd-123")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(st_missing, StatusCode::NOT_FOUND);
 
         let (st_nested, _, _) = oneshot_req(
             &app,

@@ -1,21 +1,12 @@
-import { ArrowRight, ArrowUpRight, CirclePlay } from 'lucide-react';
+import { ArrowRight, CirclePlay } from 'lucide-react';
 import { ReportPreview } from '../components/ReportPreview';
-import { RECORDS_PATH, reports } from '../lib/reports';
-import { useMemo } from 'react';
+import { reports } from '../lib/reports';
 import { ChangelogCard } from '../components/ChangelogCard';
 import { CflMark } from '../components/CflMark';
 import { CFL_LINKS } from '../lib/socials';
-import { FINDING_TAGS, getFindingDisplayTag } from '../lib/tags';
 import '../styles/home.css';
 import { Link } from '../router';
-import type { HeadData } from '../types';
 
-import {
-  formatRelativeTime,
-} from '../utils';
-
-/** Newest findings shown on the homepage (/api/head sends the 12 most recent). */
-const HOME_WIRE_ITEMS = 6;
 /** Latest releases shown beside the transparency links. */
 const HOME_CHANGELOG_ITEMS = 6;
 
@@ -63,36 +54,7 @@ const OPEN_LINKS = [
   },
 ] as const;
 
-interface HomePageProps {
-  head: HeadData | null;
-  loading: boolean;
-  onSelectFinding: (id: string | number) => void;
-}
-
-export function HomePage({
-  head,
-  loading,
-  onSelectFinding,
-}: HomePageProps) {
-  const findings = head?.recent_findings ?? [];
-  // Deduplicate before filtering so a withheld update also hides older copies.
-  const findingWire = useMemo(() => {
-    const byDate = [...findings].sort(
-      (a, b) =>
-        (Date.parse(b.verified_at || b.created_at || '') || 0) -
-        (Date.parse(a.verified_at || a.created_at || '') || 0),
-    );
-    const seen = new Set<string>();
-    return byDate.filter((finding) => {
-      const id = String(finding.id);
-      if (seen.has(id)) return false;
-      seen.add(id);
-      return getFindingDisplayTag(finding) !== FINDING_TAGS.withheld;
-    }).slice(0, HOME_WIRE_ITEMS);
-  }, [findings]);
-
-  const hasHead = Boolean(head);
-
+export function HomePage() {
   return (
     <div className="hp">
       <section className="hp-hero" aria-labelledby="hp-hero-title">
@@ -135,60 +97,6 @@ export function HomePage({
           {reports.slice(0, 3).map((report) => (
             <ReportPreview key={report.slug} report={report} compact />
           ))}
-          <details className="hp-audit-records">
-            <summary>Latest audit records</summary>
-            <Link to={RECORDS_PATH} className="go-link">Browse all audit records <ArrowRight size={16} aria-hidden="true" /></Link>
-            {findingWire.length === 0 ? (
-              <p className="state-banner" role="status">
-                {hasHead ? 'Older records are being rechecked by our own swarms. They return here if they pass.' : loading ? 'Loading the latest findings…' : 'The latest findings are unavailable.'}
-              </p>
-            ) : (
-              <ol className="hp-wire">
-                {findingWire.map((f) => {
-                  const tag = getFindingDisplayTag(f);
-                  const confirm = f.confirm_count;
-                  const quorum = f.required_quorum ?? 2;
-                  const timestamp = f.verified_at || f.created_at;
-                  return (
-                    <li key={String(f.id)} className="hp-wire-row">
-                      <div className="hp-wire-state">
-                        <span className={tag.badgeClass} title={tag.description}>{tag.label}</span>
-                        {f.is_demo_sample && (
-                          <span
-                            className="badge badge-demo-sample"
-                            title="Sample demonstration data ([SAMPLE DEMO DATA]) — not a live public-portal audit finding"
-                          >
-                            Demo / sample
-                          </span>
-                        )}
-                        {f.entity_name && <span className="hp-wire-entity">{f.entity_name}</span>}
-                        {timestamp && <time dateTime={timestamp} title={timestamp}>{formatRelativeTime(timestamp)}</time>}
-                      </div>
-                      <h3 className="hp-wire-title">
-                        <a
-                          href={`/findings/${encodeURIComponent(String(f.id))}`}
-                          onClick={(event) => {
-                            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
-                            event.preventDefault();
-                            onSelectFinding(f.id);
-                          }}
-                        >
-                          {f.headline || f.title}
-                          <ArrowUpRight size={20} aria-hidden="true" />
-                        </a>
-                      </h3>
-                      {tag.tone === 'verified' && confirm != null && confirm > 0 && (
-                        <span className="t-meta tabular">{Math.min(confirm, quorum)} of {quorum} checks agree</span>
-                      )}
-                      {tag.id === 'editorially_verified' && (
-                        <span className="t-meta tabular">{Math.min(confirm ?? 0, quorum)} of {quorum} peer checks</span>
-                      )}
-                    </li>
-                  );
-                })}
-              </ol>
-            )}
-          </details>
         </section>
 
       </div>

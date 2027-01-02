@@ -98,7 +98,7 @@ export function Footer() {
               </span>
               <span className="colophon-social-meta">
                 <span className="colophon-social-name">RSS</span>
-                <span className="colophon-social-handle">Every change of state</span>
+                <span className="colophon-social-handle">New articles</span>
               </span>
             </a>
           </div>

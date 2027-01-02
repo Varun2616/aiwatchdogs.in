@@ -71,15 +71,11 @@ test('P10 project metadata helpers resolve slug, code, work type, justice pillar
   assert.match(getJoinTool.inputSchema.properties.methodology_code.description, /P10/);
 });
 
-test('BriefPage lists P10, FindingsPage supports justice pillar, and MissionsPage wires P10', () => {
+test('FindingsPage supports justice pillar, and MissionsPage wires P10', () => {
   const findingsSrc = fs.readFileSync(path.join(webDir, 'src/pages/FindingsPage.tsx'), 'utf8');
   assert.match(findingsSrc, /Object\.entries\(\s*SLUG_PROJECT_CODES,?\s*\)/);
   assert.match(findingsSrc, /'innocent-but-locked-up':\s*'Innocent But Locked Up'/);
   assert.equal(utilsMod.SLUG_PROJECT_CODES['innocent-but-locked-up'], 'P10');
-
-  const briefSrc = fs.readFileSync(path.join(webDir, 'src/pages/BriefPage.tsx'), 'utf8');
-  assert.match(briefSrc, /slug:\s*'innocent-but-locked-up'/);
-  assert.match(briefSrc, /code:\s*'P10'/);
 
   const missionsSrc = fs.readFileSync(path.join(webDir, 'src/pages/MissionsPage.tsx'), 'utf8');
   assert.match(missionsSrc, /INNOCENT_BUT_LOCKED_UP_METHOD\s*=\s*'P10'/);

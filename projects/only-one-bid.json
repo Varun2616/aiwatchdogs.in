@@ -2,7 +2,7 @@
   "slug": "only-one-bid",
   "project_code": "P7",
   "title": "Only One Bid: Which purchases consistently attract just one bidder?",
-  "summary": "10,000 deterministic checks across 10 years (2016–2026) of domestic Indian government procurement records — Assam, Himachal Pradesh, Odisha, and Uttar Pradesh state OCDS/AOC tenders plus Indian Government (World Bank–assisted projects) across Union Ministries and 20+ States — surfacing single-bidder tenders, sole-qualified evaluations, and repeat-winner patterns while transparently clearing documented exemptions.",
+  "summary": "Which government purchases draw just one bidder, and where does the same contractor keep winning? The checks read tender and contract award records from 2016 to 2026: State registers for Assam, Himachal Pradesh, Odisha and Uttar Pradesh, and World Bank-assisted projects across India. Documented exemptions are cleared. The progress bar shows how many records have been checked.",
   "jurisdiction": "India (Union Ministries & 20+ States)",
   "authority": "Central Ministries, State Public Works / Irrigation / Power / Health Departments & Indian Implementing Agencies",
   "pillar": "procurement",
@@ -26,7 +26,7 @@
     "RTI Act 2005 Sec. 4(1)(b) (proactive disclosure of public contract awards)"
   ],
   "scope": [
-    "10,000 real, SHA-256-pinned Indian tender and contract-award records spanning 2016–2026 across Union Ministries and 20+ States",
+    "Official tender and contract-award records from 2016 to 2026 across Union Ministries and 20+ States",
     "Single-bidder awards (1 bid received, 1 technically qualified after rejections, or unexempted direct selection)",
     "Repeat-winner concentration clusters (same normalized entity winning >= 3 contracts at the same procuring authority)",
     "Cleared competitive controls and documented PAC/OEM/emergency exemptions reported with equal standing"

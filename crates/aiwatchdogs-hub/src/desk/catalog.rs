@@ -61,9 +61,58 @@ fn changes_completed_assignment(
             }
         }
     }
+    if method == "P10" {
+        accept_withheld_names(&mut old, &new);
+    }
     // Includes UB1 stage/line identity, primary and secondary pins, page
     // ranges, filters and selectors from all other methodologies.
     old != new
+}
+
+/// Let a manifest take private people's names out of a completed P10 task. Only withholding
+/// counts: any other change to the same fields is still a revision of completed evidence.
+fn accept_withheld_names(old: &mut Value, new: &Value) {
+    const SPEC: &str = "/context/innocent_but_locked_up";
+    let (Some(old), Some(new)) = (
+        old.pointer_mut(SPEC).and_then(Value::as_object_mut),
+        new.pointer(SPEC).and_then(Value::as_object),
+    ) else {
+        return;
+    };
+    for key in [
+        "case_title",
+        "acquittal_quote",
+        "non_release_reason",
+        "contempt_quote",
+        "judicial_direction_summary",
+    ] {
+        let withheld = new.get(key).and_then(Value::as_str).is_some_and(|s| {
+            s.contains("(names withheld)") || s.starts_with("Quoted text withheld because")
+        });
+        if withheld && old.contains_key(key) {
+            old.insert(key.to_string(), new[key].clone());
+        }
+    }
+    for key in [
+        "custody_order_evidence_tokens",
+        "contempt_or_outcome_evidence_tokens",
+    ] {
+        let (Some(Value::Array(before)), Some(Value::Array(after))) = (old.get(key), new.get(key))
+        else {
+            continue;
+        };
+        // A shortened token is still verbatim text from the same document.
+        let kept = |token: &Value| {
+            token.as_str().is_some_and(|t| {
+                before
+                    .iter()
+                    .any(|b| b.as_str().is_some_and(|b| b.contains(t)))
+            })
+        };
+        if after.iter().all(kept) {
+            old.insert(key.to_string(), new[key].clone());
+        }
+    }
 }
 
 impl DeskService {
@@ -2002,5 +2051,50 @@ impl DeskService {
         )
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod withheld_name_tests {
+    use super::*;
+
+    #[test]
+    fn only_withholding_names_may_change_a_completed_prison_record() {
+        let spec = |title: &str, quote: &str, tokens: Value| {
+            json!({"context": {"innocent_but_locked_up": {
+                "case_title": title, "contempt_quote": quote, "year": 2025,
+                "custody_order_evidence_tokens": tokens}}})
+        };
+        let old = spec(
+            "HCP/1 of A B Vs State",
+            "A B, aged 30",
+            json!(["Sub Jail", "A B is"]),
+        );
+        let same = |new: &Value| {
+            let mut old = old.clone();
+            accept_withheld_names(&mut old, new);
+            old == *new
+        };
+        let withheld = "Quoted text withheld because it can name a private person.";
+        assert!(same(&spec(
+            "HCP/1 (names withheld)",
+            withheld,
+            json!(["Sub Jail"])
+        )));
+        assert!(!same(&spec(
+            "HCP/2 of C D Vs State",
+            withheld,
+            json!(["Sub Jail"])
+        )));
+        assert!(!same(&spec(
+            "HCP/1 (names withheld)",
+            "Other",
+            json!(["Sub Jail"])
+        )));
+        assert!(!same(&spec(
+            "HCP/1 (names withheld)",
+            withheld,
+            json!(["New token"])
+        )));
     }
 }

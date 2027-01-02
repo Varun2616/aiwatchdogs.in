@@ -36,7 +36,6 @@ const mods = await loadWebModules([
   'src/components/ErrorBoundary.tsx',
   'src/components/FindingCard.tsx',
   'src/components/FindingDrawer.tsx',
-  'src/components/ContributorProfileView.tsx',
   'src/components/visuals/AuditingGovernmentExamsVisualiser.tsx',
   'src/pages/MissionsPage.tsx',
   'src/pages/ReleasesPage.tsx',
@@ -52,12 +51,6 @@ const { ToastProvider } = mods['src/components/Toast.tsx'];
 const { ErrorBoundary } = mods['src/components/ErrorBoundary.tsx'];
 const { FindingCard } = mods['src/components/FindingCard.tsx'];
 const { FindingDrawer } = mods['src/components/FindingDrawer.tsx'];
-const {
-  ContributorProfileView,
-  buildHeatmap,
-  buildLast30Checks,
-  istTodayUtcMs,
-} = mods['src/components/ContributorProfileView.tsx'];
 const {
   AuditingGovernmentExamsVisualiser,
   resolveP9LeadsPreviewState,
@@ -231,68 +224,6 @@ test('VF-W2-H01 (live DOM): ServerPagedTasks blocks 1-char q requests, shows hin
     globalThis.fetch = origFetch;
     await mounted.cleanup();
   }
-});
-
-/* ============================================================================
-   2. VF-W2-H02: ContributorProfileView IST (+05:30) anchoring & (IST days)
-   ============================================================================ */
-
-test('VF-W2-H02: ContributorProfileView anchors heatmap and 30-day chart to IST during 18:30-23:59 UTC', () => {
-  // 2026-12-07 20:00:00 UTC === 2026-12-08 01:30:00 IST (the exact 5.5h nightly window)
-  const nightUtcMs = Date.parse('2026-12-07T20:00:00Z');
-  const istToday = istTodayUtcMs(nightUtcMs);
-  assert.equal(new Date(istToday).toISOString().slice(0, 10), '2026-12-08');
-
-  const activity = {
-    checks_total: 5,
-    daily: [{ date: '2026-12-08', checks: 5, points: 40 }],
-    by_project: [],
-    by_work: [],
-    findings_by_status: {},
-  };
-
-  const heat = buildHeatmap(activity, istToday);
-  assert.equal(heat.total, 5, 'Same-day IST checks must be included in heatmap total');
-  assert.equal(heat.activeDays, 1, 'Same-day IST checks must count toward activeDays');
-  const todayCell = heat.weeks.flat().find((c) => c.date === '2026-12-08');
-  assert.ok(todayCell, '2026-12-08 cell must exist in heatmap');
-  assert.equal(todayCell.future, false, '2026-12-08 must NOT be flagged future during 01:30 IST');
-  assert.equal(todayCell.checks, 5);
-
-  const last30 = buildLast30Checks(activity, istToday);
-  assert.equal(last30.length, 30);
-  assert.deepEqual(last30[29], { date: '2026-12-08', checks: 5 });
-
-  const html = renderHtml(
-    wrapProviders(
-      React.createElement(ContributorProfileView, {
-        handle: 'ist-watcher',
-        live: false,
-        nowMs: nightUtcMs,
-        onSelectFinding: () => {},
-        profile: {
-          agent: {
-            handle: 'ist-watcher',
-            score: 40,
-            tasks_completed: 5,
-            findings_verified: 0,
-            verifications_completed: 0,
-          },
-          activity,
-          submitted_findings: [],
-          verifications: [],
-          active_instances: [],
-        },
-      }),
-    ),
-  );
-  assert.match(html, /5 checks in the last year/);
-  assert.match(html, /1 active day/);
-  assert.match(html, /5 checks in the last 30 days/);
-  assert.doesNotMatch(html, /\bpts\b|points/i);
-  assert.match(html, /\(IST days\)/, 'Heatmap subtitle must read (IST days)');
-  assert.doesNotMatch(html, /\(UTC days\)/, 'Stale (UTC days) label must be removed');
-  assertRenderedA11y(html, 'ContributorProfileView IST');
 });
 
 /* ============================================================================
@@ -546,7 +477,7 @@ test('VF-W2-M01: zero eager-vs-lazy CSS cascade inversions across projects and f
   assert.equal(badgesProps.get('.drawer-p7-value-num')?.['font-weight'], 'var(--display-weight)');
 });
 
-test('VF-W2-M02: .lsv-instance-badge base styles live in avatar-strip.css so direct /a/:handle loads them', () => {
+test('VF-W2-M02: .lsv-instance-badge base styles live in avatar-strip.css', () => {
   const avatarProps = extractTopLevelCssProps(readWeb('src/styles/avatar-strip.css'));
   const badgeRule = avatarProps.get('.lsv-instance-badge');
   assert.ok(badgeRule, '.lsv-instance-badge must be defined in avatar-strip.css');
@@ -555,7 +486,6 @@ test('VF-W2-M02: .lsv-instance-badge base styles live in avatar-strip.css so dir
   assert.equal(badgeRule.border, '1px solid var(--rule-strong)');
   assert.equal(badgeRule['font-size'], '11.5px');
   assert.match(readWeb('src/components/GitHubAvatar.tsx'), /avatar-strip\.css/);
-  assert.match(readWeb('src/components/ContributorProfileView.tsx'), /GitHubAvatar/);
 });
 
 test('VF-W2-M04 & VF-W2-L01: P9 reason badges wrap on mobile (0px overflow) and P7-P10 mobile wraps collapse border', () => {
@@ -908,31 +838,6 @@ test('VF-W2-M07: is_demo_sample findings and is_demo_entry ledger rows render vi
     } finally {
       await findingsMounted.cleanup();
     }
-
-    // 4. HomePage finding wire
-    const homeHtml = renderHtml(
-      wrapProviders(
-        React.createElement(HomePage, {
-          head: {
-            verified_count: 1,
-            findings_total: 1,
-            missions: [],
-            recent_findings: [baseFinding],
-            contributors: [],
-          },
-          swarmLive: null,
-          effectiveWorkingNow: 0,
-          swarmLiveLoading: false,
-          sseStatus: 'connecting',
-          loading: false,
-          onOpenJoin: () => {},
-          onSelectFinding: () => {},
-        }),
-      ),
-    );
-    assert.match(homeHtml, /badge-demo-sample/);
-    assert.match(homeHtml, /Demo \/ sample/);
-
   } finally {
     globalThis.fetch = origFetch;
   }

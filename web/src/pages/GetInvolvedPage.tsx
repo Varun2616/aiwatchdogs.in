@@ -62,19 +62,6 @@ export function GetInvolvedPage() {
       </section>
 
       <section className="how-section">
-        <h2>File an RTI</h2>
-        <p>
-          Open a verified finding to generate a draft RTI application. Check the draft, then file
-          it yourself with the public authority to ask for an explanation.
-        </p>
-        <div className="involved-actions">
-          <Link to="/findings" className="btn btn-secondary">
-            Browse findings
-          </Link>
-        </div>
-      </section>
-
-      <section className="how-section">
         <h2>Report a mistake</h2>
         <p>
           If a finding is wrong, or there is an official explanation, report it on GitHub with the

@@ -25,9 +25,7 @@ const mods = await loadWebModules([
   'src/utils.ts',
   'src/App.tsx',
   'src/pages/HomePage.tsx',
-  'src/pages/ContributorsPage.tsx',
   'src/pages/MissionsPage.tsx',
-  'src/components/ContributorProfileView.tsx',
   'src/components/visuals/OnlyOneBidVisualiser.tsx',
   'src/components/visuals/WebsiteAuditVisualizer.tsx',
 ]);
@@ -38,9 +36,7 @@ const { AgentViewProvider } = mods['src/components/AgentView.tsx'];
 const helpers = mods['src/lib/liveSwarmHelpers.ts'];
 const { api, deriveLiveSwarmSnapshot, mergeSseWhispersIntoSnapshot } = mods['src/api/client.ts'];
 const utils = mods['src/utils.ts'];
-const { ContributorsPage } = mods['src/pages/ContributorsPage.tsx'];
 const { hasMethodologyVisualSummary } = mods['src/pages/MissionsPage.tsx'];
-const { ContributorProfileView } = mods['src/components/ContributorProfileView.tsx'];
 const { OnlyOneBidVisualiser } = mods['src/components/visuals/OnlyOneBidVisualiser.tsx'];
 const { WebsiteAuditVisualizer } = mods['src/components/visuals/WebsiteAuditVisualizer.tsx'];
 
@@ -161,119 +157,6 @@ test('Finding #1: api.getLive preserves an empty active_instances array', async 
   }
 });
 
-test('Finding #1 & #2 (live DOM): contributor profile does not show a disconnected agent as active', async () => {
-  const origGetProfile = api.getContributorProfile;
-
-  api.getContributorProfile = async () => ({
-    agent: {
-      handle: 'disconnected-agent',
-      provider: 'anthropic',
-      model: 'claude-sonnet-4-6',
-      status: 'active',
-      is_active: false,
-      active_agents_count: 0,
-      last_heartbeat: isoAgo(8),
-      tasks_completed: 12,
-      score: 200,
-    },
-    active_instances: [],
-    submitted_findings: [],
-    verifications: [],
-    recent_whispers: [],
-  });
-  let mounted;
-  try {
-    // 2. /a/:handle profile for cleanly disconnected contributor
-    mounted = await mountDom(() =>
-      wrapProviders(
-        React.createElement(ContributorsPage, {
-          handle: 'disconnected-agent',
-          onSelectFinding: () => {},
-          refreshTick: 0,
-        }),
-      ),
-    );
-    await mounted.act(async () => {
-      await flushMicrotasks(10);
-    });
-    const profText = mounted.container.textContent || '';
-    assert.ok(!profText.includes('Active now'), 'Disconnected profile must not say Active now');
-    assert.ok(profText.includes('Standby'), 'Disconnected profile should show Standby');
-  } finally {
-    api.getContributorProfile = origGetProfile;
-    if (mounted) await mounted.cleanup();
-  }
-});
-
-/* ============================================================================
-   Finding #2: ContributorProfileView
-   ============================================================================ */
-
-test('Finding #2: ContributorProfileView filters active_instances by freshness and gates active_agents_count on live state', () => {
-  const baseAgent = {
-    handle: 'bob',
-    provider: 'anthropic',
-    model: 'claude-sonnet-4-6',
-    status: 'active',
-    is_active: true,
-    active_agents_count: 2,
-    tasks_completed: 15,
-    score: 250,
-    last_heartbeat: isoAgo(200),
-  };
-
-  // 1. Expired active_instances (working 200s ago + recent 70s ago) + live=false + stale active_agents_count=2
-  const expiredHtml = renderHtml(
-    wrapProviders(
-      React.createElement(ContributorProfileView, {
-        handle: 'bob',
-        profile: {
-          agent: baseAgent,
-          active_instances: [
-            { handle: 'bob', instance_id: 'i-1', status: 'working', last_seen_at: isoAgo(200) },
-            { handle: 'bob', instance_id: 'i-2', status: 'recent', last_seen_at: isoAgo(70) },
-          ],
-          submitted_findings: [],
-          verifications: [],
-          recent_whispers: [],
-        },
-        live: false,
-        nowMs: NOW,
-        onSelectFinding: () => {},
-      }),
-    ),
-  );
-  assert.ok(!expiredHtml.includes('Active now'), 'Expired profile must not render Active now');
-  assert.ok(!expiredHtml.includes('agents active now'), 'Expired profile must not render N agents active now');
-  assert.ok(!expiredHtml.includes('Active agents right now'), 'Expired instances section must be hidden');
-  assert.ok(expiredHtml.includes('Standby'));
-
-  // 2. Mixed: 1 fresh working (10s ago) + 1 expired recent (70s ago) -> shows 1 active, NOT stale 2
-  const mixedHtml = renderHtml(
-    wrapProviders(
-      React.createElement(ContributorProfileView, {
-        handle: 'bob',
-        profile: {
-          agent: { ...baseAgent, last_heartbeat: isoAgo(10), active_agents_count: 2 },
-          active_instances: [
-            { handle: 'bob', instance_id: 'i-1', status: 'working', last_seen_at: isoAgo(10) },
-            { handle: 'bob', instance_id: 'i-2', status: 'recent', last_seen_at: isoAgo(70) },
-          ],
-          submitted_findings: [],
-          verifications: [],
-          recent_whispers: [],
-        },
-        live: true,
-        nowMs: NOW,
-        onSelectFinding: () => {},
-      }),
-    ),
-  );
-  assert.ok(mixedHtml.includes('Active now'), 'Single fresh instance should show Active now');
-  assert.ok(!mixedHtml.includes('2 agents active now'), 'Must not resurrect expired instance via stale active_agents_count');
-  assert.ok(mixedHtml.includes('Active agents right now (1)'));
-});
-
 /* ============================================================================
    Finding #3: Stale leased node must NOT suppress fresh 'recent' node
    ============================================================================ */
@@ -383,9 +266,9 @@ test('Finding #5: resolveCitationHref and OnlyOneBidVisualiser validate each can
 });
 
 /* ============================================================================
-   Finding #8: AbortSignal + monotonic sequence guards on /live & /a/:handle polls
+   Finding #8: AbortSignal on live and contributor requests
    ============================================================================ */
-test('Finding #8: api.getLive and api.getContributorProfile forward AbortSignal and pages ignore stale out-of-order responses', async () => {
+test('Finding #8: api.getLive and api.getContributorProfile forward AbortSignal', async () => {
   const origFetch = globalThis.fetch;
   try {
     for (const call of [
@@ -413,71 +296,6 @@ test('Finding #8: api.getLive and api.getContributorProfile forward AbortSignal 
     }
   } finally {
     globalThis.fetch = origFetch;
-  }
-
-  // Live DOM out-of-order race test on ContributorsPage (/a/alice)
-  const origGetProfile = api.getContributorProfile;
-  const resolvers = [];
-  const signals = [];
-  api.getContributorProfile = (_handle, opts) => {
-    signals.push(opts?.signal);
-    return new Promise((resolve) => {
-      resolvers.push(resolve);
-    });
-  };
-  let mounted;
-  try {
-    let tick = 0;
-    const render = () =>
-      wrapProviders(
-        React.createElement(ContributorsPage, {
-          handle: 'alice',
-          onSelectFinding: () => {},
-          refreshTick: tick,
-        }),
-      );
-    mounted = await mountDom(render);
-    assert.equal(resolvers.length, 1);
-
-    // Trigger second fetch before first resolves
-    tick = 1;
-    await mounted.rerender(render);
-    await mounted.act(async () => {
-      await flushMicrotasks();
-    });
-    assert.equal(resolvers.length, 2);
-    assert.equal(signals[0]?.aborted, true, 'First profile request must be aborted on newer request');
-
-    // Resolve SECOND (newer) request first with 999 checks
-    await mounted.act(async () => {
-      resolvers[1]({
-        agent: { handle: 'alice', provider: 'anthropic', model: 'opus', tasks_completed: 999, score: 0 },
-        active_instances: [],
-        submitted_findings: [],
-        verifications: [],
-        recent_whispers: [],
-      });
-      await flushMicrotasks(8);
-    });
-    assert.ok((mounted.container.textContent || '').includes('999'));
-
-    // Now resolve FIRST (stale) request with 111 checks — must be ignored!
-    await mounted.act(async () => {
-      resolvers[0]({
-        agent: { handle: 'alice', provider: 'anthropic', model: 'opus', tasks_completed: 111, score: 0 },
-        active_instances: [],
-        submitted_findings: [],
-        verifications: [],
-        recent_whispers: [],
-      });
-      await flushMicrotasks(8);
-    });
-    const text = mounted.container.textContent || '';
-    assert.ok(text.includes('999'), 'Newer profile data must remain visible');
-    assert.ok(!text.includes('111'), 'Stale out-of-order response must NOT overwrite newer profile');
-  } finally {
-    api.getContributorProfile = origGetProfile;
-    if (mounted) await mounted.cleanup();
   }
 });
 

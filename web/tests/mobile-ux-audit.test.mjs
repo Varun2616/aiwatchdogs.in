@@ -272,32 +272,10 @@ test('A delayed menu open at the desktop breakpoint never locks scrolling', asyn
   }
 });
 
-test('Home links to audit records and shows only the latest public record for each ID', () => {
-  const html = renderHtml(wrapProviders(React.createElement(HomePage, {
-    head: {
-      recent_findings: [
-        { id: 'one', title: 'Older version', status: 'peer_review', created_at: '2026-01-01' },
-        { id: 'two', title: 'Pending record', status: 'quarantined', created_at: '2026-01-02' },
-        { id: 'one', title: 'Latest version', status: 'cleared', is_demo_sample: true, created_at: '2026-01-03' },
-        { id: 'three', title: 'Hidden record', quarantined: true, created_at: '2026-01-04' },
-        { id: 'four', title: 'Prior public copy', status: 'verified', created_at: '2026-01-05' },
-        { id: 'four', title: 'Editorial hold', status: 'verified', editorial_status: ' Withheld ', created_at: '2026-01-06' },
-        { id: 'five', title: 'Withheld entry', status: 'withheld', created_at: '2026-01-06' },
-        { id: 'six', title: 'Editorial quarantine', status: 'cleared', editorial_status: 'quarantined', created_at: '2026-01-06' },
-      ],
-    },
-    swarmLive: null,
-    loading: false,
-    sseStatus: 'connecting',
-    onOpenJoin: () => {},
-    onSelectFinding: () => {},
-  })));
-  assert.match(html, /href="\/findings\?view=records"/);
-  assert.doesNotMatch(html, /hp-mobile-stats|hp-figures|hp-record|Finding status|RTI drafts ready/);
-  assert.match(html, /href="\/findings\/one"/);
-  assert.match(html, /Latest version/);
-  assert.match(html, /title="Sample demonstration data [^"]*"/);
-  assert.doesNotMatch(html, /Older version|Pending record|Hidden record|Prior public copy|Editorial hold|Withheld entry|Editorial quarantine/);
+test('Home shows the newest articles and no audit-record list', () => {
+  const html = renderHtml(wrapProviders(React.createElement(HomePage)));
+  assert.match(html, /href="\/findings\/[a-z0-9-]+"/);
+  assert.doesNotMatch(html, /view=records|Latest audit records|hp-mobile-stats|hp-figures|Finding status|RTI drafts ready/);
 });
 
 test('Home changelog list shows in full on phones instead of running over the links below it', () => {

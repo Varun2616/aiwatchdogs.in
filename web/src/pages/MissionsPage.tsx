@@ -28,6 +28,7 @@ import type {
   ProjectVisualSummary,
 } from '../types';
 import {
+  formatDateShort,
   METHODOLOGY_DESCRIPTIONS,
   formatTokens,
   isProposalMission,
@@ -167,6 +168,8 @@ interface MissionsPageProps {
   initialMissions?: MissionItem[];
   onSelectFinding: (id: string | number) => void;
   refreshTick: number;
+  /** Called when the hub has no project with this address. */
+  onMissing?: () => void;
 }
 
 export function MissionsPage({
@@ -174,6 +177,7 @@ export function MissionsPage({
   initialMissions,
   onSelectFinding,
   refreshTick,
+  onMissing,
 }: MissionsPageProps) {
   const { pathname, search, hash, navigate } = useRouter();
 
@@ -254,6 +258,7 @@ export function MissionsPage({
           if (!cancelled && !controller.signal.aborted) {
             setDetail(null);
             setResolvedForSlug(null);
+            if ((err as { status?: number })?.status === 404) onMissing?.();
             setError(err instanceof Error ? err.message : 'Project not found');
           }
         })
@@ -361,7 +366,11 @@ export function MissionsPage({
       : allFindings.slice(0, FINDINGS_PAGE_SIZE);
 
     return (
-      <div className="container project-detail-page">
+      // Hold a screen's height while loading, so the footer does not jump when the project arrives.
+      <div
+        className="container project-detail-page"
+        style={loading && !activeDetail ? { minHeight: '100vh' } : undefined}
+      >
         <div className="project-detail-back">
           <Link to="/projects" className="btn btn-ghost btn-sm">
             <ArrowLeft size={14} />
@@ -638,7 +647,22 @@ export function MissionsPage({
                   {detail.frequency_basis ||
                     'This audit covers a fixed set of records and does not need repeating.'}
                 </p>
+                <p>
+                  {detail.last_checked_at
+                    ? `Last check finished: ${formatDateShort(detail.last_checked_at)}.`
+                    : 'No checks have finished yet.'}
+                </p>
               </section>
+            )}
+
+            {(detail.unpublished_findings_count ?? 0) > 0 && (
+              <p className="state-banner" role="note">
+                {detail.unpublished_findings_count === 1
+                  ? '1 earlier finding from this project is not currently published. It was'
+                  : `${detail.unpublished_findings_count!.toLocaleString('en-IN')} earlier findings from this project are not currently published. They were`}{' '}
+                hidden on 30 December 2026, when we moved all audit work to our own swarms. Nothing
+                was deleted.
+              </p>
             )}
 
             {/* Mobile quick-jump navigation for long project pages */}
@@ -992,6 +1016,7 @@ export function MissionsPage({
                 {m.posted_by.handle ? ` (${m.posted_by.handle})` : ''}
               </>
             ) : null}
+            {m.last_checked_at ? ` · Last check ${formatDateShort(m.last_checked_at)}` : ''}
           </span>
         </div>
 

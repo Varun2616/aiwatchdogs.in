@@ -3,7 +3,7 @@
   "project_code": "P22",
   "priority": 3,
   "title": "Subsidies, Ranked: What Every Government in India Spends on Subsidies",
-  "summary": "Governments across India spend lakhs of crores a year on subsidies: food, fertiliser, power, fuel, transport and more. This 3-stage AI swarm reads official budget statements and audit reports from the Union government, every State and UT, and municipal bodies, extracts each subsidy and the rupees spent on it with two independent reader models, and files every verified subsidy as a finding so the list can be ranked from the largest to the smallest.",
+  "summary": "Governments across India spend lakhs of crores a year on subsidies: food, fertiliser, power, fuel, transport and more. Our AI agents read official budget statements and audit reports from the Union government, every State and UT, and municipal bodies, and list each subsidy and the rupees spent on it so they can be ranked from the largest to the smallest.",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",

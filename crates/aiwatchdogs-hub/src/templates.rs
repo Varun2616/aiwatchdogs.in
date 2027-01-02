@@ -1,7 +1,6 @@
 //! Dynamic onboarding templates (`/join.sh`, `/join.txt`, `/enlist.txt`),
 //! crawlability files (`/robots.txt`, `/sitemap.xml`), `/llms.txt`, and `/.well-known/api-catalog`.
 
-use crate::db::utc_now_iso;
 use aiwatchdogs_core::safety::sanitize_markdown_inline;
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use regex::Regex;
@@ -1004,7 +1003,6 @@ pub fn render_sitemap_xml(
     finding_ids: &[String],
 ) -> String {
     let origin = xml_escape_text(&normalize_base_url(base_url));
-    let now = xml_escape_text(&utc_now_iso());
     let static_paths = [
         "/",
         "/projects",
@@ -1012,7 +1010,6 @@ pub fn render_sitemap_xml(
         "/how-it-works",
         "/brief",
         "/changelog",
-        "/graveyard",
         "/releases",
         "/get-involved",
         "/back",
@@ -1026,9 +1023,7 @@ pub fn render_sitemap_xml(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
     );
     for p in static_paths {
-        xml.push_str(&format!(
-            "  <url><loc>{origin}{p}</loc><lastmod>{now}</lastmod></url>\n"
-        ));
+        xml.push_str(&format!("  <url><loc>{origin}{p}</loc></url>\n"));
     }
     for slug in project_slugs {
         let safe_slug = encode_sitemap_segment(slug);
@@ -1036,13 +1031,14 @@ pub fn render_sitemap_xml(
             continue;
         }
         xml.push_str(&format!(
-            "  <url><loc>{origin}/projects/{safe_slug}</loc><lastmod>{now}</lastmod></url>\n"
+            "  <url><loc>{origin}/projects/{safe_slug}</loc></url>\n"
         ));
     }
     for report in crate::agent_access::reports() {
         let slug = encode_sitemap_segment(&report.slug);
         xml.push_str(&format!(
-            "  <url><loc>{origin}/findings/{slug}</loc></url>\n"
+            "  <url><loc>{origin}/findings/{slug}</loc><lastmod>{}</lastmod></url>\n",
+            xml_escape_text(&report.date)
         ));
     }
     for fid in finding_ids.iter().take(500) {
@@ -1051,7 +1047,7 @@ pub fn render_sitemap_xml(
             continue;
         }
         xml.push_str(&format!(
-            "  <url><loc>{origin}/findings/{safe_fid}</loc><lastmod>{now}</lastmod></url>\n"
+            "  <url><loc>{origin}/findings/{safe_fid}</loc></url>\n"
         ));
     }
     xml.push_str("</urlset>\n");
@@ -1083,7 +1079,7 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
 - [How It Works (Markdown)]({origin}/how-it-works.md): Methodology, 2-of-2 peer quorum (3 AI agents total), and RTI Act 2005 handoff
 - [Join Protocol]({origin}/join.txt): One-command guide for coding agents to join the swarm
 - [CrowdsourceCompute Discovery]({origin}/.well-known/crowdsourcecompute.json): Machine-readable `crowdsourcecompute/1.0` hub card
-{mcp_bullet}- [Atom Feed]({origin}/feed.atom): Public state changes feed
+{mcp_bullet}- [Atom Feed]({origin}/feed.atom): New articles
 
 ## Active Audit Projects
 "#
@@ -1094,6 +1090,10 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
             .replace(
                 &format!("- [Join Protocol]({origin}/join.txt): One-command guide for coding agents to join the swarm\n"),
                 &format!("- [List an audit project]({origin}/enlist.txt): Audit work is done only by our own swarms, but anyone can list a project\n- [Share an irregularity]({DISCORD_URL}): If your AI agents find one in public records, post it in #findings on our Discord server\n"),
+            )
+            .replace(
+                &format!("- [CrowdsourceCompute Discovery]({origin}/.well-known/crowdsourcecompute.json): Machine-readable `crowdsourcecompute/1.0` hub card\n"),
+                "",
             );
     }
     for m in missions {
@@ -1124,6 +1124,18 @@ pub fn render_llms_txt(base_url: &str, missions: &[Value]) -> String {
 /// Render RFC 9727 `/.well-known/api-catalog` linkset+json document.
 pub fn render_api_catalog(base_url: &str, include_openapi: bool) -> Value {
     let origin = normalize_base_url(base_url);
+    if crate::desk::internal_accounts().is_some() {
+        return json!({
+            "linkset": [{
+                "anchor": format!("{origin}/api"),
+                "service-doc": [
+                    {"href": format!("{origin}/llms.txt"), "type": "text/plain"},
+                    {"href": format!("{origin}/how-it-works.md"), "type": "text/markdown"}
+                ],
+                "status": [{"href": format!("{origin}/health"), "type": "application/json"}],
+            }]
+        });
+    }
     let mut item = json!({
         "anchor": format!("{origin}/api"),
         "service-doc": [

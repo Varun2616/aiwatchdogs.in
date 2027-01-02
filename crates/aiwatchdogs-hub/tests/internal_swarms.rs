@@ -160,7 +160,7 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
     // An old link says so, and gives nothing else away.
     let detail = desk.get_finding_detail("old-theirs").await.unwrap();
     assert_eq!(detail["rechecking"], true);
-    assert_eq!(detail["title"], "This finding is being rechecked");
+    assert_eq!(detail["title"], "This finding is not currently published");
     assert!(!detail.to_string().contains("Secret"));
     let legal = desk.get_finding_detail("legal-hold").await.unwrap();
     assert_eq!(legal["rechecking"], false);
@@ -173,6 +173,14 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
         .unwrap()
         .get_i64("c");
     assert_eq!(count, 1);
+
+    // The project's own page says how many findings are hidden.
+    let project = desk
+        .get_mission_detail("test", None, 0, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(project["unpublished_findings_count"], 4);
+    assert_eq!(project["last_checked_at"], serde_json::Value::Null);
 
     // Outside accounts, old or new, can no longer take part.
     let claim = |token: &str| {

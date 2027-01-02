@@ -58,8 +58,7 @@ export function ChangelogPage() {
         <h1>Changelog</h1>
         <p>
           Every release of AI Watchdogs India, linked to its GitHub pull request or commit with
-          exact date and time (IST). For changes to findings, follow the{' '}
-          <a href="/feed.atom">RSS feed</a>.
+          exact date and time (IST). For new articles, follow the <a href="/feed.atom">RSS feed</a>.
         </p>
       </header>
 

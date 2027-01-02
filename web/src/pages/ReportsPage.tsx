@@ -1,7 +1,7 @@
-import { ArrowLeft, ArrowRight, Download, FileText } from 'lucide-react';
+import { ArrowLeft, Download, FileText } from 'lucide-react';
 import type { ComponentType } from 'react';
 import { ReportPreview } from '../components/ReportPreview';
-import { RECORDS_PATH, reportDate, reportFile, reports, type Report } from '../lib/reports';
+import { reportDate, reportFile, reports, type Report } from '../lib/reports';
 import { Georai } from '../reports/Georai';
 import { Banda, Sujanpur, Zaffargadh } from '../reports/MapRecords';
 import { Ernakulam, Ganjam } from '../reports/Mplads';
@@ -38,9 +38,6 @@ export default function ReportsPage({ report }: { report?: Report }) {
       <div className="wrap reports">
         <header className="report-bar">
           <h1 className="t-h2">Findings</h1>
-          <Link className="go-link" to={RECORDS_PATH}>
-            Browse audit records <ArrowRight size={16} aria-hidden="true" />
-          </Link>
         </header>
         {reports.map((entry) => <ReportPreview key={entry.slug} report={entry} />)}
       </div>
@@ -65,6 +62,10 @@ export default function ReportsPage({ report }: { report?: Report }) {
           AI Watchdogs India <span>·</span> Reported
           {' '}<time dateTime={report.date}>{reportDate(report.date)}</time>
           <span>·</span> Checked <time dateTime={report.checked}>{reportDate(report.checked)}</time>
+        </p>
+        <p className="report-byline">
+          How we checked this: we compared the article with the official records linked in it on{' '}
+          {reportDate(report.checked)}. Those records can change or be taken down later.
         </p>
         {report.posts.length > 0 && (
           <p className="report-byline">

@@ -342,6 +342,24 @@ pub async fn feed_entries(
     Ok(entries)
 }
 
+/// The published articles, newest first.
+pub(crate) fn article_entries() -> Vec<FeedEntry> {
+    let mut entries: Vec<FeedEntry> = crate::agent_access::reports()
+        .iter()
+        .map(|r| FeedEntry {
+            key: format!("article-{}", r.slug),
+            updated: format!("{}T00:00:00Z", r.date),
+            term: "article".to_string(),
+            title: r.title.clone(),
+            path: format!("/findings/{}", quote_seg(&r.slug)),
+            href: None,
+            summary: r.summary.clone(),
+        })
+        .collect();
+    entries.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| b.key.cmp(&a.key)));
+    entries
+}
+
 /// Collect non-quarantined graveyard entries (false positives, retractions, disputes, withdrawals).
 pub async fn graveyard_feed_entries(
     db: &Database,
@@ -351,7 +369,7 @@ pub async fn graveyard_feed_entries(
     let read = db.read().await;
     let sql = format!(
         "SELECT * FROM (\
-           SELECT f.id, f.title, f.status, f.jurisdiction, f.methodology_code, f.created_at, \
+           SELECT f.id, f.title, f.status, f.jurisdiction, f.methodology_code, f.created_at, f.anomaly_metrics_json, \
                   (SELECT c.created_at FROM finding_corrections c WHERE c.finding_id = f.id \
                    ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS correction_at, \
                   (SELECT c.summary FROM finding_corrections c WHERE c.finding_id = f.id \
@@ -375,7 +393,17 @@ pub async fn graveyard_feed_entries(
             .or_else(|| r.get_opt_str("dispute_at"))
             .or_else(|| r.get_opt_str("created_at"))
             .unwrap_or_else(|| EPOCH.to_string());
-        let detail = r.get_str("correction_summary");
+        let detail = if crate::desk::names_withheld_for(&st) {
+            let metrics =
+                serde_json::from_str(&r.get_str("anomaly_metrics_json")).unwrap_or_default();
+            crate::desk::public_reason(
+                &st,
+                &r.get_str("correction_summary"),
+                &crate::desk::supplier_names(&metrics),
+            )
+        } else {
+            r.get_str("correction_summary")
+        };
         let detail_trimmed = detail.trim();
         let summary = if detail_trimmed.is_empty() {
             format!(

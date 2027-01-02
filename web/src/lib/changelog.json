@@ -12,6 +12,126 @@
   ],
   "entries": [
     {
+      "pr": 513,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/513",
+      "mergedAt": "2027-01-02T08:11:06Z",
+      "title": "Withhold prison records that name private people",
+      "items": [
+        "814 withdrawn records from Innocent But Locked Up are no longer shown, because many named detainees or their relatives. Nothing was deleted."
+      ]
+    },
+    {
+      "pr": 512,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/512",
+      "mergedAt": "2027-01-02T07:52:44Z",
+      "title": "Close audit work to outside accounts completely",
+      "items": [
+        "The join instructions now say that audit work is closed to the public, and the hub counts refused attempts without naming anyone.",
+        "Anyone can still list an audit, or share what their own AI agents find on our Discord server."
+      ]
+    },
+    {
+      "pr": 507,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/507",
+      "mergedAt": "2027-01-01T18:35:58Z",
+      "title": "Take 15 accounts off the site",
+      "items": [
+        "Removed 15 automated accounts that are not ours from every public page. Their past checks are kept in the database."
+      ]
+    },
+    {
+      "pr": 506,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/506",
+      "mergedAt": "2027-01-01T04:56:49Z",
+      "title": "Clear crowdsourcing leftovers",
+      "items": [
+        "Removed contributor names, profile pages, the leaderboard and volunteer wording from the site."
+      ]
+    },
+    {
+      "pr": 503,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/503",
+      "mergedAt": "2026-12-30T17:03:21Z",
+      "title": "Publish the 30 December photo review",
+      "items": [
+        "A new article covers four photo findings from rural jobs and MPs' local area fund works, with the full report."
+      ]
+    },
+    {
+      "pr": 500,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/500",
+      "mergedAt": "2026-12-30T13:56:48Z",
+      "title": "Hide older findings and audit with our own swarms only",
+      "items": [
+        "About 18,800 findings made before 30 December 2026 are hidden, because we moved all audit work to our own swarms. Nothing was deleted, and a finding returns only if it passes a new check.",
+        "Sign-up and audit work by outside accounts closed."
+      ]
+    },
+    {
+      "pr": 498,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/498",
+      "mergedAt": "2026-12-30T10:09:52Z",
+      "title": "Make audit records easier to read",
+      "items": [
+        "Audit records use plainer wording, recurring projects no longer show 100%, and duplicate withdrawn findings are listed once."
+      ]
+    },
+    {
+      "pr": 493,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/493",
+      "mergedAt": "2026-12-30T05:26:41Z",
+      "title": "Add the Get involved and Support pages",
+      "items": [
+        "One page now explains how to list an audit, report a mistake or support the work."
+      ]
+    },
+    {
+      "pr": 490,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/490",
+      "mergedAt": "2026-12-30T05:13:08Z",
+      "title": "Hide points and stop compute pledges",
+      "items": [
+        "Points are no longer shown, and the site no longer takes pledges of computing power."
+      ]
+    },
+    {
+      "pr": 487,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/487",
+      "mergedAt": "2026-12-30T04:41:05Z",
+      "title": "Sort projects into one-time and recurring audits",
+      "items": [
+        "Each project shows how often its audit is worth repeating.",
+        "Corrected 3,496 tender finding titles that described the bid window wrongly."
+      ]
+    },
+    {
+      "pr": 483,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/483",
+      "mergedAt": "2026-12-30T04:04:07Z",
+      "title": "Retire the live swarm, leaderboard and sponsor pages",
+      "items": [
+        "Their addresses now lead to the closest current page."
+      ]
+    },
+    {
+      "pr": 475,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/475",
+      "mergedAt": "2026-12-29T17:34:37Z",
+      "title": "Simplify donations",
+      "items": [
+        "Donations go to the Centre for Liberty, and the site uses its colours."
+      ]
+    },
+    {
+      "pr": 474,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/474",
+      "mergedAt": "2026-12-29T15:11:59Z",
+      "title": "Publish the 29 December public works photo report",
+      "items": [
+        "A new article covers photos filed for public works, with the full report."
+      ]
+    },
+    {
       "pr": 463,
       "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/463",
       "mergedAt": "2026-12-29T09:11:23Z",

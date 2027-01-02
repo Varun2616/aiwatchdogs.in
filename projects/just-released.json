@@ -3,7 +3,7 @@
   "project_code": "P28",
   "priority": 1,
   "title": "Just Released: Auditing New Government Reports, Datasets and Bills as They Appear",
-  "summary": "Every 15 minutes the hub checks official release feeds (CAG, PIB, RBI, SEBI, data.gov.in). Each new audit report, dataset or Bill becomes a task here, and about 80% of task claims try these first, so the swarm audits what was just published before older work: scouts fingerprint the official file, two models read it, and cross-checkers file neutral findings or cleared reports.",
+  "summary": "About every hour the hub checks official release feeds (CAG, PIB, RBI, SEBI, data.gov.in). New audit reports, datasets and Bills are listed here so they can be checked against earlier records.",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",

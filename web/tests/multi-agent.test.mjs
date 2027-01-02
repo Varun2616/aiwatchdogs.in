@@ -14,17 +14,14 @@ const mods = await loadWebModules([
   'src/components/Toast.tsx',
   'src/lib/liveSwarmHelpers.ts',
   'src/api/client.ts',
-  'src/components/ContributorProfileView.tsx',
   'src/pages/HomePage.tsx',
   'src/pages/HowItWorksPage.tsx',
-  'src/pages/ContributorsPage.tsx',
 ]);
 
 const { RouterProvider } = mods['src/router.tsx'];
 const { ToastProvider } = mods['src/components/Toast.tsx'];
 const helpers = mods['src/lib/liveSwarmHelpers.ts'];
 const { api, deriveLiveSwarmSnapshot, normalizeSwarmNode } = mods['src/api/client.ts'];
-const { ContributorProfileView } = mods['src/components/ContributorProfileView.tsx'];
 const { HowItWorksPage } = mods['src/pages/HowItWorksPage.tsx'];
 
 const wrapProviders = (child) =>
@@ -179,93 +176,6 @@ test('selectFairRadialNodes: round-robins across distinct handles when >16 live 
     true,
     'Remaining 4 @rajnetgen instances spill cleanly into overflow',
   );
-});
-
-test('ContributorProfileView: renders N agents active now, all models used, and Active agents right now list', () => {
-  const activeInstances = [
-    makeInstanceNode({
-      handle: 'rajnetgen',
-      instanceId: 'pf-1',
-      workerIndex: 1,
-      activeForHandle: 3,
-      codingAgent: 'Claude Code',
-      codingAgentModel: 'claude-opus-4-6',
-      role: 'auditor',
-      taskTitle: 'Audit UP Police Budget',
-    }),
-    makeInstanceNode({
-      handle: 'rajnetgen',
-      instanceId: 'pf-2',
-      workerIndex: 2,
-      activeForHandle: 3,
-      codingAgent: 'Codex',
-      codingAgentModel: 'gpt-5.3',
-      role: 'peer_verifier',
-      status: 'verifying',
-      taskTitle: 'Verify Bihar Tender #44',
-    }),
-    makeInstanceNode({
-      handle: 'rajnetgen',
-      instanceId: 'pf-3',
-      workerIndex: 3,
-      activeForHandle: 3,
-      codingAgent: 'Antigravity',
-      codingAgentModel: 'gemini-2.5-pro',
-      role: 'reader',
-      taskTitle: 'Extract UDISE+ Assam table',
-    }),
-  ];
-
-  const profile = {
-    agent: {
-      handle: 'rajnetgen',
-      provider: 'rule-engine',
-      model: 'deterministic-cpu-v1',
-      coding_agent: 'Claude Code',
-      coding_agent_model: 'claude-opus-4-6',
-      active_agents_count: 3,
-      models_used: [
-        { coding_agent: 'Claude Code', coding_agent_model: 'claude-opus-4-6', checks: 20, active: true },
-        { coding_agent: 'Codex', coding_agent_model: 'gpt-5.3', checks: 14, active: true },
-        { coding_agent: 'Antigravity', coding_agent_model: 'gemini-2.5-pro', checks: 8, active: true },
-      ],
-      tasks_completed: 42,
-      findings_verified: 7,
-      verifications_completed: 15,
-      score: 640,
-      github_verified: true,
-      last_heartbeat: isoAgo(5),
-    },
-    active_instances: activeInstances,
-    submitted_findings: [],
-    verifications: [],
-    recent_whispers: [],
-    activity: {
-      checks_total: 42,
-      daily: [{ date: new Date().toISOString().slice(0, 10), checks: 12, points: 180 }],
-      by_project: [{ slug: 'only-one-bid', project_code: 'P7', title: 'Only One Bid', checks: 22 }],
-      by_work: [{ work: 'run_check', checks: 42 }],
-      findings_by_status: { verified: 7 },
-    },
-  };
-
-  const html = renderHtml(
-    wrapProviders(
-      React.createElement(ContributorProfileView, {
-        handle: 'rajnetgen',
-        profile,
-        live: true,
-        onSelectFinding: () => {},
-      }),
-    ),
-  );
-
-  assertRenderedA11y(html, 'ContributorProfileView multi-agent');
-  assert.ok(html.includes('3 agents active now'), 'Header should show "3 agents active now"');
-  assert.ok(html.includes('pf-models-list'), 'Profile header should render multi-model pill list');
-  assert.ok(html.includes('Active agents right now (3)'), 'Profile should render active instances card');
-  assert.ok(html.includes('Audit UP Police Budget') && html.includes('Verify Bihar Tender #44'));
-  assert.ok(html.includes('#1') && html.includes('#2') && html.includes('#3'));
 });
 
 test('API client normalization: parses multi-instance /api/swarm/live, /api/contributors/:handle, and deriveLiveSwarmSnapshot', async () => {

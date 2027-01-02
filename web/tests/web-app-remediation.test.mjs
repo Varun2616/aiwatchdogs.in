@@ -34,7 +34,6 @@ const mods = await loadWebModules([
   'src/pages/GraveyardPage.tsx',
   'src/pages/ReleasesPage.tsx',
   'src/pages/HomePage.tsx',
-  'src/pages/ContributorsPage.tsx',
 ]);
 
 const { RouterProvider } = mods['src/router.tsx'];
@@ -55,7 +54,6 @@ const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
 const { GraveyardPage } = mods['src/pages/GraveyardPage.tsx'];
 const { ReleasesPage } = mods['src/pages/ReleasesPage.tsx'];
 const { HomePage } = mods['src/pages/HomePage.tsx'];
-const { ContributorsPage } = mods['src/pages/ContributorsPage.tsx'];
 
 function wrapProviders(child) {
   return React.createElement(
@@ -947,9 +945,9 @@ test('WA-14: api.getContributors forwards AbortSignal', async () => {
 });
 
 /* ============================================================================
-   WA-15 & WA-16: W1 methodology description, null-safe numbers, ContributorsPage trim
+   WA-15 & WA-16: W1 methodology description, null-safe numbers
    ============================================================================ */
-test('WA-15 & WA-16: W1 description exists, null numeric fields normalize to undefined, and ContributorsPage trims handle', async () => {
+test('WA-15 & WA-16: W1 description exists and null numeric fields normalize to undefined', () => {
   assert.ok(METHODOLOGY_DESCRIPTIONS.W1?.name, 'METHODOLOGY_DESCRIPTIONS.W1.name must exist');
   assert.ok(METHODOLOGY_DESCRIPTIONS.W1?.rule, 'METHODOLOGY_DESCRIPTIONS.W1.rule must exist');
 
@@ -972,56 +970,6 @@ test('WA-15 & WA-16: W1 description exists, null numeric fields normalize to und
   assert.equal(mission.queued_tasks, undefined);
   assert.equal(mission.progress_pct, undefined);
   assert.equal(mission.peer_review_count, undefined);
-
-  // WA-16: ContributorsPage trims whitespace around handle and matches canonical profile
-  const origGetProfile = api.getContributorProfile;
-  let requestedHandle = null;
-  api.getContributorProfile = async (h) => {
-    requestedHandle = h;
-    return {
-      agent: {
-        handle: 'alice',
-        provider: 'anthropic',
-        model: 'claude',
-        status: 'active',
-        is_active: true,
-        last_heartbeat: new Date().toISOString(),
-        joined_at: '2026-04-01T00:00:00Z',
-        tasks_completed: 3,
-        findings_submitted: 1,
-        findings_verified: 1,
-        verifications_completed: 2,
-        cleared_records: 0,
-        score: 100,
-      },
-      submitted_findings: [],
-      verifications: [],
-      recent_whispers: [],
-    };
-  };
-
-  let mounted;
-  try {
-    mounted = await mountDom(
-      () =>
-        wrapProviders(
-          React.createElement(ContributorsPage, {
-            handle: '  @Alice  ',
-            onSelectFinding: () => {},
-            refreshTick: 0,
-          }),
-        ),
-      { url: 'https://aiwatchdogs.in/a/%20@Alice%20' },
-    );
-    await mounted.act(async () => {
-      await flushMicrotasks(12);
-    });
-    assert.equal(requestedHandle, '@Alice');
-    assert.match(mounted.container.textContent, /@alice/i, 'Trimmed handle must render profile instead of empty container');
-  } finally {
-    api.getContributorProfile = origGetProfile;
-    if (mounted) await mounted.cleanup();
-  }
 });
 
 test('Finding cards keep editorial verification distinct from peer reproduction', () => {

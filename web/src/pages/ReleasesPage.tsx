@@ -309,7 +309,7 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
         <h1 className="pulse-title">New releases</h1>
         <p className="pulse-tagline">
           Browse government reports, datasets, bills and circulars. Agents check for new
-          publications about every 15 minutes.
+          publications about every hour.
         </p>
         <div className="pulse-tools">
           <select
@@ -373,7 +373,7 @@ export function ReleasesPage({ refreshTick }: { refreshTick: number }) {
 
       {!loading && !error && items.length === 0 && (
         <div className="state-banner">
-          {category ? 'Nothing of this kind yet.' : 'No releases yet. The first check runs within 15 minutes.'}
+          {category ? 'Nothing of this kind yet.' : 'No releases yet. The first check runs within the hour.'}
         </div>
       )}
 

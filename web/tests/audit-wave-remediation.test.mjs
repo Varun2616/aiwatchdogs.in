@@ -24,7 +24,6 @@ const bundleTargets = [
   ['webmcp', 'src/lib/webmcp.ts'],
   ['router', 'src/router.tsx'],
   ['FindingDrawer', 'src/components/FindingDrawer.tsx'],
-  ['ContributorProfileView', 'src/components/ContributorProfileView.tsx'],
   ['ReleasesPage', 'src/pages/ReleasesPage.tsx'],
   ['p6Helpers', 'src/components/visuals/p6Helpers.ts'],
   ['p7Helpers', 'src/components/visuals/p7Helpers.ts'],
@@ -188,12 +187,7 @@ test('G4: tags.ts prioritizes explicit task types over S1/R1 methodology fallbac
   assert.ok(filterValues.includes('disputed'));
 });
 
-test('G4: BriefPage, FindingsPage, MissionsPage enforce P1-P29 coverage, 120-char search limit, pagination Previous on 0 rows, slug redirects, and refreshTick preservation', () => {
-  const briefSrc = readWeb('src/pages/BriefPage.tsx');
-  assert.match(briefSrc, /api\s*\.getMissions\(/);
-  assert.match(briefSrc, /2024, 2025, 2026/);
-  assert.match(briefSrc, /P29/);
-
+test('G4: FindingsPage, MissionsPage enforce 120-char search limit, pagination Previous on 0 rows, slug redirects, and refreshTick preservation', () => {
   const findingsSrc = readWeb('src/pages/FindingsPage.tsx');
   assert.match(findingsSrc, /MAX_SEARCH_LENGTH\s*=\s*120/);
   assert.match(findingsSrc, /maxLength=\{MAX_SEARCH_LENGTH\}/);
@@ -611,9 +605,6 @@ test('G7: routeToMarkdownPath resolves /findings?finding=ID and aliases, prompt 
    ============================================================================ */
 
 test('G8: Accessibility fixes (no nested interactive controls, FindingsCalendar, ProjectVisuals) and WCAG >= 4.5:1 .lsv-hub-count contrast', () => {
-  const contribSrc = readWeb('src/pages/ContributorsPage.tsx');
-  assert.doesNotMatch(contribSrc, /role="link"\s*\n?\s*tabIndex=\{0\}/);
-
   const cardSrc = readWeb('src/components/FindingCard.tsx');
   assert.doesNotMatch(cardSrc, /<article[\s\S]{0,200}role="button"/);
 
@@ -767,21 +758,6 @@ test('G9: utils.ts formatters handle UTC date-only, empty dates, negatives, Infi
   assert.equal(pOpenOnly.hasReviewsRemaining, true);
   assert.ok(pOpenOnly.reviewsRequired >= 2);
   assert.ok(pOpenOnly.reviewsRemaining >= 2);
-
-  // ContributorProfileView longestStreak sorts unsorted / duplicate dates
-  const { longestStreak } = mods.ContributorProfileView;
-  assert.equal(
-    longestStreak({
-      daily: [
-        { date: '2026-04-05', checks: 1 },
-        { date: '2026-04-03', checks: 2 },
-        { date: '2026-04-04', checks: 1 },
-        { date: '2026-04-04', checks: 3 }, // duplicate date
-        { date: '2026-04-01', checks: 1 },
-      ],
-    }),
-    3,
-  );
 
   // ReleasesPage resolveReleaseAuditStage renders distinct stages
   const { resolveReleaseAuditStage } = mods.ReleasesPage;

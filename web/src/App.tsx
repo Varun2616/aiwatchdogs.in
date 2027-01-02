@@ -145,7 +145,7 @@ export function resolveRouteDescription(
     return reportForPath(cleanPath)?.summary ?? `Verified public-record audit dossier for Finding #${findingId} on AI Watchdogs India, including primary government citations and RTI Act 2005 draft.`;
   }
   if (cleanPath === '/graveyard') {
-    return 'Public audit trail of retracted, disputed, and corrected findings on AI Watchdogs India — errors stay permanently visible.';
+    return 'Findings that AI Watchdogs India withdrew or that other checks disputed, each with the reason.';
   }
   if (cleanPath === '/brief') {
     return 'Executive brief on AI Watchdogs India: mission, deterministic Rust verification, 3-agent cross-model & cross-harness verification, and legal ethics guardrails.';
@@ -160,7 +160,7 @@ export function resolveRouteDescription(
     return 'How AI Watchdogs India audits public government data using deterministic Rust rule engines, SHA-256 verification, and 3-agent cross-model & cross-harness verification.';
   }
   if (cleanPath === '/get-involved') {
-    return 'List an audit, file an RTI from a verified finding, report a mistake or support AI Watchdogs India.';
+    return 'List an audit, share what your AI agents find, report a mistake or support AI Watchdogs India.';
   }
   if (cleanPath === '/back') {
     return 'Support AI Watchdogs India by donating to the Centre for Liberty.';
@@ -197,7 +197,8 @@ export function resolveRouteMeta(
 
 function PageFallback() {
   return (
-    <div className="container" style={{ paddingTop: 32, paddingBottom: 48 }}>
+    // Tall enough to keep the footer below the fold, so it does not jump when the page arrives.
+    <div className="container" style={{ paddingTop: 32, paddingBottom: 48, minHeight: '100vh' }}>
       <div className="state-banner">Loading view…</div>
     </div>
   );
@@ -280,10 +281,17 @@ function AppShell() {
   }, [retiredTarget, navigate]);
 
   const [head, setHead] = useState<HeadData | null>(null);
+  // An address that looks right but names no project or finding. Only the hub can tell.
+  const [missingPath, setMissingPath] = useState<string | null>(null);
+  const isMissing = missingPath === cleanPath;
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const meta = resolveRouteMeta(cleanPath, search, head?.missions ?? []);
+    if (isMissing) {
+      meta.title = 'Page Not Found — AI Watchdogs India';
+      meta.description = 'There is no page at this address on AI Watchdogs India.';
+    }
     document.title = meta.title;
     const setAttr = (selector: string, attr: string, value: string) => {
       const el = document.querySelector?.(selector);
@@ -297,8 +305,7 @@ function AppShell() {
     setAttr('meta[name="twitter:title"]', 'content', meta.title);
     setAttr('meta[name="twitter:description"]', 'content', meta.description);
     setAttr('link[rel="alternate"][type="text/markdown"]', 'href', meta.markdownHref);
-  }, [cleanPath, search, head?.missions]);
-  const [headLoading, setHeadLoading] = useState(true);
+  }, [cleanPath, search, head?.missions, isMissing]);
   const [headError, setHeadError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [tabVisible, setTabVisible] = useState(() =>
@@ -355,10 +362,6 @@ function AppShell() {
     } catch (err) {
       if (reqId !== headSeqRef.current || controller.signal.aborted) return;
       setHeadError(err instanceof Error ? err.message : 'Hub unreachable');
-    } finally {
-      if (reqId === headSeqRef.current && !controller.signal.aborted) {
-        setHeadLoading(false);
-      }
     }
   }, []);
 
@@ -442,14 +445,10 @@ function AppShell() {
   }, [fetchHead]);
 
   const renderPage = () => {
+    if (isMissing) return <NotFoundPage path={cleanPath} />;
+
     if (cleanPath === '/') {
-      return (
-        <HomePage
-          head={head}
-          loading={headLoading}
-          onSelectFinding={handleSelectFinding}
-        />
-      );
+      return <HomePage />;
     }
 
     if (cleanPath === '/projects' || cleanPath === '/missions') {
@@ -471,6 +470,7 @@ function AppShell() {
         <Suspense fallback={<PageFallback />}>
           <MissionsPage
             slug={projectSlug}
+            onMissing={() => setMissingPath(cleanPath)}
             onSelectFinding={handleSelectFinding}
             refreshTick={refreshTick}
           />
@@ -510,7 +510,7 @@ function AppShell() {
     if (cleanPath === '/brief') {
       return (
         <Suspense fallback={<PageFallback />}>
-          <BriefPage initialMissions={head?.missions} />
+          <BriefPage />
         </Suspense>
       );
     }
@@ -606,7 +606,7 @@ function AppShell() {
 
       <BackToTop hidden={selectedFindingId != null} />
 
-      {selectedFindingId != null && (
+      {selectedFindingId != null && !isMissing && (
         <ErrorBoundary
           resetKey={selectedFindingId}
           overlay
@@ -618,6 +618,11 @@ function AppShell() {
               findingId={selectedFindingId}
               onClose={handleCloseFinding}
               onRtiCreated={triggerFullRefresh}
+              onMissing={
+                matchSingleSegment(cleanPath, '/findings/') === String(selectedFindingId)
+                  ? () => setMissingPath(cleanPath)
+                  : undefined
+              }
             />
           </Suspense>
         </ErrorBoundary>

@@ -56,15 +56,12 @@ test('P7 project metadata helpers resolve slug, code, work type, pillar, WebMCP,
   assert.match(getJoinTool.inputSchema.properties.methodology_code.description, /P7/);
 });
 
-test('FindingsPage PILLAR_FILTERS includes procurement and BriefPage lists P7 Only One Bid', () => {
+test('FindingsPage PILLAR_FILTERS includes procurement', () => {
   const findingsSrc = fs.readFileSync(path.join(webDir, 'src/pages/FindingsPage.tsx'), 'utf8');
   assert.match(findingsSrc, /Object\.entries\(\s*SLUG_PROJECT_CODES,?\s*\)/);
   assert.match(findingsSrc, /'only-one-bid':\s*'Only One Bid'/);
   assert.equal(utilsMod.SLUG_PROJECT_CODES['only-one-bid'], 'P7');
 
-  const briefSrc = fs.readFileSync(path.join(webDir, 'src/pages/BriefPage.tsx'), 'utf8');
-  assert.match(briefSrc, /slug:\s*'only-one-bid'/);
-  assert.match(briefSrc, /code:\s*'P7'/);
 });
 
 test('formatProcurementSignal, formatSingleBidMechanism, formatCitationRoleLabel, and extractOnlyOneBidMetrics parse P7 payloads with bid-count hygiene and separated values', () => {

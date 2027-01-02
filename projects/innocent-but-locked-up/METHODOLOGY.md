@@ -12,7 +12,7 @@ Audit **1,000 SHA-256-pinned Indian judicial, prison, police, human-rights, lega
 4. **Stage 4 — Subsequent Release & Remedial Outcome:** Verified release, judicial censure, FASTER / release-warrant compliance directions, and Article 21 compensation where ordered.
 
 ## Flagship Anchor Case (Task #1: `p10-court-2024-anchor-bashir-ahmad-koka-v-chandraker-bh-0001`)
-- **Case:** Bashir Ahmad Koka v. Chandraker Bharti & Ors. (J&K Home Dept) — 98-Day Post-Quashment Illegal Confinement Contempt
+- **Case:** WP(Crl) No. 498/2022 (names withheld) — 98-Day Post-Quashment Illegal Confinement Contempt
 - **Jurisdiction:** UT:Jammu and Kashmir · **Year:** `2024` · **Chain:** `4/4 stages verified (full_4_stage_chain)`
 - **Stage 1 (Order — `2023-12-26`):** High Court of Jammu & Kashmir and Ladakh (`WP(Crl) No. 498/2022`) — Preventive detention order quashed by High Court of J&K and Ladakh in WP(Crl) No. 498/2022 on 26.12.2023 with direction to release the detenu forthwith.
 - **Stage 2 (Continued Detention):** Preventive Custody under District Magistrate Anantnag / J&K Prisons / Home Department, UT of Jammu & Kashmir & District Magistrate, Anantnag — **98 days** (`2023-12-26 to 2024-04-03 (98 days)`); recorded reason: Detenu admittedly remained under illegal confinement for 98 days after detention order quashment on 26.12.2023 until contempt petition under Article 215 was filed.

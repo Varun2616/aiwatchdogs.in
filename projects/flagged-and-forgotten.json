@@ -3,7 +3,7 @@
   "project_code": "P11",
   "priority": 2,
   "title": "Flagged & Forgotten: Quantified CAG Audit Losses, Overpayments & Uncollected Recoveries Across India",
-  "summary": "Every year CAG tables Union, PSU, tax, railway, defence, state, and local-body audit reports documenting thousands of crores in irregular payments, revenue shortfalls, pending Utilization Certificates, and recommended recoveries. This nationwide 3-stage AI swarm dispatches Scouts across 24 official CAG archives to fingerprint PDFs, pairs two Reader models to extract every entity-attributed rupee row verbatim, and runs 2-of-2 peer-verified Cross-Checks (3 AI agents total) to track what was recovered versus left pending.",
+  "summary": "Every year CAG tables Union, PSU, tax, railway, defence, state, and local-body audit reports documenting thousands of crores in irregular payments, revenue shortfalls, pending Utilization Certificates, and recommended recoveries. Our AI agents read CAG reports from 24 official archives and track what was recovered versus left pending.",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",

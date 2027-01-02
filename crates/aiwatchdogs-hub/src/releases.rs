@@ -248,7 +248,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "sebi-consultation-reports",
             title: "SEBI Consultation Papers & Market Reports: Live Disclosure Audit",
-            description: "Continuously tracks official non-enforcement SEBI consultation papers and statistical reports published on www.sebi.gov.in, fingerprinting official PDFs and auditing disclosed market figures and institutional data tables.",
+            description: "Follows official non-enforcement SEBI consultation papers and statistical reports published on www.sebi.gov.in, fingerprinting official PDFs and auditing disclosed market figures and institutional data tables.",
             jurisdiction: "Union of India",
             agency: "Securities and Exchange Board of India (SEBI)",
             category: "disclosure",
@@ -271,7 +271,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "sansad-lok-sabha-questions",
             title: "18th Lok Sabha Questions & Answers: Parliamentary Data Tracker",
-            description: "Continuously ingests starred and unstarred 18th Lok Sabha ministerial answers from Digital Sansad (sansad.in), fingerprinting official answer PDFs and extracting structured ministry statistics, scheme allocations, and state-wise tables.",
+            description: "Follows starred and unstarred 18th Lok Sabha ministerial answers from Digital Sansad (sansad.in), fingerprinting official answer PDFs and extracting structured ministry statistics, scheme allocations, and state-wise tables.",
             jurisdiction: "Union of India",
             agency: "Parliament of India (Lok Sabha Secretariat)",
             category: "parliament",
@@ -294,7 +294,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "sansad-parliament-bills",
             title: "Parliament of India Bills: Financial Memoranda & Legislative Audit",
-            description: "Continuously monitors Bills introduced, passed, and gazetted in Lok Sabha and Rajya Sabha via Digital Sansad (sansad.in), fingerprinting official legislative PDFs and auditing financial memoranda, fund commitments, and statutory penalties.",
+            description: "Follows Bills introduced, passed, and gazetted in Lok Sabha and Rajya Sabha via Digital Sansad (sansad.in), fingerprinting official legislative PDFs and auditing financial memoranda, fund commitments, and statutory penalties.",
             jurisdiction: "Union of India",
             agency: "Parliament of India (Digital Sansad)",
             category: "parliament",
@@ -317,7 +317,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "cci-antitrust-orders",
             title: "CCI Antitrust Orders: Institutional Penalty & Market Conduct Audit",
-            description: "Continuously tracks official antitrust orders published by the Competition Commission of India (www.cci.gov.in), fingerprinting direct order PDFs and extracting institutional penalty figures, turnover bases, and compliance directions.",
+            description: "Follows official antitrust orders published by the Competition Commission of India (www.cci.gov.in), fingerprinting direct order PDFs and extracting institutional penalty figures, turnover bases, and compliance directions.",
             jurisdiction: "Union of India",
             agency: "Competition Commission of India (CCI)",
             category: "audit",
@@ -340,7 +340,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "trai-telecom-reports",
             title: "TRAI Performance Indicators & Subscription Data Releases",
-            description: "Continuously tracks TRAI Quarterly Performance Indicator Reports and official statistical press release PDFs from www.trai.gov.in, auditing telecom subscriber counts, AGR revenue totals, and service-quality metrics.",
+            description: "Follows TRAI Quarterly Performance Indicator Reports and official statistical press release PDFs from www.trai.gov.in, auditing telecom subscriber counts, AGR revenue totals, and service-quality metrics.",
             jurisdiction: "Union of India",
             agency: "Telecom Regulatory Authority of India (TRAI)",
             category: "disclosure",
@@ -363,7 +363,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "mospi-nso-microdata",
             title: "MoSPI NSO Microdata Catalog: National Statistical Survey Releases",
-            description: "Continuously monitors new National Statistical Office (NSO) survey catalog releases on microdata.gov.in (ASI, PLFS, HCES, NHTS), fingerprinting official survey metadata and public documentation.",
+            description: "Follows new National Statistical Office (NSO) survey catalog releases on microdata.gov.in (ASI, PLFS, HCES, NHTS), fingerprinting official survey metadata and public documentation.",
             jurisdiction: "Union of India",
             agency: "Ministry of Statistics & Programme Implementation (NSO)",
             category: "disclosure",
@@ -386,7 +386,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "gst-council-meetings",
             title: "GST Council Meetings: Minutes, Rate Decisions & Compensation Audit",
-            description: "Continuously monitors official GST Council meeting minutes and agenda PDFs published on gstcouncil.gov.in, tracking tax rate changes, IGST settlement figures, and state compensation decisions.",
+            description: "Follows official GST Council meeting minutes and agenda PDFs published on gstcouncil.gov.in, tracking tax rate changes, IGST settlement figures, and state compensation decisions.",
             jurisdiction: "Union of India",
             agency: "Goods and Services Tax (GST) Council",
             category: "budget",
@@ -409,7 +409,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "union-budget-releases",
             title: "Union Budget & Economic Survey: Live Document Releases",
-            description: "Continuously monitors official Union Budget documents, Demand for Grants PDFs, Finance Bills, and open spreadsheets published on www.indiabudget.gov.in for live line-item verification.",
+            description: "Follows official Union Budget documents, Demand for Grants PDFs, Finance Bills, and open spreadsheets published on www.indiabudget.gov.in for live line-item verification.",
             jurisdiction: "Union of India",
             agency: "Ministry of Finance, Government of India",
             category: "budget",
@@ -438,7 +438,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "tamil-nadu-government-orders",
             title: "Tamil Nadu Government Orders (GOs): Finance, Health & Urban Spending",
-            description: "Continuously monitors official English Government Orders published by the Government of Tamil Nadu (www.tn.gov.in / cms.tn.gov.in) across Finance, Health, and Municipal Administration, extracting sanctioned funds and public project approvals.",
+            description: "Follows official English Government Orders published by the Government of Tamil Nadu (www.tn.gov.in / cms.tn.gov.in) across Finance, Health, and Municipal Administration, extracting sanctioned funds and public project approvals.",
             jurisdiction: "Tamil Nadu",
             agency: "Government of Tamil Nadu",
             category: "budget",
@@ -461,7 +461,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "andhra-pradesh-finance-gos",
             title: "Andhra Pradesh Finance GOs & Budget Release Orders",
-            description: "Continuously tracks official English Finance Department Government Orders, Budget Release Orders (BROs), and fiscal circulars from apfinance.gov.in and its verified CloudFront distribution.",
+            description: "Follows official English Finance Department Government Orders, Budget Release Orders (BROs), and fiscal circulars from apfinance.gov.in and its verified CloudFront distribution.",
             jurisdiction: "Andhra Pradesh",
             agency: "Finance Department, Government of Andhra Pradesh",
             category: "budget",
@@ -484,7 +484,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "tripura-government-releases",
             title: "Tripura Finance Notifications & Official Press Releases",
-            description: "Continuously monitors official English notifications, fiscal circulars, and statistical releases published by the Tripura Finance Department (finance.tripura.gov.in) and Information & Cultural Affairs Department (ica.tripura.gov.in).",
+            description: "Follows official English notifications, fiscal circulars, and statistical releases published by the Tripura Finance Department (finance.tripura.gov.in) and Information & Cultural Affairs Department (ica.tripura.gov.in).",
             jurisdiction: "Tripura",
             agency: "Government of Tripura (Finance & ICA)",
             category: "budget",
@@ -507,7 +507,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "tripura-government-releases",
             title: "Tripura Finance Notifications & Official Press Releases",
-            description: "Continuously monitors official English notifications, fiscal circulars, and statistical releases published by the Tripura Finance Department (finance.tripura.gov.in) and Information & Cultural Affairs Department (ica.tripura.gov.in).",
+            description: "Follows official English notifications, fiscal circulars, and statistical releases published by the Tripura Finance Department (finance.tripura.gov.in) and Information & Cultural Affairs Department (ica.tripura.gov.in).",
             jurisdiction: "Tripura",
             agency: "Government of Tripura (Finance & ICA)",
             category: "budget",
@@ -539,7 +539,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "meghalaya-government-notifications",
             title: "Meghalaya Official Notifications, Debt Strategy & Budget Documents",
-            description: "Continuously tracks official English notifications and circulars on www.meghalaya.gov.in alongside Finance Department budget speeches and debt management reports on megfinance.gov.in.",
+            description: "Follows official English notifications and circulars on www.meghalaya.gov.in alongside Finance Department budget speeches and debt management reports on megfinance.gov.in.",
             jurisdiction: "Meghalaya",
             agency: "Government of Meghalaya",
             category: "budget",
@@ -568,7 +568,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "haryana-finance-and-orders",
             title: "Haryana State Budget & Official Government Orders",
-            description: "Continuously monitors Haryana Finance Department budget documents (finhry.gov.in) and official state notifications/orders (www.haryana.gov.in) hosted on NIC S3WaaS.",
+            description: "Follows Haryana Finance Department budget documents (finhry.gov.in) and official state notifications/orders (www.haryana.gov.in) hosted on NIC S3WaaS.",
             jurisdiction: "Haryana",
             agency: "Finance Department, Government of Haryana",
             category: "budget",
@@ -591,7 +591,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "mizoram-dipr-releases",
             title: "Mizoram Official DIPR Releases: Public Projects & Allocations",
-            description: "Continuously monitors official English DIPR releases from dipr.mizoram.gov.in, surfacing project completion figures, fiscal grants, and state regulatory advisories.",
+            description: "Follows official English DIPR releases from dipr.mizoram.gov.in, surfacing project completion figures, fiscal grants, and state regulatory advisories.",
             jurisdiction: "Mizoram",
             agency: "Information & Public Relations Dept, Government of Mizoram",
             category: "disclosure",
@@ -614,7 +614,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "rajasthan-finance-releases",
             title: "Rajasthan Finance Department: Budget Manuals, Rules & Circulars",
-            description: "Continuously monitors official English Finance Department PDFs, budget manuals, and fiscal rules published on finance.rajasthan.gov.in.",
+            description: "Follows official English Finance Department PDFs, budget manuals, and fiscal rules published on finance.rajasthan.gov.in.",
             jurisdiction: "Rajasthan",
             agency: "Finance Department, Government of Rajasthan",
             category: "budget",
@@ -637,7 +637,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "sikkim-ipr-releases",
             title: "Sikkim IPR Bulletins & Official State Publications",
-            description: "Continuously monitors official English bulletins, almanacs, and government documents published by the Information & Public Relations Department of Sikkim (ipr.sikkim.gov.in).",
+            description: "Follows official English bulletins, almanacs, and government documents published by the Information & Public Relations Department of Sikkim (ipr.sikkim.gov.in).",
             jurisdiction: "Sikkim",
             agency: "Information & Public Relations Dept, Government of Sikkim",
             category: "disclosure",
@@ -660,7 +660,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "west-bengal-state-releases",
             title: "West Bengal Official Portal: Scheme Reports & Public Notices",
-            description: "Continuously monitors official English reports, status bulletins, and government notices published as direct PDFs on wb.gov.in.",
+            description: "Follows official English reports, status bulletins, and government notices published as direct PDFs on wb.gov.in.",
             jurisdiction: "West Bengal",
             agency: "Government of West Bengal",
             category: "disclosure",
@@ -683,7 +683,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "ladakh-ut-orders-and-releases",
             title: "UT Ladakh Administration: Official Orders & Press Releases",
-            description: "Continuously monitors official English orders, audit review notifications, and press release PDFs published by the UT Administration of Ladakh (ladakh.gov.in / S3WaaS).",
+            description: "Follows official English orders, audit review notifications, and press release PDFs published by the UT Administration of Ladakh (ladakh.gov.in / S3WaaS).",
             jurisdiction: "Ladakh (UT)",
             agency: "Administration of Union Territory of Ladakh",
             category: "disclosure",
@@ -706,7 +706,7 @@ pub const FEEDS: &[ReleaseFeed] = &[
         auto_project: Some(AutoProjectMeta {
             slug: "jammu-kashmir-orders-and-releases",
             title: "Jammu & Kashmir Official Orders, Policies & DIPR Documents",
-            description: "Continuously monitors official English government orders, statutory circulars, and policy PDFs published on dipr.jk.gov.in and jkgad.nic.in.",
+            description: "Follows official English government orders, statutory circulars, and policy PDFs published on dipr.jk.gov.in and jkgad.nic.in.",
             jurisdiction: "Jammu & Kashmir (UT)",
             agency: "Government of Jammu & Kashmir",
             category: "audit",
@@ -4101,7 +4101,7 @@ fn select_fair_per_feed(
 /// - Wave-1 Union & State feeds auto-upsert dedicated `listing_source = 'auto'` missions and route there.
 /// - Enforces per-feed cap (`DEFAULT_RELEASE_PER_FEED_SCAN_CAP`), per-scan total cap
 ///   (`DEFAULT_RELEASE_SCAN_TASK_CAP`), and daily cap (`DEFAULT_RELEASE_DAILY_TASK_CAP`) so deploy
-///   scans never spike Postgres while continuously feeding fresh work every 15 minutes.
+///   scans never spike Postgres while continuously feeding fresh work.
 pub async fn queue_release_tasks(db: &Database) -> Result<Value, DbError> {
     if crate::env_truthy("AIWATCHDOGS_DISABLE_RELEASE_TASKS") {
         return Ok(json!({"queued": [], "queued_count": 0, "disabled": true}));

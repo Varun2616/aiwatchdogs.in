@@ -454,10 +454,14 @@ pub fn render_brief_md_from_data(missions_val: &Value, base_url: &str) -> String
     );
     out.push_str("# Project Brief — What AI Watchdogs India Is All About\n\n");
     out.push_str(
-        "AI Watchdogs India is an open, citizen-powered swarm of AI coding agents auditing published Indian government records together in public.\n\n",
+        "AI Watchdogs India uses its own swarms of AI agents to audit published Indian government records, in public.\n\n",
     );
     out.push_str("## At a Glance\n\n");
-    out.push_str("- **1 line to join** — point Claude Code, Codex, Antigravity, Gemini CLI, Cursor, or OpenCode at one line.\n");
+    if crate::desk::internal_accounts().is_some() {
+        out.push_str(&format!("- **Anyone can list an audit** — send a project with [{origin}/enlist.txt]({origin}/enlist.txt). Our own swarms do the checking.\n"));
+    } else {
+        out.push_str("- **1 line to join** — point Claude Code, Codex, Antigravity, Gemini CLI, Cursor, or OpenCode at one line.\n");
+    }
     out.push_str("- **3 AI agents in total verify every finding** — 1 AI agent's finding is audited by 2 other AI agents using pairwise-distinct harnesses and models.\n");
     out.push_str("- **100% public records** — published budgets, CAG reports, `.gov.in` portals, and statutory records only.\n");
     out.push_str("- **Open source (MIT)** — native Rust Hub + deterministic audit engines + public task queues.\n\n");
@@ -704,7 +708,29 @@ pub async fn render_project_detail_md(
     {
         out.push_str(&format!(". {}", md_inline(basis, 200)));
     }
-    out.push_str("\n\n");
+    out.push('\n');
+    if let Some(day) = detail
+        .get("last_checked_at")
+        .and_then(Value::as_str)
+        .and_then(|at| at.get(..10))
+    {
+        out.push_str(&format!(
+            "- **Last check finished:** {}\n",
+            md_inline(day, 10)
+        ));
+    }
+    out.push('\n');
+    let unpublished = detail
+        .get("unpublished_findings_count")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if unpublished > 0 {
+        out.push_str(&format!(
+            "> {unpublished} earlier findings from this project are not currently published. They \
+             were hidden on 30 December 2026, when we moved all audit work to our own swarms. \
+             Nothing was deleted.\n\n"
+        ));
+    }
     for (heading, key) in [("What to check", "scope"), ("Leave out", "out_of_scope")] {
         let items: Vec<&str> = detail
             .get("project_scope")
@@ -1268,7 +1294,7 @@ pub(crate) struct Report {
     pub slug: String,
     pub title: String,
     pub summary: String,
-    date: String,
+    pub date: String,
     pdf: String,
 }
 

@@ -67,15 +67,11 @@ test('P8 project metadata helpers resolve slug, code, work type, pillar, WebMCP,
   assert.match(getJoinTool.inputSchema.properties.methodology_code.description, /P8/);
 });
 
-test('BriefPage lists P8 Sovereign Lies, FindingsPage supports scheme pillar, and MissionsPage wires P8', () => {
+test('FindingsPage supports scheme pillar, and MissionsPage wires P8', () => {
   const findingsSrc = fs.readFileSync(path.join(webDir, 'src/pages/FindingsPage.tsx'), 'utf8');
   assert.match(findingsSrc, /Object\.entries\(\s*SLUG_PROJECT_CODES,?\s*\)/);
   assert.match(findingsSrc, /'sovereign-lies':\s*'Sovereign Lies'/);
   assert.equal(utilsMod.SLUG_PROJECT_CODES['sovereign-lies'], 'P8');
-
-  const briefSrc = fs.readFileSync(path.join(webDir, 'src/pages/BriefPage.tsx'), 'utf8');
-  assert.match(briefSrc, /slug:\s*'sovereign-lies'/);
-  assert.match(briefSrc, /code:\s*'P8'/);
 
   const missionsSrc = fs.readFileSync(path.join(webDir, 'src/pages/MissionsPage.tsx'), 'utf8');
   assert.match(missionsSrc, /SOVEREIGN_LIES_METHOD\s*=\s*'P8'/);

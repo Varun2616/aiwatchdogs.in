@@ -25,7 +25,6 @@ const mods = await loadWebModules([
   'src/components/visuals/WebsiteAuditVisualizer.tsx',
   'src/components/visuals/UnionBudgetVisualizer.tsx',
   'src/pages/HomePage.tsx',
-  'src/pages/BriefPage.tsx',
   'src/pages/FindingsPage.tsx',
 ]);
 
@@ -42,7 +41,6 @@ const { BudgetAuditVisualizer } = mods['src/components/visuals/BudgetAuditVisual
 const { WebsiteAuditVisualizer } = mods['src/components/visuals/WebsiteAuditVisualizer.tsx'];
 const { UnionBudgetVisualizer } = mods['src/components/visuals/UnionBudgetVisualizer.tsx'];
 const { HomePage } = mods['src/pages/HomePage.tsx'];
-const { BriefPage } = mods['src/pages/BriefPage.tsx'];
 const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
 
 function wrapProviders(child) {
@@ -415,26 +413,6 @@ test('F134: resolveRouteTitle maps routes accurately and App moves focus to #mai
     assert.ok(mounted.document.activeElement === mainEl, 'Expected document.activeElement to be #main-content');
   } finally {
     globalThis.fetch = origFetch;
-    await mounted.cleanup();
-  }
-});
-
-test('F135: BriefPage clears LIVE_PROJECTS fallback when api.getMissions succeeds with 0 active projects', async () => {
-  const origGetMissions = api.getMissions;
-  api.getMissions = async () => [];
-  const mounted = await mountDom(() =>
-    wrapProviders(React.createElement(BriefPage, { onOpenJoin: () => {} })),
-  );
-  try {
-    await mounted.act(async () => {
-      await new Promise((r) => setTimeout(r, 15));
-      await flushMicrotasks(8);
-    });
-    const text = mounted.container.textContent || '';
-    assert.match(text, /No active audit projects are open right now/i);
-    assert.doesNotMatch(text, /One Road, Two Bills/);
-  } finally {
-    api.getMissions = origGetMissions;
     await mounted.cleanup();
   }
 });

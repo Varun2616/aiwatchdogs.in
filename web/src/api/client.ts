@@ -712,7 +712,7 @@ function withheldFinding(raw: Record<string, unknown>): FindingItem {
   const id = typeof raw.id === 'string' || typeof raw.id === 'number' ? raw.id : '';
   const rechecking = asBool(raw.rechecking);
   const notice = rechecking
-    ? 'This finding is being rechecked by our own swarms and is not published at the moment. It will return here if it passes.'
+    ? 'This finding is not currently published. It was hidden on 30 December 2026, when we moved all audit work to our own swarms. Nothing was deleted, and it will return only if it passes a new check.'
     : 'Details are withheld pending privacy or legal review.';
   const rawMissionId = raw.mission_id ?? missionObj.id;
   return {
@@ -723,10 +723,10 @@ function withheldFinding(raw: Record<string, unknown>): FindingItem {
     pillar: optStr(raw.pillar ?? missionObj.pillar) ?? undefined,
     methodology_code: optStr(raw.methodology_code) ?? '',
     title: rechecking
-      ? 'This finding is being rechecked'
+      ? 'This finding is not currently published'
       : id !== '' ? `Finding ${id} (Withheld)` : 'Finding withheld',
     summary: notice,
-    entity_name: rechecking ? 'Being rechecked' : 'Withheld pending review',
+    entity_name: rechecking ? 'Not currently published' : 'Withheld pending review',
     rechecking,
     jurisdiction: optStr(raw.jurisdiction) ?? '',
     fiscal_year: optStr(raw.fiscal_year) ?? '',
@@ -956,6 +956,8 @@ export function normalizeMission(raw: Record<string, unknown>): MissionItem {
     listing_source: normalizeListingSource(raw.listing_source),
     audit_frequency: toAuditFrequency(raw.audit_frequency),
     frequency_basis: optStr(raw.frequency_basis) ?? undefined,
+    last_checked_at: optStr(raw.last_checked_at) ?? undefined,
+    unpublished_findings_count: optNum(raw.unpublished_findings_count) ?? undefined,
     total_tasks: Number(raw.total_tasks ?? 0),
     completed_tasks: Number(raw.completed_tasks ?? 0),
     claimed_tasks: optNum(raw.claimed_tasks) ?? undefined,

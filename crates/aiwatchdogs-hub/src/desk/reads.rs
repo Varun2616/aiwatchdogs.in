@@ -452,6 +452,15 @@ impl DeskService {
     // -----------------------------------------------------------------------
 
     pub(super) fn serialize_finding_row(row: &DbRow, corrections: Option<Vec<Value>>) -> Value {
+        let mut out = Self::serialize_full_finding_row(row, corrections);
+        if names_withheld_for(out["status"].as_str().unwrap_or_default()) {
+            let suppliers = supplier_names(&out["anomaly_metrics"]);
+            withhold_names(&mut out, &suppliers);
+        }
+        out
+    }
+
+    fn serialize_full_finding_row(row: &DbRow, corrections: Option<Vec<Value>>) -> Value {
         // VB2-AWD-H12 / HR-03: Treat `editorial_status = 'quarantined'` consistently with
         // `feed.rs`, `router.rs`, `sse.rs`, and `visuals.rs` even when `quarantined = 0`.
         let quarantined = row.get_bool("quarantined")
@@ -465,9 +474,9 @@ impl DeskService {
             let rechecking = is_being_rechecked(row);
             let (title, notice, entity) = if rechecking {
                 (
-                    "This finding is being rechecked".to_string(),
+                    "This finding is not currently published".to_string(),
                     RECHECK_NOTICE,
-                    "Being rechecked",
+                    "Not currently published",
                 )
             } else {
                 (
@@ -3390,6 +3399,7 @@ impl DeskService {
             "peer_checks_done": pv_done,
             "peer_checks_open": pv_open,
             "created_at": r.get_str("created_at"),
+            "last_checked_at": Some(r.get_str("last_checked_at")).filter(|at| !at.is_empty()),
         })
     }
 
@@ -3411,6 +3421,13 @@ impl DeskService {
                 FROM tasks t \
                 JOIN target_missions tm ON tm.id = t.mission_id \
                 WHERE t.status != 'retired' AND {TASK_NOT_QUARANTINED_SQL} AND {HIDDEN_RELEASE_TASK_SQL} \
+                GROUP BY t.mission_id \
+             ), \
+             lc_agg AS ( \
+                SELECT t.mission_id, MAX(t.completed_at) AS last_checked_at \
+                FROM tasks t \
+                JOIN target_missions tm ON tm.id = t.mission_id \
+                WHERE t.status = 'completed' \
                 GROUP BY t.mission_id \
              ), \
              f_agg AS ( \
@@ -3439,10 +3456,12 @@ impl DeskService {
                     COALESCE(fa.visible_cleared_tasks, 0) AS visible_cleared_tasks, \
                     COALESCE(ta.pv_total, 0) AS pv_total, \
                     COALESCE(ta.pv_done, 0) AS pv_done, \
-                    COALESCE(ta.pv_open, 0) AS pv_open \
+                    COALESCE(ta.pv_open, 0) AS pv_open, \
+                    lc.last_checked_at AS last_checked_at \
              FROM target_missions m \
              LEFT JOIN t_agg ta ON ta.mission_id = m.id \
-             LEFT JOIN f_agg fa ON fa.mission_id = m.id"
+             LEFT JOIN f_agg fa ON fa.mission_id = m.id \
+             LEFT JOIN lc_agg lc ON lc.mission_id = m.id"
         )
     }
 
@@ -3595,6 +3614,24 @@ impl DeskService {
                 .await?
                 .map(|r| r.get_i64("c"))
                 .unwrap_or(0);
+            // Say on the project's own page how many of its findings were hidden, so that an empty
+            // list is not mistaken for an audit that found nothing. The table is created by a
+            // background job, so a missing one means nothing is hidden yet.
+            let unpublished = if super::findings_hidden() {
+                read.query_opt(
+                    "SELECT COUNT(*) AS c FROM findings f \
+                     JOIN finding_archive a ON a.finding_id = f.id AND a.released_at IS NULL \
+                     WHERE f.mission_id = ? AND f.quarantined = 1",
+                    &[DbValue::from(mid)],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get_i64("c"))
+                .unwrap_or(0)
+            } else {
+                0
+            };
             let f_rows = read
             .query_all(
                 &format!(
@@ -3678,6 +3715,7 @@ impl DeskService {
             out.insert("findings".into(), Value::Array(findings));
             out.insert("findings_total".into(), json!(f_total));
             out.insert("findings_listed".into(), json!(findings_listed));
+            out.insert("unpublished_findings_count".into(), json!(unpublished));
             out.insert("findings_offset".into(), json!(f_off));
             out.insert(
                 "findings_truncated".into(),
@@ -4823,7 +4861,14 @@ impl DeskService {
         ];
         let mut qparams: Vec<DbValue> = Vec::new();
 
-        if findings_hidden() && params.status.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        // A search of withdrawn records would match names that they no longer show.
+        let searching = params
+            .search
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if findings_hidden()
+            && (searching || params.status.as_deref().is_none_or(|s| s.trim().is_empty()))
+        {
             clauses.push(WITHDRAWN_HAS_OWN_PAGE_SQL.to_string());
         }
         if let Some(st) = params
@@ -5312,6 +5357,13 @@ impl DeskService {
             obj.insert("rti_draft".into(), rti_draft.unwrap_or(Value::Null));
             obj.insert("corrections".into(), Value::Array(corrections));
         }
+        if names_withheld_for(&row.get_str("status")) {
+            let metrics = loads_json(
+                row.get_opt_str("anomaly_metrics_json").as_deref(),
+                json!({}),
+            );
+            withhold_names(&mut base, &supplier_names(&metrics));
+        }
         Ok(base)
     }
 
@@ -5655,12 +5707,20 @@ impl DeskService {
                 }
             }
 
+            let corr_recorded = corr_details.clone().or_else(|| corr_summary.clone());
             let cause_detail_raw = corr_details
                 .or(corr_summary)
                 .or(pv_note)
                 .or_else(|| (!plain.brief.trim().is_empty()).then_some(plain.brief.clone()))
                 .unwrap_or_else(|| aiwatchdogs_core::plain::common::sanitize_reader_text(&summary));
             let cause_detail = aiwatchdogs_core::safety::scrub_pii(&cause_detail_raw);
+            let (summary, cause_detail) = if names_withheld_for(&st) {
+                let recorded = corr_recorded.as_deref().unwrap_or_default();
+                let reason = public_reason(&st, recorded, &supplier_names(&metrics));
+                (reason.clone(), reason)
+            } else {
+                (summary, cause_detail)
+            };
             let survived = if rti_on_hold {
                 "RTI draft held; public correction logged."
             } else {

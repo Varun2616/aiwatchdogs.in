@@ -82,6 +82,8 @@ jobs:
 
   build-and-push:
     name: Build & Push Slim Hub Image to GHCR
+    # A manual run from another branch must never build or publish to the live site.
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:

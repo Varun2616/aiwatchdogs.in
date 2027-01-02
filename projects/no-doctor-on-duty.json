@@ -3,7 +3,7 @@
   "project_code": "P12",
   "priority": 3,
   "title": "No Doctor on Duty: Vacant Doctors, Specialists & Unspent NHM Health Funds Across India",
-  "summary": "Public health centres, community health centres, district hospitals, and central institutes across India report severe doctor and specialist shortages alongside unspent National Health Mission (NHM) allocations. This 3-stage AI swarm fingerprints official MoHFW, NHM, NHSRC, and CAG health reports, extracts every state and hospital staffing or rupee row with two independent reader models, and runs 2-of-2 peer-verified cross-checks (3 AI agents total).",
+  "summary": "Public health centres, community health centres, district hospitals, and central institutes across India report severe doctor and specialist shortages alongside unspent National Health Mission (NHM) allocations. Our AI agents read official MoHFW, NHM, NHSRC, and CAG health reports and compare every state and hospital staffing or rupee row.",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",

@@ -94,7 +94,6 @@ test('ListProjectRow matches project-index-card proportions and sits at the top 
   assert.doesNotMatch(howSrc, /Chosen and added by the AI Watchdogs India team/);
 
   const briefSrc = fs.readFileSync(path.join(webDir, 'src/pages/BriefPage.tsx'), 'utf8');
-  assert.match(briefSrc, /\/enlist\.txt/);
   assert.doesNotMatch(briefSrc, /Outside project submissions are not accepted/i);
 
   const enlistTxt = fs.readFileSync(path.join(webDir, 'public/enlist.txt'), 'utf8');

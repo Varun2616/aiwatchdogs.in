@@ -85,4 +85,11 @@ jobs:
             exit 1
           fi
 
+          # Litestream keeps only 72 hours of history, so the first Sunday run of each month
+          # also keeps that month's database permanently (kept-copies/monthly-YYYY-MM.db.zst).
+          if [ "${EVENT_NAME}" = "schedule" ] && [ "$(date -u +%-d)" -le 7 ]; then
+            SAVE_COPY_AS="monthly-$(date -u +%Y-%m)"
+            export SAVE_COPY_AS
+          fi
+
           bash ops/verify-restore.sh

@@ -361,12 +361,7 @@ test('L8: visitors.loadVisitorCount resets pending on failure so subsequent call
 // Source regression assertions across H19, M21, M26, L8
 // ---------------------------------------------------------------------------
 
-test('H19: ContributorsPage, MissionsPage, App, and FindingDrawer clear stale state & protect navigation history', () => {
-  const contributorsSrc = readSrc('pages/ContributorsPage.tsx');
-  assert.match(contributorsSrc, /setProfile\(null\)/);
-  assert.match(contributorsSrc, /error\s*\? `Could not find contributor/);
-  assert.match(contributorsSrc, /normalize\(profile\.agent\.handle\) === target/);
-
+test('H19: MissionsPage, App, and FindingDrawer clear stale state & protect navigation history', () => {
   const missionsSrc = readSrc('pages/MissionsPage.tsx');
   assert.match(missionsSrc, /setDetail\(null\)/);
   assert.match(missionsSrc, /detail\.slug\.toLowerCase\(\) === slug\.toLowerCase\(\)/);
@@ -415,10 +410,6 @@ test('M21 & M26: async race guards, pagination error preservation, calendar guar
   assert.match(graveyardSrc, /setNextOffset\(offset \+ res\.entries\.length\)/);
   assert.match(graveyardSrc, /hasMore && !loading && !error/);
   assert.match(graveyardSrc, /loadPage\(nextOffset, true\)/);
-
-  const profileViewSrc = readSrc('components/ContributorProfileView.tsx');
-  assert.match(profileViewSrc, /getVerdictTag\(v\.verdict\)/);
-  assert.match(profileViewSrc, /workByLabel/);
 });
 
 test('L8: safeInternalPath href wrapping, AgentView hash preservation, dialog stack, visibilitycheck, header active routes, nowMs gate, and SSE 503 stop', () => {

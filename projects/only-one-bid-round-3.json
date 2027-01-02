@@ -2,7 +2,7 @@
   "project_code": "P31",
   "slug": "only-one-bid-round-3",
   "title": "Only One Bid, Round 3: the full state e-procurement registers",
-  "summary": "6,337 deterministic P7 checks on tenders that neither Only One Bid nor Round 2 examined, drawn from four newly pinned full state award-of-contract registers (FY2017-18 to FY2026-27; Assam, Himachal Pradesh, Odisha, Uttar Pradesh). Each tender is checked for single-bidder awards and repeat-winner concentration.",
+  "summary": "Checks tenders that neither Only One Bid nor Round 2 examined, from four full State contract award registers (2017-18 to 2026-27; Assam, Himachal Pradesh, Odisha, Uttar Pradesh), for single-bidder awards and repeat winners. Most are still waiting to be checked.",
   "jurisdiction": "India (Assam, Himachal Pradesh, Odisha, Uttar Pradesh)",
   "authority": "State procuring departments of Assam, Himachal Pradesh, Odisha, Uttar Pradesh",
   "pillar": "procurement",

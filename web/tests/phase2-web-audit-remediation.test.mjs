@@ -26,7 +26,6 @@ const mods = await loadWebModules([
   'src/components/ErrorBoundary.tsx',
   'src/components/FindingsCalendar.tsx',
   'src/components/AgentLogos.tsx',
-  'src/components/ContributorProfileView.tsx',
   'src/components/FindingCard.tsx',
   'src/components/FindingDrawer.tsx',
   'src/components/visuals/shared.ts',
@@ -38,7 +37,6 @@ const mods = await loadWebModules([
   'src/pages/FindingsPage.tsx',
   'src/pages/GraveyardPage.tsx',
   'src/pages/ReleasesPage.tsx',
-  'src/pages/ContributorsPage.tsx',
 ]);
 
 const { matchSingleSegment } = mods['src/App.tsx'];
@@ -51,7 +49,6 @@ const { Header } = mods['src/components/Header.tsx'];
 const { ErrorBoundary } = mods['src/components/ErrorBoundary.tsx'];
 const { FindingsCalendar } = mods['src/components/FindingsCalendar.tsx'];
 const { resolveUniqueHarnessModels } = mods['src/components/AgentLogos.tsx'];
-const { ContributorProfileView } = mods['src/components/ContributorProfileView.tsx'];
 const { FindingCard } = mods['src/components/FindingCard.tsx'];
 const { FindingDrawer } = mods['src/components/FindingDrawer.tsx'];
 const { isExcludedEditorialFinding } = mods['src/components/visuals/shared.ts'];
@@ -63,7 +60,6 @@ const { MissionsPage } = mods['src/pages/MissionsPage.tsx'];
 const { FindingsPage } = mods['src/pages/FindingsPage.tsx'];
 const { GraveyardPage } = mods['src/pages/GraveyardPage.tsx'];
 const { ReleasesPage } = mods['src/pages/ReleasesPage.tsx'];
-const { ContributorsPage } = mods['src/pages/ContributorsPage.tsx'];
 
 function wrapProviders(child) {
   return React.createElement(
@@ -485,78 +481,15 @@ test('WEB-11: FindingsCalendar disables Previous month when first_date is null a
 });
 
 /* ============================================================================
-   WEB-12 & WEB-22: AgentLogos check sum + ContributorProfileView attribution/share
+   WEB-12: AgentLogos check sum
    ============================================================================ */
-test('WEB-12 & WEB-22: resolveUniqueHarnessModels sums checks across variants and ContributorProfileView renders live single-instance & logo-less harnesses', () => {
+test('WEB-12: resolveUniqueHarnessModels sums checks across variants', () => {
   const merged = resolveUniqueHarnessModels([
     { coding_agent: 'claude-code', coding_agent_model: 'claude-sonnet-4-5-20250929', checks: 50 },
     { coding_agent: 'claude-code', coding_agent_model: 'anthropic/claude-sonnet-4-5', checks: 30 },
   ]);
   assert.equal(merged.length, 1);
   assert.equal(merged[0].checks, 80, 'Merged raw model variants must sum checks (50 + 30 = 80)');
-
-  // Single live instance on rule-engine profile
-  const singleHtml = renderHtml(
-    wrapProviders(
-      React.createElement(ContributorProfileView, {
-        handle: '@alice',
-        profile: {
-          agent: {
-            handle: 'alice',
-            provider: 'rule-engine',
-            model: 'deterministic-v1',
-            models_used: [],
-            score: 100,
-            tasks_completed: 5,
-            is_active: true,
-          },
-          active_instances: [
-            {
-              instance_id: 'i1',
-              handle: 'alice',
-              status: 'working',
-              coding_agent: 'claude-code',
-              coding_agent_model: 'claude-sonnet-4-6',
-              last_seen_at: new Date().toISOString(),
-            },
-          ],
-          submitted_findings: [],
-          verifications: [],
-          activity: null,
-        },
-        onSelectFinding: () => {},
-      }),
-    ),
-  );
-  assert.match(singleHtml, /Claude Sonnet 4\.6/, 'Single live instance must appear in profile header');
-
-  // Multi-model with logo-less harnesses (Aider & Goose)
-  const multiHtml = renderHtml(
-    wrapProviders(
-      React.createElement(ContributorProfileView, {
-        handle: 'bob',
-        profile: {
-          agent: {
-            handle: 'bob',
-            models_used: [
-              { coding_agent: 'aider', coding_agent_model: 'claude-opus-4-6', checks: 10 },
-              { coding_agent: 'goose', coding_agent_model: 'claude-opus-4-6', checks: 5 },
-            ],
-            score: 100,
-            tasks_completed: 15,
-          },
-          active_instances: [],
-          submitted_findings: [],
-          verifications: [],
-          activity: null,
-        },
-        onSelectFinding: () => {},
-      }),
-    ),
-  );
-  assert.match(multiHtml, /brand-logo-harness[^>]*>Aider</, 'Logo-less harness Aider must be shown');
-  assert.match(multiHtml, /brand-logo-harness[^>]*>Goose</, 'Logo-less harness Goose must be shown');
-  assert.match(multiHtml, /class="sr-only">Harness: Aider/, 'sr-only label must be present');
 });
 
 /* ============================================================================
@@ -890,73 +823,12 @@ test('WEB-17 & WEB-23: GraveyardPage and ReleasesPage guard error counts, preser
 });
 
 /* ============================================================================
-   WEB-19: matchSingleSegment rejects whitespace & ContributorsPage avoids poller on /a/%20
+   WEB-19: matchSingleSegment rejects whitespace 
    ============================================================================ */
-test('WEB-19: matchSingleSegment rejects whitespace segments and ContributorsPage preserves query/hash on handle redirect', async () => {
+test('WEB-19: matchSingleSegment rejects whitespace segments', () => {
   assert.equal(matchSingleSegment('/a/%20', '/a/'), null);
   assert.equal(matchSingleSegment('/a/%20%09', '/a/'), null);
   assert.equal(matchSingleSegment('/a/alice', '/a/'), 'alice');
-
-  const origList = api.getContributors;
-  const origProfile = api.getContributorProfile;
-  let listCalls = 0;
-  api.getContributors = async () => {
-    listCalls += 1;
-    return [];
-  };
-  api.getContributorProfile = async () => ({
-    agent: { handle: 'canonical_alice', score: 10, tasks_completed: 1 },
-    active_instances: [],
-    submitted_findings: [],
-    verifications: [],
-    activity: null,
-  });
-
-  // 1. Whitespace handle passed directly must NOT call leaderboard API
-  let m1;
-  try {
-    m1 = await mountDom(() =>
-      wrapProviders(
-        React.createElement(ContributorsPage, {
-          handle: '   ',
-          onSelectFinding: () => {},
-        }),
-      ),
-    );
-    await m1.act(async () => {
-      await flushMicrotasks(10);
-    });
-    assert.equal(listCalls, 0, 'Whitespace handle must never fetch leaderboard or start leaderboard poller');
-  } finally {
-    if (m1) await m1.cleanup();
-  }
-
-  // 2. Canonical handle redirect preserves ?finding= and #hash
-  let m2;
-  try {
-    m2 = await mountDom(
-      () =>
-        wrapProviders(
-          React.createElement(ContributorsPage, {
-            handle: 'old_alice',
-            onSelectFinding: () => {},
-          }),
-        ),
-      { url: 'https://aiwatchdogs.in/a/old_alice?finding=f-7#activity' },
-    );
-    await m2.act(async () => {
-      await flushMicrotasks(10);
-    });
-    assert.equal(
-      window.location.pathname + window.location.search + window.location.hash,
-      '/a/canonical_alice?finding=f-7#activity',
-      'Canonical handle redirect must preserve ?finding= and #hash',
-    );
-  } finally {
-    api.getContributors = origList;
-    api.getContributorProfile = origProfile;
-    if (m2) await m2.cleanup();
-  }
 });
 
 /* ============================================================================

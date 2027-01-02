@@ -3,7 +3,7 @@
   "project_code": "P15",
   "priority": 3,
   "title": "Written Off, Never Recovered: Bank Write-Offs, IBC Haircuts & Uncollected Regulatory Fines",
-  "summary": "Public sector banks write off lakhs of crores in bad loans, IBC resolutions routinely realize a fraction of admitted creditor claims, and statutory penalties imposed by SEBI and CCI often remain uncollected for years. This 3-stage AI swarm fingerprints official RBI, IBBI, DFS, CCI, and SEBI reports, extracts every rupee write-off, recovery, and penalty row with two independent reader models, and runs 2-of-2 peer-verified cross-checks (3 AI agents total).",
+  "summary": "Public sector banks write off lakhs of crores in bad loans, IBC resolutions routinely realize a fraction of admitted creditor claims, and statutory penalties imposed by SEBI and CCI often remain uncollected for years. Our AI agents read official RBI, IBBI, DFS, CCI, and SEBI reports and compare every rupee write-off, recovery, and penalty row.",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",

@@ -106,7 +106,7 @@ impl PeerReviewCapacity {
 
 pub const INDEPENDENCE_PLEDGE: &str = "Sponsors fund compute & infrastructure; deterministic evidence and independent peer verification decide every finding. No sponsor can edit, suppress, or expedite any audit lead.";
 
-pub const RECHECK_NOTICE: &str = "This finding is being rechecked by our own swarms and is not published at the moment. It will return here if it passes.";
+pub const RECHECK_NOTICE: &str = "This finding is not currently published. It was hidden on 30 December 2026, when we moved all audit work to our own swarms. Nothing was deleted, and it will return only if it passes a new check.";
 
 pub const QUARANTINE_NOTICE: &str = "This record has been quarantined pending human privacy and legal review. Raw narrative, metrics, citations, and traces are withheld.";
 
@@ -163,7 +163,8 @@ mod reads;
 mod review_20261226;
 pub(crate) use archive::{
     findings_hidden, hidden_before, internal_accounts, is_being_rechecked, is_internal_account,
-    is_removed_account, public_name, WITHDRAWN_HAS_OWN_PAGE_SQL,
+    is_removed_account, names_withheld_for, public_name, public_reason, supplier_names,
+    withhold_names, WITHDRAWN_HAS_OWN_PAGE_SQL,
 };
 pub(crate) use review_20261226::REVIEWER as DECEMBER_REVIEW;
 mod submit;

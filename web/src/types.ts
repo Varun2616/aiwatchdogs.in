@@ -1545,6 +1545,10 @@ export interface MissionItem {
   audit_frequency?: AuditFrequency;
   /** One sentence saying why it repeats that often. */
   frequency_basis?: string;
+  /** When the newest check in the project finished. */
+  last_checked_at?: string;
+  /** Findings hidden on 30 December 2026. Only on a project's own page. */
+  unpublished_findings_count?: number;
   total_tasks: number;
   completed_tasks: number;
   claimed_tasks?: number;
@@ -1837,7 +1841,7 @@ export interface FindingItem {
   editorial_status?: string | null;
   quarantined?: boolean;
   quarantine_reason?: string | null;
-  /** Hidden while our own swarms recheck it, not held for privacy or legal review. */
+  /** Hidden when audit work moved to our own swarms, not held for privacy or legal review. */
   rechecking?: boolean;
   correction_count?: number;
   has_corrections?: boolean;

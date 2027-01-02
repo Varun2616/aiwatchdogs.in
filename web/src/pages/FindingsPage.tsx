@@ -878,7 +878,7 @@ export function FindingsPage({
           ) : filtered ? (
             'Nothing matches these filters. Try a different topic or clear the search.'
           ) : (
-            'Older records are being rechecked by our own swarms. They return here if they pass.'
+            'There are no published records here. Records made before 30 December 2026 are not currently published.'
           )}
         </div>
       )}

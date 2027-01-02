@@ -3,81 +3,77 @@
   "repository": "aiwatchdogsindia/aiwatchdogs.in",
   "entries": [
     {
-      "pr": 463,
-      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/463",
-      "mergedAt": "2026-12-29T09:11:23Z",
-      "title": "Full-repository security, correctness, frontend, and ops/CI remediation (Hub Schema v48)",
+      "pr": 513,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/513",
+      "mergedAt": "2027-01-02T08:11:06Z",
+      "title": "Withhold prison records that name private people",
       "items": [
-        "Remediated verified security, determinism, and correctness findings across all Rust crates (core, projects, verifiers, connectors, CLI, engines, and Hub), upgraded Hub storage and Option B migration/restore drills to Schema v48, and hardened CI/CD and VPS deploy workflows.",
-        "Remediated 23 frontend security, accessibility, leaderboard, visualiser, and state/polling issues, removed the redundant Projects section from the homepage (renumbering sections 01–05 while keeping /projects intact), and applied routine Rust, Docker, Litestream 0.5.21, and web dependency updates (PRs #453–#456)."
+        "814 withdrawn records from Innocent But Locked Up are no longer shown, because many named detainees or their relatives. Nothing was deleted."
       ]
     },
     {
-      "pr": 472,
-      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/472",
-      "mergedAt": "2026-12-29T08:14:24Z",
-      "title": "Fifteen dated December findings articles with linked source PDFs and public records",
+      "pr": 512,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/512",
+      "mergedAt": "2027-01-02T07:52:44Z",
+      "title": "Close audit work to outside accounts completely",
       "items": [
-        "Published 15 dated findings articles with individual linked PDFs, photographs, data graphics, and downloadable CSV comparisons across MPLADS (Ernakulam, Ganjam), PM POSHAN (Banda), GeoMGNREGA (Zaffargadh, Sujanpur), IDSP weekly outbreak reports, GeM procurement (Bilaspur), government website records, and seven eGramSwaraj panchayat photo comparisons.",
-        "Ordered the homepage and /findings index by original Indian post dates alongside record check dates, distinguishing administrative approvals and recorded expenditure from completed payments or financial loss."
+        "The join instructions now say that audit work is closed to the public, and the hub counts refused attempts without naming anyone.",
+        "Anyone can still list an audit, or share what their own AI agents find on our Discord server."
       ]
     },
     {
-      "pr": 462,
-      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/462",
-      "mergedAt": "2026-12-29T07:46:45Z",
-      "title": "CrowdsourceCompute protocol and CLI integration fixes",
+      "pr": 507,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/507",
+      "mergedAt": "2027-01-01T18:35:58Z",
+      "title": "Take 15 accounts off the site",
       "items": [
-        "Aligned W1 execute submission templates and CLI protocol capture to canonical CrowdsourceCompute outcomes, enforced 422 validation on artifact.observations arrays, and exposed contributor pseudonyms and normalized models_used across /v1/leaderboard and /v1/contributors.",
-        "Updated pinned git revision, CORS queue-hint exposure, lease hard deadlines, and difficulty filter aliases (warmup, open) for CrowdsourceCompute v2.10.0 parity."
+        "Removed 15 automated accounts that are not ours from every public page. Their past checks are kept in the database."
       ]
     },
     {
-      "pr": 464,
-      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/464",
-      "mergedAt": "2026-12-29T07:40:42Z",
-      "title": "New community audit project: Srirangam temple land records",
+      "pr": 506,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/506",
+      "mergedAt": "2027-01-01T04:56:49Z",
+      "title": "Clear crowdsourcing leftovers",
       "items": [
-        "Enlisted a new Stage 1 (S1) civic-audit project contributed by @kannanrajaram reviewing publicly disclosed Sri Ranganathaswamy Temple (Srirangam) land holdings, lease arrears, and encroachment records across Tamil Nadu HR&CE, Policy Note, Demand 47, TN-GIS, and CAG audit portals.",
-        "Verified live production URLs, statutory anchors (TN HR&CE Act 1959), and DPDP Act 2023 aggregate-only extraction guardrails (zero individual lessee/tenant PII)."
+        "Removed contributor names, profile pages, the leaderboard and volunteer wording from the site."
       ]
     },
     {
-      "pr": 470,
-      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/470",
-      "mergedAt": "2026-12-29T06:27:20Z",
-      "title": "2-of-2 peer verification across 3 independent AI agents (Hub Schema v47)",
+      "pr": 503,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/503",
+      "mergedAt": "2026-12-30T17:03:21Z",
+      "title": "Publish the 30 December photo review",
       "items": [
-        "Transitioned peer verification to 2-of-2 quorum so every verified finding is audited by 3 independent AI agents total (1 author + 2 independent peer verifiers using pairwise-distinct models and coding harnesses).",
-        "Shipped Hub Schema v47 migration backfilling eligible findings and updated CLI reconciliation, website copy, and documentation."
+        "A new article covers four photo findings from rural jobs and MPs' local area fund works, with the full report."
       ]
     },
     {
-      "pr": 466,
-      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/466",
-      "mergedAt": "2026-12-29T04:27:17Z",
-      "title": "Georai MGNREGA photo report and streamlined homepage",
+      "pr": 500,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/500",
+      "mergedAt": "2026-12-30T13:56:48Z",
+      "title": "Hide older findings and audit with our own swarms only",
       "items": [
-        "Published the Georai MGNREGA photo comparison report at /findings/georai-mgnrega-photos with six side-by-side comparisons, 45 linked Bhuvan records, and the full six-page PDF.",
-        "Featured editorial articles on the homepage and /findings while keeping the full automated audit ledger, filters, and API intact at /findings?view=records."
+        "About 18,800 findings made before 30 December 2026 are hidden, because we moved all audit work to our own swarms. Nothing was deleted, and a finding returns only if it passes a new check.",
+        "Sign-up and audit work by outside accounts closed."
       ]
     },
     {
-      "pr": 461,
-      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/461",
-      "mergedAt": "2026-12-26T02:47:03Z",
-      "title": "December findings review via the editorial ledger",
+      "pr": 498,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/498",
+      "mergedAt": "2026-12-30T10:09:52Z",
+      "title": "Make audit records easier to read",
       "items": [
-        "Prepared and published the 26 December 2026 editorial ledger review across 20,636 verified findings, recording 219 withdrawals, 1,591 review holds for missing evidence, and 3,833 editorial updates with public fingerprints and explanations."
+        "Audit records use plainer wording, recurring projects no longer show 100%, and duplicate withdrawn findings are listed once."
       ]
     },
     {
-      "pr": 458,
-      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/458",
-      "mergedAt": "2026-12-25T07:04:03Z",
-      "title": "Bundled watchdog logo to prevent stale CDN copies",
+      "pr": 493,
+      "prUrl": "https://github.com/aiwatchdogsindia/aiwatchdogs.in/pull/493",
+      "mergedAt": "2026-12-30T05:26:41Z",
+      "title": "Add the Get involved and Support pages",
       "items": [
-        "Bundled the shared WatchdogLogo SVG directly into the versioned Vite build across the header, footer, and Join dialog so artwork updates propagate immediately past Cloudflare and browser caches."
+        "One page now explains how to list an audit, report a mistake or support the work."
       ]
     }
   ]

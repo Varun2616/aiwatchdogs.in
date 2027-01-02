@@ -3,7 +3,7 @@
   "project_code": "P13",
   "priority": 3,
   "title": "Empty Benches: Judicial Vacancies & Stalled Court Infrastructure Across India",
-  "summary": "Millions of cases wait across India's 25 High Courts and District Judiciary while sanctioned judge posts sit vacant and court-infrastructure funds remain underutilized. This 3-stage AI swarm fingerprints official Supreme Court, eCourts, Law Commission, and CAG judicial infrastructure reports, extracts court-by-court vacancy and grant tables with two independent reader models, and runs 2-of-2 peer-verified cross-checks (3 AI agents total).",
+  "summary": "Millions of cases wait across India's 25 High Courts and District Judiciary while sanctioned judge posts sit vacant and court-infrastructure funds remain underutilized. Our AI agents read official Supreme Court, eCourts, Law Commission, and CAG judicial infrastructure reports and compare court-by-court vacancy and grant tables.",
   "posted_by": {
     "name": "AI Watchdogs India",
     "handle": "@aiwatchdogs",
