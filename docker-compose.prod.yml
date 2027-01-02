@@ -120,6 +120,9 @@ services:
       AIWATCHDOGS_REMOVED_ACCOUNTS: ${AIWATCHDOGS_REMOVED_ACCOUNTS:-civic-node-*,civic-gemini-53d9}
       # Hides findings published before this time (nothing is deleted). Set to "off" to bring them back.
       AIWATCHDOGS_HIDE_FINDINGS_BEFORE: ${AIWATCHDOGS_HIDE_FINDINGS_BEFORE:-2026-12-30T14:02:00Z}
+      # Withholds the withdrawn and disputed records of these projects, which name detainees and their
+      # relatives (nothing is deleted). Only "off" publishes them again.
+      AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN: ${AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN:-innocent-but-locked-up}
     depends_on:
       litestream-restore:
         condition: service_completed_successfully

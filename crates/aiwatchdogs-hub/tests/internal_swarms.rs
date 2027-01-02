@@ -321,4 +321,35 @@ async fn hides_old_findings_refuses_outsiders_and_can_be_undone() {
         desk.get_finding_detail("old-theirs").await.unwrap()["title"],
         "Secret title"
     );
+
+    // A project's withdrawn records can be withheld because they name private people.
+    std::env::set_var("AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN", "other, test");
+    assert_eq!(desk.reconcile_privacy_holds().await.unwrap(), (1, 0));
+    assert_eq!(desk.reconcile_privacy_holds().await.unwrap(), (0, 0));
+    assert_eq!(hidden(&db).await, ["withdrawn"]);
+    for page in [
+        desk.get_finding_detail("withdrawn").await.unwrap(),
+        desk.list_graveyard(None, None, 50, 0).await.unwrap(),
+    ] {
+        assert!(!page.to_string().contains("Secret"), "{page}");
+    }
+    for path in [
+        "/findings/withdrawn",
+        "/findings/withdrawn.md",
+        "/graveyard.md",
+        "/graveyard.atom",
+    ] {
+        assert!(!get(&app, path, None).await.contains("Secret"), "{path}");
+    }
+    // Losing the setting, or showing older findings again, must not publish them.
+    std::env::remove_var("AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN");
+    assert_eq!(desk.reconcile_privacy_holds().await.unwrap(), (0, 0));
+    assert_eq!(desk.reconcile_finding_archive().await.unwrap(), (0, 0));
+    assert_eq!(hidden(&db).await, ["withdrawn"]);
+    std::env::set_var("AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN", "off");
+    assert_eq!(desk.reconcile_privacy_holds().await.unwrap(), (0, 1));
+    assert_eq!(
+        desk.get_finding_detail("withdrawn").await.unwrap()["title"],
+        "Secret title"
+    );
 }

@@ -1272,6 +1272,14 @@ async fn create_hub_inner(
                 }
                 Err(e) => tracing::error!(error = %e, "Could not update removed accounts"),
             }
+            match bg.desk.reconcile_privacy_holds().await {
+                Ok((0, 0)) => {}
+                Ok((withheld, released)) => {
+                    bg.invalidate_editorial_caches();
+                    tracing::info!(withheld, released, "Updated records withheld for privacy");
+                }
+                Err(e) => tracing::error!(error = %e, "Could not update withheld records"),
+            }
             match bg.desk.reconcile_finding_archive().await {
                 Ok((0, 0)) => {}
                 Ok((hidden, restored)) => {

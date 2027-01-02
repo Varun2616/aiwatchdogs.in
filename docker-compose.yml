@@ -42,6 +42,7 @@ services:
       AIWATCHDOGS_INTERNAL_ACCOUNTS: ${AIWATCHDOGS_INTERNAL_ACCOUNTS:-}
       AIWATCHDOGS_REMOVED_ACCOUNTS: ${AIWATCHDOGS_REMOVED_ACCOUNTS:-}
       AIWATCHDOGS_HIDE_FINDINGS_BEFORE: ${AIWATCHDOGS_HIDE_FINDINGS_BEFORE:-}
+      AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN: ${AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN:-}
       RUST_LOG: ${RUST_LOG:-info,aiwatchdogs_hub=info,sqlx=warn}
       # Leave AIWATCHDOGS_PUBLIC_URL empty by default so Hub respects Caddy's Host header
       # (e.g., https://aiwatchdogs.in) instead of hardcoding http://localhost:8000 in prod.

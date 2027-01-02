@@ -6,6 +6,9 @@
 //! flag, which every public query already respects, and lists the finding in `finding_archive`.
 //! The activity log from before that time is left out too, because its messages name the same
 //! offices. No status, vote or text changes, so removing the setting puts everything back.
+//!
+//! `AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN` is separate: it withholds, for privacy, the withdrawn and
+//! disputed records of the projects it names, because those records can name private people.
 use super::*;
 
 const CHUNK: usize = 400;
@@ -324,6 +327,70 @@ impl DeskService {
         tx.execute("DELETE FROM finding_archive", &[]).await?;
         tx.commit().await?;
         Ok(restored)
+    }
+
+    /// Withhold the withdrawn and disputed records of the projects named in the setting. Safe to
+    /// run at every start. Only "off" releases them: a missing setting must not publish names.
+    /// Returns `(withheld, released)`.
+    pub async fn reconcile_privacy_holds(&self) -> Result<(usize, usize), HubError> {
+        let raw = std::env::var("AIWATCHDOGS_WITHHOLD_WITHDRAWN_IN").unwrap_or_default();
+        let release = raw.trim().eq_ignore_ascii_case("off");
+        let slugs: Vec<DbValue> = raw
+            .split([',', ' ', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(DbValue::from)
+            .collect();
+        if slugs.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut tx = self.db.tx().await?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS finding_privacy_hold (\
+             finding_id TEXT PRIMARY KEY, editorial_status_before TEXT NOT NULL, held_at TEXT NOT NULL)",
+            &[],
+        )
+        .await?;
+        let changed = if release {
+            let changed = tx
+                .execute(
+                    "UPDATE findings SET quarantined = 0, editorial_status = \
+                       (SELECT h.editorial_status_before FROM finding_privacy_hold h WHERE h.finding_id = findings.id) \
+                     WHERE editorial_status = 'quarantined' AND status != 'quarantined' \
+                       AND id IN (SELECT finding_id FROM finding_privacy_hold)",
+                    &[],
+                )
+                .await?;
+            tx.execute("DELETE FROM finding_privacy_hold", &[]).await?;
+            (0, changed as usize)
+        } else {
+            let ph = vec!["?"; slugs.len()].join(", ");
+            let mut params = vec![DbValue::from(utc_now_iso())];
+            params.extend(slugs);
+            // A record already in the table was released by an editor: never withhold it again.
+            let held = tx
+                .execute(
+                    &format!(
+                        "INSERT INTO finding_privacy_hold (finding_id, editorial_status_before, held_at) \
+                         SELECT f.id, COALESCE(f.editorial_status, 'none'), ? FROM findings f \
+                         WHERE f.mission_slug IN ({ph}) AND NOT ({WITHDRAWN_HAS_OWN_PAGE_SQL}) \
+                           AND COALESCE(f.quarantined, 0) = 0 \
+                           AND COALESCE(f.editorial_status, 'none') != 'quarantined' \
+                           AND f.id NOT IN (SELECT finding_id FROM finding_privacy_hold)"
+                    ),
+                    &params,
+                )
+                .await?;
+            tx.execute(
+                "UPDATE findings SET quarantined = 1, editorial_status = 'quarantined' \
+                 WHERE id IN (SELECT finding_id FROM finding_privacy_hold WHERE held_at = ?)",
+                &params[..1],
+            )
+            .await?;
+            (held as usize, 0)
+        };
+        tx.commit().await?;
+        Ok(changed)
     }
 
     async fn move_findings(
