@@ -1,0 +1,71 @@
+{
+  "slug": "east-singhbhum-pds-grain-quantities",
+  "title": "East Singhbhum: Fair price shop grain allocations and distribution",
+  "summary": "Compare monthly grain allocations with quantities reported distributed by block and commodity. Retain units and account for carryover stock where published.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "scheme",
+  "audit_frequency": "one_time",
+  "frequency_basis": "Establish a dated baseline from the latest comparable published records.",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum district, Jharkhand",
+  "authority": "District Supply Office, East Singhbhum",
+  "scope": [
+    "Compare monthly grain allocations with quantities reported distributed by block and commodity. Retain units and account for carryover stock where published."
+  ],
+  "out_of_scope": [
+    "Individual applicant, pupil, patient or household records.",
+    "Statewide figures without a district breakdown."
+  ],
+  "sources": [
+    {
+      "name": "District Supply Office district information page",
+      "publisher": "East Singhbhum District Administration",
+      "url": "https://jamshedpur.nic.in/service/pds-public-distribution-system/"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "east-singhbhum-pds-grain-quantities-sources",
+      "title": "Find official records for fair price shop grain allocations and distribution",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "dataset_key": "east-singhbhum-pds-grain-quantities-records",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn.",
+      "instructions": "Start with the district source. Compare monthly grain allocations with quantities reported distributed by block and commodity. Retain units and account for carryover stock where published. Locate dated official documents containing aggregate or institutional data. Record the URL, SHA-256 and page or table. Mark unavailable figures as missing.",
+      "payload": {
+        "official_publisher": "East Singhbhum District Administration",
+        "source_landing_page": "https://jamshedpur.nic.in/service/pds-public-distribution-system/",
+        "context": {
+          "discovery": {
+            "audit_question": "Compare monthly grain allocations with quantities reported distributed by block and commodity. Retain units and account for carryover stock where published.",
+            "seed_urls": [
+              "https://jamshedpur.nic.in/service/pds-public-distribution-system/"
+            ],
+            "max_sources": 5,
+            "extraction_schema": {
+              "document_type": "public_record",
+              "extraction_goal": "Compare monthly grain allocations with quantities reported distributed by block and commodity. Retain units and account for carryover stock where published.",
+              "required_fields": [
+                "label",
+                "block",
+                "month",
+                "commodity",
+                "unit",
+                "allocated_quantity",
+                "distributed_quantity"
+              ],
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}

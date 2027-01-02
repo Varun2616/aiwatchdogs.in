@@ -1,0 +1,69 @@
+{
+  "slug": "east-singhbhum-maternal-transport",
+  "title": "East Singhbhum: Maternal transport coverage",
+  "summary": "Compare panchayats assigned a Mamta Vahan vehicle with published aggregate service returns. Distinguish vehicle assignment from a recorded trip.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "scheme",
+  "audit_frequency": "one_time",
+  "frequency_basis": "Establish a dated baseline from the latest comparable published records.",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum district, Jharkhand",
+  "authority": "East Singhbhum District Health",
+  "scope": [
+    "Compare panchayats assigned a Mamta Vahan vehicle with published aggregate service returns. Distinguish vehicle assignment from a recorded trip."
+  ],
+  "out_of_scope": [
+    "Individual applicant, pupil, patient or household records.",
+    "Statewide figures without a district breakdown."
+  ],
+  "sources": [
+    {
+      "name": "Health district information page",
+      "publisher": "East Singhbhum District Administration",
+      "url": "https://jamshedpur.nic.in/health/"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "east-singhbhum-maternal-transport-sources",
+      "title": "Find official records for maternal transport coverage",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "dataset_key": "east-singhbhum-maternal-transport-records",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn.",
+      "instructions": "Start with the district source. Compare panchayats assigned a Mamta Vahan vehicle with published aggregate service returns. Distinguish vehicle assignment from a recorded trip. Locate dated official documents containing aggregate or institutional data. Record the URL, SHA-256 and page or table. Mark unavailable figures as missing.",
+      "payload": {
+        "official_publisher": "East Singhbhum District Administration",
+        "source_landing_page": "https://jamshedpur.nic.in/health/",
+        "context": {
+          "discovery": {
+            "audit_question": "Compare panchayats assigned a Mamta Vahan vehicle with published aggregate service returns. Distinguish vehicle assignment from a recorded trip.",
+            "seed_urls": [
+              "https://jamshedpur.nic.in/health/"
+            ],
+            "max_sources": 5,
+            "extraction_schema": {
+              "document_type": "public_record",
+              "extraction_goal": "Compare panchayats assigned a Mamta Vahan vehicle with published aggregate service returns. Distinguish vehicle assignment from a recorded trip.",
+              "required_fields": [
+                "label",
+                "panchayat",
+                "period",
+                "assigned_vehicles",
+                "reported_trips"
+              ],
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}
