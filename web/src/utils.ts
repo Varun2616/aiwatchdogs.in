@@ -1157,10 +1157,9 @@ export function resolveCitationHref(
     );
   }
   const ownUrl = safeExternalUrl(cit.source_url) || safeExternalUrl(cit.retrieval_url);
-  const ownDocument =
-    ownUrl && cit.sha256 && artifactSha && cit.sha256 !== artifactSha
-      ? ownUrl
-      : null;
+  const citSha = (cit.sha256 || '').trim().toLowerCase();
+  const primarySha = (artifactSha || '').trim().toLowerCase();
+  const ownDocument = citSha && primarySha && citSha !== primarySha ? ownUrl : null;
   return (
     ownDocument ||
     safeExternalUrl(cit.source_ref) ||

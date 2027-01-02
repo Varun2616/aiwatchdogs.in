@@ -130,6 +130,21 @@ test('formatProcurementSignal, formatSingleBidMechanism, formatCitationRoleLabel
     ),
     'https://data.open-contracting.org/en/publication/77/download?name=full.jsonl.gz',
   );
+  // The digest's case and spaces do not make it another document; a different digest does
+  const twoDocumentHref = (sha256) =>
+    utilsMod.resolveCitationHref(
+      {
+        source_ref: 'https://www.indiabudget.gov.in/earlier.pdf',
+        source_url: 'https://www.indiabudget.gov.in/later.pdf',
+        sha256,
+      },
+      primarySha,
+    );
+  assert.equal(
+    twoDocumentHref(` ${primarySha.toUpperCase()} `),
+    'https://www.indiabudget.gov.in/earlier.pdf',
+  );
+  assert.equal(twoDocumentHref('b'.repeat(64)), 'https://www.indiabudget.gov.in/later.pdf');
 
   assert.equal(utilsMod.formatCitationRoleLabel('primary_tender'), 'Primary Tender Record');
   assert.equal(utilsMod.formatCitationRoleLabel('repeat_winner_cohort'), 'Repeat-Winner Cohort');
