@@ -1,0 +1,42 @@
+{
+  "slug": "east-singhbhum-welfare-scheme-releases",
+  "title": "East Singhbhum: Welfare scheme releases by budget head",
+  "summary": "Compare district welfare scheme sanctions with treasury releases for the same scheme, year and budget head. Separate revised sanctions from original amounts.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "budget",
+  "audit_frequency": "one_time",
+  "frequency_basis": "Establish a dated baseline from the latest comparable published records.",
+  "status": "needs_data",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum district, Jharkhand",
+  "authority": "East Singhbhum District Welfare",
+  "scope": [
+    "Records needed first: dated sanction orders and treasury releases for the same scheme and budget head. The district page listed here shows none.",
+    "Compare district welfare scheme sanctions with treasury releases for the same scheme, year and budget head. Separate revised sanctions from original amounts.",
+    "Compare only records with the same period, area and definition. Do not read a missing figure as zero."
+  ],
+  "out_of_scope": [
+    "Individual applicant, pupil, patient or household records.",
+    "Statewide figures without a district breakdown."
+  ],
+  "sources": [
+    {
+      "name": "Welfare district information page",
+      "publisher": "East Singhbhum District Administration",
+      "url": "https://jamshedpur.nic.in/welfare/"
+    }
+  ],
+  "tasks": [],
+  "planned_tasks": [
+    {
+      "title": "Find official records for welfare scheme releases by budget head",
+      "type": "find_sources",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn."
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "slug": "east-singhbhum-teacher-vacancies",
+  "title": "East Singhbhum: Teacher vacancies by block",
+  "summary": "Compare sanctioned, filled and vacant teaching posts within the same cadre and reporting date.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "disclosure",
+  "audit_frequency": "one_time",
+  "frequency_basis": "Establish a dated baseline from the latest comparable published records.",
+  "status": "needs_data",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum district, Jharkhand",
+  "authority": "East Singhbhum District Education",
+  "scope": [
+    "Records needed first: a dated table of sanctioned and filled teaching posts for the district or its blocks. The district page listed here shows none.",
+    "Compare sanctioned, filled and vacant teaching posts within the same cadre and reporting date.",
+    "Compare only records with the same period, area and definition. Do not read a missing figure as zero."
+  ],
+  "out_of_scope": [
+    "Individual applicant, pupil, patient or household records.",
+    "Statewide figures without a district breakdown."
+  ],
+  "sources": [
+    {
+      "name": "Education district information page",
+      "publisher": "East Singhbhum District Administration",
+      "url": "https://jamshedpur.nic.in/education/"
+    }
+  ],
+  "tasks": [],
+  "planned_tasks": [
+    {
+      "title": "Find official records for teacher vacancies by block",
+      "type": "find_sources",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn."
+    }
+  ]
+}

@@ -1,0 +1,76 @@
+{
+  "slug": "east-singhbhum-primary-health-centres",
+  "title": "East Singhbhum: Primary health centre coverage",
+  "summary": "Reconcile block-level lists of primary health centres with district totals, separating approved facilities from operational ones.",
+  "posted_by": {
+    "name": "Abhishek",
+    "handle": "gietabhi10",
+    "url": "https://github.com/gietabhi10"
+  },
+  "pillar": "infra",
+  "audit_frequency": "one_time",
+  "frequency_basis": "Establish a dated baseline from the latest comparable published records.",
+  "status": "active",
+  "methodology_code": "S1",
+  "jurisdiction": "East Singhbhum district, Jharkhand",
+  "authority": "East Singhbhum District Health",
+  "scope": [
+    "Reconcile block-level lists of primary health centres with district totals, separating approved facilities from operational ones.",
+    "The district page is undated. Report a difference from the dated national count as a question about the two records, not as a missing facility."
+  ],
+  "out_of_scope": [
+    "Individual applicant, pupil, patient or household records.",
+    "Statewide figures without a district breakdown."
+  ],
+  "sources": [
+    {
+      "name": "Health district information page",
+      "publisher": "East Singhbhum District Administration",
+      "url": "https://jamshedpur.nic.in/health/"
+    },
+    {
+      "name": "Health Dynamics of India 2024-25, district-wise health infrastructure (as on 31 March 2025)",
+      "publisher": "Ministry of Health and Family Welfare",
+      "url": "https://www.mohfw-dohfw.gov.in/static/uploads/2026/10/ad371537b4765ba9d19b44c338e099d6.pdf"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "east-singhbhum-primary-health-centres-sources",
+      "title": "Find official records for primary health centre coverage",
+      "type": "find_sources",
+      "methodology_code": "S1",
+      "dataset_key": "east-singhbhum-primary-health-centres-records",
+      "financial_quantity_type": "not_applicable",
+      "estimated_tokens": 150000,
+      "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn.",
+      "instructions": "Fingerprint Health Dynamics of India 2024-25 and find the district-wise infrastructure section (listed at pages 119-134 in its contents). Record the East Singhbhum (Purbi Singhbhum) count of primary health centres as on 31 March 2025 with its page. Then fingerprint the district health page, which lists primary health centres under each community health centre. That page shows no date, so record when you read it and do not treat a difference in counts as an error by itself. Look for any later dated list of approved or operational centres. Use institutional data only and mark unavailable figures as missing.",
+      "payload": {
+        "official_publisher": "East Singhbhum District Administration",
+        "source_landing_page": "https://www.mohfw-dohfw.gov.in/static/uploads/2026/10/ad371537b4765ba9d19b44c338e099d6.pdf",
+        "context": {
+          "discovery": {
+            "audit_question": "Reconcile block-level lists of primary health centres with district totals, separating approved facilities from operational ones.",
+            "seed_urls": [
+              "https://www.mohfw-dohfw.gov.in/static/uploads/2026/10/ad371537b4765ba9d19b44c338e099d6.pdf",
+              "https://jamshedpur.nic.in/health/"
+            ],
+            "max_sources": 5,
+            "extraction_schema": {
+              "document_type": "public_record",
+              "extraction_goal": "Reconcile block-level lists of primary health centres with district totals, separating approved facilities from operational ones.",
+              "required_fields": [
+                "label",
+                "block",
+                "facility_code",
+                "facility_type",
+                "operational_status"
+              ],
+              "spawn_cross_check": true
+            }
+          }
+        }
+      }
+    }
+  ]
+}
