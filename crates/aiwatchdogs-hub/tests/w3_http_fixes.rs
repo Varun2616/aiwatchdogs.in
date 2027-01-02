@@ -387,6 +387,57 @@ async fn w3_awd_c01_c02_reads_rewrites_functional_and_v45_covering_plans() {
     }
 }
 
+/// Findings of one submission share a `created_at`, so the ranked sorts need `id` to keep one order
+/// across pages. `largest` has its own query, covered in `w3_visuals_fixes.rs`.
+/// Without a filter SQLite reads an index that is already in id order, which would hide a missing
+/// tie-break; `pillar=budget` reads the rows in insertion order.
+#[tokio::test]
+async fn ranked_finding_sorts_break_ties_on_id_across_pages() {
+    let tmp = TempDir::new().unwrap();
+    let (app, state) = make_hub(&tmp).await;
+    let mut tx = state.db.tx().await.unwrap();
+    tx.execute(
+        "INSERT INTO missions (id, slug, title, description, pillar, methodology_code, jurisdiction, ministry_or_authority, status, created_at) \
+         VALUES ('m-tie', 'tie', 'Tie', 'd', 'budget', 'P1', 'Union', 'MoF', 'active', '2026-12-08T00:00:00Z')",
+        &[],
+    )
+    .await
+    .unwrap();
+    for (id, rank) in [("f-b", 5), ("f-top", 9), ("f-d", 5), ("f-a", 5), ("f-c", 5)] {
+        tx.execute(
+            "INSERT INTO findings (id, mission_id, mission_slug, methodology_code, pillar, jurisdiction, fiscal_year, severity, rule_triggered, source_url, title, summary, entity_name, status, view_count, vote_score, upvotes, submitted_by, created_at) \
+             VALUES (?, 'm-tie', 'tie', 'P1', 'budget', 'Union', '2024-25', 'high', 'P1', 'https://indiabudget.gov.in/t.pdf', 'Tie', 's', 'MoF', 'verified', ?, ?, ?, 'bot', '2026-12-08T00:00:00Z')",
+            &[
+                DbValue::from(id),
+                DbValue::Int(rank),
+                DbValue::Int(rank),
+                DbValue::Int(rank),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    for query in [
+        "sort=most_read",
+        "sort=top",
+        "sort=most_read&mix=projects",
+        "sort=top&mix=projects",
+    ] {
+        let mut ids = Vec::new();
+        for offset in [0, 2, 4] {
+            let url = format!("/api/findings?pillar=budget&{query}&limit=2&offset={offset}");
+            let (status, _, page) = get_json(&app, &url).await;
+            assert_eq!(status, StatusCode::OK, "{url}: {page}");
+            for finding in page["findings"].as_array().unwrap() {
+                ids.push(finding["id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(ids, ["f-top", "f-d", "f-c", "f-b", "f-a"], "{query}");
+    }
+}
+
 #[tokio::test]
 async fn w3_awd_c03_public_aggregates_survive_write_generation_and_support_scoped_invalidation() {
     let tmp = TempDir::new().expect("tmp");
