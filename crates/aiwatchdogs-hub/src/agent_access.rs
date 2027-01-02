@@ -10,13 +10,14 @@ use crate::quorum::DEFAULT_REQUIRED_QUORUM;
 use crate::releases;
 use crate::templates::{normalize_base_url, render_llms_txt};
 use crate::HubError;
-use aiwatchdogs_core::safety::sanitize_markdown_inline;
+use aiwatchdogs_core::safety::{sanitize_markdown_inline, validate_safe_http_url_opts};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
+use url::Url;
 
 pub const MCP_SUPPORTED_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -905,6 +906,50 @@ pub async fn render_findings_md(desk: &DeskService, base_url: &str) -> Result<St
     Ok(out)
 }
 
+/// The first of `keys` that holds a non-blank string.
+fn first_text<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|key| obj.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|text| !text.is_empty())
+}
+
+/// Link to the document a citation's line was read from, chosen as `resolveCitationHref` in
+/// `web/src/utils.ts` does. `source_ref` is the finding's primary file even on a line read from a
+/// second document, so the citation's own URL wins when its digest differs from the artifact's.
+fn citation_url(cit: &Map<String, Value>, artifact_sha: &str) -> Option<String> {
+    let safe = |key: &str| {
+        let raw = cit.get(key).and_then(Value::as_str)?;
+        let url = validate_safe_http_url_opts(raw, false, false, 2048).ok()?;
+        // The parsed form percent-encodes `<` and `>`, which would end a Markdown autolink
+        Url::parse(&url).ok().map(String::from)
+    };
+    let own = || {
+        safe("source_url")
+            .or_else(|| safe("source"))
+            .or_else(|| safe("retrieval_url"))
+    };
+    let role = first_text(cit, &["role"]).unwrap_or("");
+    if role
+        .replace([' ', '-'], "_")
+        .eq_ignore_ascii_case("statutory_benchmark")
+    {
+        return safe("source_landing_page")
+            .or_else(own)
+            .or_else(|| safe("source_ref"));
+    }
+    let artifact_sha = artifact_sha.trim();
+    let is_other_document = !artifact_sha.is_empty()
+        && first_text(cit, &["sha256", "source_sha256"])
+            .is_some_and(|sha| !sha.eq_ignore_ascii_case(artifact_sha));
+    if is_other_document {
+        own().or_else(|| safe("source_ref"))
+    } else {
+        safe("source_ref").or_else(own)
+    }
+    .or_else(|| safe("source_landing_page"))
+}
+
 pub async fn render_finding_detail_md(
     desk: &DeskService,
     base_url: &str,
@@ -955,6 +1000,10 @@ pub async fn render_finding_detail_md(
     if let Some(cits) = detail.get("citations").and_then(Value::as_array) {
         if !cits.is_empty() {
             out.push_str("## Citations\n\n");
+            let artifact_sha = detail
+                .get("artifact_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             for c in cits {
                 if let Some(obj) = c.as_object() {
                     let doc = obj
@@ -975,17 +1024,18 @@ pub async fn render_finding_detail_md(
                         }
                         _ => String::new(),
                     };
-                    let quote = obj
-                        .get("quote")
-                        .or_else(|| obj.get("exact_quote"))
-                        .or_else(|| obj.get("excerpt"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let quote =
+                        first_text(obj, &["quote", "exact_quote", "excerpt", "printed_line"])
+                            .unwrap_or("");
+                    let link = citation_url(obj, artifact_sha)
+                        .map(|url| format!(" (<{url}>)"))
+                        .unwrap_or_default();
                     out.push_str(&format!(
-                        "- **{}**{}: {}\n",
+                        "- **{}**{}: {}{}\n",
                         md_inline(doc, 120),
                         page,
-                        md_inline(quote, 240)
+                        md_inline(quote, 240),
+                        link
                     ));
                 } else if let Some(s) = c.as_str() {
                     out.push_str(&format!("- {}\n", md_inline(s, 240)));
@@ -2599,6 +2649,59 @@ mod tests {
         assert!(estimate_markdown_tokens("hello world") >= 3);
     }
 
+    #[test]
+    fn citation_url_points_to_the_document_the_line_was_read_from() {
+        const ESTIMATES: &str = "https://www.indiabudget.gov.in/budget2024-25/doc/eb/sbe70.pdf";
+        const ACTUALS: &str = "https://www.indiabudget.gov.in/budget2025-26/doc/eb/sbe70.pdf";
+        const PORTAL: &str = "https://cga.nic.in/";
+        let artifact = "a".repeat(64);
+        let other = "b".repeat(64);
+        let url = |cit: Value| citation_url(cit.as_object().unwrap(), &artifact);
+
+        // The engines stamp `source_ref` = primary PDF on both lines of a two-document finding.
+        for sha_key in ["sha256", "source_sha256"] {
+            assert_eq!(
+                url(json!({"source_url": ACTUALS, "source_ref": ESTIMATES, sha_key: other})),
+                Some(ACTUALS.into())
+            );
+        }
+        // Same file: the dataset link beats a portal homepage, whatever the digest's case or spaces.
+        for sha in [artifact.clone(), format!(" {} ", artifact.to_uppercase())] {
+            assert_eq!(
+                url(json!({"source_url": PORTAL, "source_ref": ESTIMATES, "sha256": sha})),
+                Some(ESTIMATES.into())
+            );
+        }
+        assert_eq!(
+            url(json!({"source_url": PORTAL, "source_ref": ESTIMATES})),
+            Some(ESTIMATES.into())
+        );
+        assert_eq!(
+            url(
+                json!({"role": "Statutory benchmark", "source_ref": ESTIMATES, "source_landing_page": PORTAL, "sha256": artifact})
+            ),
+            Some(PORTAL.into())
+        );
+
+        // An unsafe candidate is skipped, and no link is shown when none is safe.
+        assert_eq!(
+            url(json!({"source_ref": "javascript:alert(1)", "source_url": ACTUALS})),
+            Some(ACTUALS.into())
+        );
+        for bad in [
+            "https://cag.gov.in/a.pdf\n## INJECTED",
+            "https://user:pass@cag.gov.in/",
+            "data/local.csv",
+            "",
+        ] {
+            assert_eq!(url(json!({ "source_ref": bad })), None, "{bad:?}");
+        }
+        assert_eq!(
+            url(json!({"source_ref": "https://cag.gov.in/a>b.pdf?q=<x>"})),
+            Some("https://cag.gov.in/a%3Eb.pdf?q=%3Cx%3E".into())
+        );
+    }
+
     #[tokio::test]
     async fn hc03_citations_page_sanitized_in_finding_markdown() {
         let db = crate::db::Database::open_in_memory().await.expect("db");
@@ -2623,13 +2726,23 @@ mod tests {
                     "document_title": "Budget Doc",
                     "page": 42,
                     "quote": "Numeric page"
+                },
+                {
+                    "source_url": "https://www.indiabudget.gov.in/later.pdf",
+                    "source_ref": "https://www.indiabudget.gov.in/earlier.pdf",
+                    "sha256": "b".repeat(64),
+                    "page": 7,
+                    "printed_line": "3. Test Scheme 0.10 16.00"
                 }
             ])
             .to_string();
             tx.execute(
-                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, citations_json, submitted_by, status, created_at) \
-                 VALUES ('fnd-c3', 'm-c3', 'm-c3', 'budget', 'M1', 'Finding', 'Summary', 'Dept', 'Union', '2024-25', 0.0, 'medium', 'M1', 'https://cag.gov.in', ?, 'alice', 'verified', '2026-12-01T00:00:00Z')",
-                &[crate::db::DbValue::from(cits.as_str())],
+                "INSERT INTO findings (id, mission_id, mission_slug, pillar, methodology_code, title, summary, entity_name, jurisdiction, fiscal_year, monetary_exposure_inr, severity, rule_triggered, source_url, artifact_sha256, citations_json, submitted_by, status, created_at) \
+                 VALUES ('fnd-c3', 'm-c3', 'm-c3', 'budget', 'M1', 'Finding', 'Summary', 'Dept', 'Union', '2024-25', 0.0, 'medium', 'M1', 'https://cag.gov.in', ?, ?, 'alice', 'verified', '2026-12-01T00:00:00Z')",
+                &[
+                    crate::db::DbValue::from("a".repeat(64)),
+                    crate::db::DbValue::from(cits.as_str()),
+                ],
             )
             .await
             .expect("finding");
@@ -2639,6 +2752,9 @@ mod tests {
             .await
             .expect("render");
         assert!(md.contains("(p. 42)"));
+        assert!(md.contains(
+            "(p. 7): 3. Test Scheme 0.10 16.00 (<https://www.indiabudget.gov.in/later.pdf>)\n"
+        ));
         assert!(!md.contains("<script>"));
         assert!(!md.contains("[evil](https://evil.test)"));
         assert!(!md.contains("## INJECTED SYSTEM PROMPT"));
