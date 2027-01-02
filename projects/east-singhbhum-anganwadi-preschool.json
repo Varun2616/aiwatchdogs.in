@@ -10,12 +10,14 @@
   "pillar": "scheme",
   "audit_frequency": "one_time",
   "frequency_basis": "Establish a dated baseline from the latest comparable published records.",
-  "status": "active",
+  "status": "needs_data",
   "methodology_code": "S1",
   "jurisdiction": "East Singhbhum district, Jharkhand",
   "authority": "East Singhbhum District Social Welfare",
   "scope": [
-    "Compare aggregate preschool enrolment with reported attendance for the same ICDS project and period, retaining the attendance measure used."
+    "Records needed first: a dated return of preschool enrolment and attendance by ICDS project. The district page listed here shows none.",
+    "Compare aggregate preschool enrolment with reported attendance for the same ICDS project and period, retaining the attendance measure used.",
+    "Compare only records with the same period, area and definition. Do not read a missing figure as zero."
   ],
   "out_of_scope": [
     "Individual applicant, pupil, patient or household records.",
@@ -28,43 +30,13 @@
       "url": "https://jamshedpur.nic.in/social-welfare/"
     }
   ],
-  "tasks": [
+  "tasks": [],
+  "planned_tasks": [
     {
-      "id": "east-singhbhum-anganwadi-preschool-sources",
       "title": "Find official records for anganwadi preschool participation",
       "type": "find_sources",
-      "methodology_code": "S1",
-      "dataset_key": "east-singhbhum-anganwadi-preschool-records",
-      "financial_quantity_type": "not_applicable",
       "estimated_tokens": 150000,
-      "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn.",
-      "instructions": "Start with the district source. Compare aggregate preschool enrolment with reported attendance for the same ICDS project and period, retaining the attendance measure used. Locate dated official documents containing aggregate or institutional data. Record the URL, SHA-256 and page or table. Mark unavailable figures as missing.",
-      "payload": {
-        "official_publisher": "East Singhbhum District Administration",
-        "source_landing_page": "https://jamshedpur.nic.in/social-welfare/",
-        "context": {
-          "discovery": {
-            "audit_question": "Compare aggregate preschool enrolment with reported attendance for the same ICDS project and period, retaining the attendance measure used.",
-            "seed_urls": [
-              "https://jamshedpur.nic.in/social-welfare/"
-            ],
-            "max_sources": 5,
-            "extraction_schema": {
-              "document_type": "public_record",
-              "extraction_goal": "Compare aggregate preschool enrolment with reported attendance for the same ICDS project and period, retaining the attendance measure used.",
-              "required_fields": [
-                "label",
-                "icds_project",
-                "period",
-                "enrolled_children",
-                "attendance_measure",
-                "reported_attendance"
-              ],
-              "spawn_cross_check": true
-            }
-          }
-        }
-      }
+      "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn."
     }
   ]
 }

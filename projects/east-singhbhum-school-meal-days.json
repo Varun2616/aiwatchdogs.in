@@ -10,12 +10,14 @@
   "pillar": "scheme",
   "audit_frequency": "one_time",
   "frequency_basis": "Establish a dated baseline from the latest comparable published records.",
-  "status": "active",
+  "status": "needs_data",
   "methodology_code": "S1",
   "jurisdiction": "East Singhbhum district, Jharkhand",
   "authority": "East Singhbhum District Education",
   "scope": [
-    "Compare scheduled school meal days with days meals were served in published primary school returns for the same term."
+    "Records needed first: a dated return of scheduled and served school meal days for the district or its blocks. The district page listed here shows none.",
+    "Compare scheduled school meal days with days meals were served in published primary school returns for the same term.",
+    "Compare only records with the same period, area and definition. Do not read a missing figure as zero."
   ],
   "out_of_scope": [
     "Individual applicant, pupil, patient or household records.",
@@ -28,42 +30,13 @@
       "url": "https://jamshedpur.nic.in/education/"
     }
   ],
-  "tasks": [
+  "tasks": [],
+  "planned_tasks": [
     {
-      "id": "east-singhbhum-school-meal-days-sources",
       "title": "Find official records for school meal service days",
       "type": "find_sources",
-      "methodology_code": "S1",
-      "dataset_key": "east-singhbhum-school-meal-days-records",
-      "financial_quantity_type": "not_applicable",
       "estimated_tokens": 150000,
-      "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn.",
-      "instructions": "Start with the district source. Compare scheduled school meal days with days meals were served in published primary school returns for the same term. Locate dated official documents containing aggregate or institutional data. Record the URL, SHA-256 and page or table. Mark unavailable figures as missing.",
-      "payload": {
-        "official_publisher": "East Singhbhum District Administration",
-        "source_landing_page": "https://jamshedpur.nic.in/education/",
-        "context": {
-          "discovery": {
-            "audit_question": "Compare scheduled school meal days with days meals were served in published primary school returns for the same term.",
-            "seed_urls": [
-              "https://jamshedpur.nic.in/education/"
-            ],
-            "max_sources": 5,
-            "extraction_schema": {
-              "document_type": "public_record",
-              "extraction_goal": "Compare scheduled school meal days with days meals were served in published primary school returns for the same term.",
-              "required_fields": [
-                "label",
-                "block",
-                "term",
-                "scheduled_meal_days",
-                "reported_meal_days"
-              ],
-              "spawn_cross_check": true
-            }
-          }
-        }
-      }
+      "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn."
     }
   ]
 }

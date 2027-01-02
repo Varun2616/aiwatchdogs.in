@@ -15,7 +15,8 @@
   "jurisdiction": "East Singhbhum district, Jharkhand",
   "authority": "District Supply Office, East Singhbhum",
   "scope": [
-    "Compare monthly grain allocations with quantities reported distributed by block and commodity. Retain units and account for carryover stock where published."
+    "Compare monthly grain allocations with quantities reported distributed by block and commodity. Retain units and account for carryover stock where published.",
+    "Compare the same scheme and month only. A report's figures can change after the month ends, so record the 'as on' date printed on it."
   ],
   "out_of_scope": [
     "Individual applicant, pupil, patient or household records.",
@@ -26,6 +27,11 @@
       "name": "District Supply Office district information page",
       "publisher": "East Singhbhum District Administration",
       "url": "https://jamshedpur.nic.in/service/pds-public-distribution-system/"
+    },
+    {
+      "name": "Aahar Jharkhand monthly block reports of grain allocated and distributed",
+      "publisher": "Department of Food, Public Distribution and Consumer Affairs, Government of Jharkhand",
+      "url": "https://aahar.jharkhand.gov.in/"
     }
   ],
   "tasks": [
@@ -38,14 +44,15 @@
       "financial_quantity_type": "not_applicable",
       "estimated_tokens": 150000,
       "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn.",
-      "instructions": "Start with the district source. Compare monthly grain allocations with quantities reported distributed by block and commodity. Retain units and account for carryover stock where published. Locate dated official documents containing aggregate or institutional data. Record the URL, SHA-256 and page or table. Mark unavailable figures as missing.",
+      "instructions": "Open the district monthly reports on the Aahar Jharkhand portal and choose East Singhbhum. The block report for each month prints rice and wheat allocated and distributed in kilograms, and the date the report was run. Fingerprint up to 5 months of block reports for the same scheme (NFSA). Check the district name printed on each report. Skip reports where every quantity is zero. Record units and carryover stock where printed. Do not open dealer or cardholder pages. Mark unavailable figures as missing.",
       "payload": {
         "official_publisher": "East Singhbhum District Administration",
-        "source_landing_page": "https://jamshedpur.nic.in/service/pds-public-distribution-system/",
+        "source_landing_page": "https://aahar.jharkhand.gov.in/",
         "context": {
           "discovery": {
             "audit_question": "Compare monthly grain allocations with quantities reported distributed by block and commodity. Retain units and account for carryover stock where published.",
             "seed_urls": [
+              "https://aahar.jharkhand.gov.in/",
               "https://jamshedpur.nic.in/service/pds-public-distribution-system/"
             ],
             "max_sources": 5,

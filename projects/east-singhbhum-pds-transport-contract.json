@@ -15,7 +15,8 @@
   "jurisdiction": "East Singhbhum district, Jharkhand",
   "authority": "District Supply Office, East Singhbhum",
   "scope": [
-    "Trace the 2026-27 district foodgrain transport notice through amendments and any published award. Compare lot, route, rate unit and contract period on matching records."
+    "Trace the 2026-27 district foodgrain transport notice through amendments and any published award. Compare lot, route, rate unit and contract period on matching records.",
+    "The District Supply Office and the Special Rationing Officer issue separate notices. Keep them apart unless a document links them."
   ],
   "out_of_scope": [
     "Individual applicant, pupil, patient or household records.",
@@ -26,6 +27,16 @@
       "name": "District Supply Office district foodgrain transport notice",
       "publisher": "East Singhbhum District Administration",
       "url": "https://jamshedpur.nic.in/notice/short-term-tender-notice-for-transportation-and-delivery-of-foodgrains-and-other-commodities-to-fair-price-shops-under-public-distribution-system-pds-in-east-singhbhum-district-for-the-year-2026/"
+    },
+    {
+      "name": "Tender notices, including the May 2026 corrigendum to the foodgrain transport notice",
+      "publisher": "East Singhbhum District Administration",
+      "url": "https://jamshedpur.nic.in/notice_category/tenders/"
+    },
+    {
+      "name": "Foodgrain transport and distribution notice for 2026-27 and 2027-28 through GeM (27 May to 6 June 2026)",
+      "publisher": "Special Rationing Officer, Jamshedpur",
+      "url": "https://jamshedpur.nic.in/notice/short-term-tender-notice-for-transportation-and-distribution-of-food-grains-rice-wheat-other-commodities-under-public-distribution-system-for-fy-2026-27-2027-28-through-gem-port/"
     }
   ],
   "tasks": [
@@ -38,7 +49,7 @@
       "financial_quantity_type": "not_applicable",
       "estimated_tokens": 150000,
       "estimate_basis": "Rough estimate: three discovery and verification turns at 50,000 tokens per turn.",
-      "instructions": "Start with the district source. Trace the 2026-27 district foodgrain transport notice through amendments and any published award. Compare lot, route, rate unit and contract period on matching records. Locate dated official documents containing aggregate or institutional data. Record the URL, SHA-256 and page or table. Mark unavailable figures as missing.",
+      "instructions": "Start with the District Supply Office notice for 2026-27, then its corrigendum (8 to 18 May 2026) on the district tenders page. A separate notice from the Special Rationing Officer, Jamshedpur (27 May to 6 June 2026) covers 2026-27 and 2027-28 through GeM. Fingerprint the PDF of each notice and any published award. Record which office issued each one and the lot, route, rate unit and contract period. Do not compare the two offices' notices as one tender unless a document links them. Mark unavailable figures as missing.",
       "payload": {
         "official_publisher": "East Singhbhum District Administration",
         "source_landing_page": "https://jamshedpur.nic.in/notice/short-term-tender-notice-for-transportation-and-delivery-of-foodgrains-and-other-commodities-to-fair-price-shops-under-public-distribution-system-pds-in-east-singhbhum-district-for-the-year-2026/",
@@ -46,7 +57,9 @@
           "discovery": {
             "audit_question": "Trace the 2026-27 district foodgrain transport notice through amendments and any published award. Compare lot, route, rate unit and contract period on matching records.",
             "seed_urls": [
-              "https://jamshedpur.nic.in/notice/short-term-tender-notice-for-transportation-and-delivery-of-foodgrains-and-other-commodities-to-fair-price-shops-under-public-distribution-system-pds-in-east-singhbhum-district-for-the-year-2026/"
+              "https://jamshedpur.nic.in/notice/short-term-tender-notice-for-transportation-and-delivery-of-foodgrains-and-other-commodities-to-fair-price-shops-under-public-distribution-system-pds-in-east-singhbhum-district-for-the-year-2026/",
+              "https://jamshedpur.nic.in/notice/short-term-tender-notice-for-transportation-and-distribution-of-food-grains-rice-wheat-other-commodities-under-public-distribution-system-for-fy-2026-27-2027-28-through-gem-port/",
+              "https://jamshedpur.nic.in/notice_category/tenders/"
             ],
             "max_sources": 5,
             "extraction_schema": {
